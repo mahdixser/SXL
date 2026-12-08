@@ -1,6 +1,6 @@
 # Build artifacts
-sxl
-sxl_asan
+/sxl
+/sxl_asan
 *.o
 *.obj
 *.exe
