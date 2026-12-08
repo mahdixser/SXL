@@ -1,0 +1,125 @@
+/*
+ * SXL - Evaluator (tree-walking interpreter).
+ *
+ * The evaluator walks the AST and executes it directly. SX Lang is designed
+ * for native execution via JIT in the long run; this evaluator is the
+ * production interpreter for v1.0.0 that ships the language end-to-end on
+ * Windows and Linux today, and is also the reference semantics for the
+ * future code generator.
+ *
+ * Value model: every runtime value is an SxlValue tagged with its kind.
+ * Strings, lists and dicts are reference-counted so we can pass them around
+ * without copying. Integers are 64-bit, floats are 64-bit IEEE-754.
+ *
+ * Scoping: each function call pushes a new scope frame chained to its
+ * enclosing lexical scope. Closures capture the defining environment.
+ * Module-level names live in the global scope.
+ *
+ * Control flow: break / continue / return are implemented with a status code
+ * returned from eval_block. This avoids setjmp/longjmp and keeps the code
+ * auditable.
+ */
+#ifndef SXL_EVAL_H
+#define SXL_EVAL_H
+
+#include "common.h"
+#include "ast.h"
+
+/* Kinds of runtime values. */
+typedef enum {
+    VAL_NONE,
+    VAL_BOOL,
+    VAL_INT,
+    VAL_FLOAT,
+    VAL_STRING,
+    VAL_LIST,
+    VAL_TUPLE,
+    VAL_DICT,
+    VAL_FUNC,       /* user-defined function (closure) */
+    VAL_BUILTIN,    /* C-implemented builtin function */
+    VAL_BOUND,      /* method bound to an instance */
+    VAL_CLASS,      /* class object */
+    VAL_INSTANCE,   /* instance of a class */
+    VAL_RANGE,      /* lazy range iterable */
+    VAL_MODULE,     /* imported module namespace */
+    VAL_ITER,       /* generic iterator wrapper */
+} ValKind;
+
+typedef struct SxlObject SxlObject;
+typedef struct SxlScope SxlScope;
+typedef struct SxlEnv SxlEnv;
+
+/* A runtime value is a small tagged union. Strings, lists, dicts and the
+ * other heap-allocated kinds store a pointer to a refcounted SxlObject; the
+ * scalar kinds (bool/int/float/none) store the payload inline. */
+struct SxlValue {
+    ValKind kind;
+    union {
+        bool       b;
+        sxl_i64    i;
+        sxl_f64    f;
+        SxlObject *obj;   /* points to a refcounted heap object */
+    } u;
+};
+typedef struct SxlValue SxlValue;
+
+/* A reference-counted heap object. Strings/lists/dicts/funcs/classes/
+ * instances/modules all live behind one of these. */
+struct SxlObject {
+    int refcount;
+    /* Only one of these is active depending on what the object holds. */
+    char  *str; size_t str_len;
+    SxlValue *list; size_t list_count, list_cap;
+    SxlValue *keys; size_t key_count, key_cap;
+    SxlValue *vals; size_t val_count, val_cap;
+    /* function */
+    AstNode *func_node;
+    SxlEnv  *closure;
+    /* class */
+    AstNode *class_node;
+    SxlEnv  *class_env;
+    /* instance: pointer to its class value, plus its own env of attributes */
+    SxlValue *cls;
+    SxlEnv   *attrs;
+    /* module */
+    SxlEnv *module_env;
+    /* builtin */
+    SxlValue (*builtin)(SxlEnv *env, SxlValue *args, int n_args, SxlValue *kwargs, int n_kwargs, bool *ok);
+    const char *builtin_name;
+    /* range */
+    sxl_i64 range_start, range_stop, range_step;
+    /* bound method */
+    SxlValue receiver;
+    SxlValue method;
+};
+
+/* A scope is a name->value binding. Scopes are chained to form environments. */
+struct SxlScope {
+    char      **names;
+    SxlValue  *vals;
+    size_t     count;
+    size_t     capacity;
+    SxlScope  *parent;
+};
+
+/* An environment is a chain of scopes plus a reference to the global scope. */
+struct SxlEnv {
+    SxlScope *locals;
+    SxlScope *globals;
+};
+
+/* Result of evaluating a program: an error string (NULL on success) plus
+ * the source location of the error. */
+typedef struct {
+    char  *message;
+    SxlLoc loc;
+    bool   ok;
+} SxlEvalResult;
+
+/* Run a parsed program. Returns the exit code to propagate to the shell. */
+int sxl_eval_program(AstBlock *program, const char *file, SxlEvalResult *err);
+
+/* Pretty-print a value to a growable buffer, used by print and str(). */
+void sxl_value_str(SxlValue v, char **out, size_t *out_len, size_t *out_cap, bool repr);
+
+#endif /* SXL_EVAL_H */

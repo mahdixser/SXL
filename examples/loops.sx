@@ -1,0 +1,42 @@
+# SX Lang - Control flow
+#
+# if/elif/else, for-in, while, break, continue.
+
+# Conditionals.
+age = 20
+if age >= 18:
+    print("Adult")
+elif age >= 13:
+    print("Teenager")
+else:
+    print("Child")
+
+# For loops with range.
+for i in range(5):
+    print("iteration", i)
+
+# For loops over a list.
+fruits = ["apple", "banana", "cherry"]
+for fruit in fruits:
+    print(fruit)
+
+# While loops.
+n = 5
+total = 0
+while n > 0:
+    total = total + n
+    n = n - 1
+print("sum 1..5 =", total)
+
+# break and continue.
+for i in range(10):
+    if i == 3:
+        continue
+    if i == 7:
+        break
+    print("i =", i)
+
+# Tuple unpacking in for loops.
+pairs = [(1, "one"), (2, "two"), (3, "three")]
+for num, word in pairs:
+    print(num, "is", word)

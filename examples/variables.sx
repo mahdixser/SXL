@@ -1,0 +1,39 @@
+# SX Lang - Variables and arithmetic
+#
+# Demonstrates automatic type inference, explicit type annotations, and the
+# full set of arithmetic operators.
+
+# Type inference: the compiler figures out the type from the literal.
+name = "SX Lang"
+version = 1
+speed = 100.5
+
+print(name)
+print(version)
+print(speed)
+
+# Explicit types when you want them.
+age: i32 = 25
+price: f64 = 19.99
+enabled: bool = True
+
+print(age)
+print(price)
+print(enabled)
+
+# Arithmetic.
+a = 10
+b = 3
+print("a + b =", a + b)
+print("a - b =", a - b)
+print("a * b =", a * b)
+print("a / b =", a / b)
+print("a // b =", a // b)
+print("a % b =", a % b)
+print("a ** b =", a ** b)
+
+# Bitwise operators.
+print("a & b =", a & b)
+print("a | b =", a | b)
+print("a ^ b =", a ^ b)
+print("a << b =", a << 1)

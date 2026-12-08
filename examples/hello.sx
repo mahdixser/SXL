@@ -1,0 +1,6 @@
+# SX Lang - Hello World
+#
+# The simplest possible SX Lang program. print() is a builtin: no import
+# needed.
+
+print("Hello World")

@@ -1,0 +1,263 @@
+/*
+ * SXL - Abstract Syntax Tree.
+ *
+ * Defines every node type the parser can produce. The tree is the IR between
+ * the front end (lexer + parser) and the evaluator / future code generator.
+ *
+ * Memory model: every node is allocated from a single arena owned by the
+ * parser. Freeing the arena frees the whole tree at once, which keeps the
+ * evaluator simple (it never frees individual nodes) and fast.
+ *
+ * The node set covers the full Phase 1-2 surface of SX Lang: literals,
+ * variables, arithmetic and logical expressions, assignments (including
+ * compound assignments), if/elif/else, for-in, while, break/continue, pass,
+ * function definitions and calls, return, classes with methods, imports,
+ * list/tuple/dict literals, indexing, attribute access, and try/except.
+ */
+#ifndef SXL_AST_H
+#define SXL_AST_H
+
+#include "common.h"
+#include "lexer.h"
+
+typedef enum {
+    /* Literals & leaves */
+    AST_INT, AST_FLOAT, AST_STRING, AST_BOOL, AST_NONE,
+    AST_NAME, AST_LIST, AST_TUPLE, AST_DICT, AST_SET,
+    /* Expressions */
+    AST_BINOP, AST_UNARY, AST_LOGICAL, AST_COMPARE, AST_CALL,
+    AST_INDEX, AST_ATTR, AST_SLICE, AST_ASSIGN, AST_AUGASSIGN,
+    AST_TERNARY, AST_LAMBDA, AST_FSTRING,
+    /* Statements */
+    AST_EXPR_STMT, AST_BLOCK, AST_IF, AST_FOR, AST_WHILE,
+    AST_FUNC, AST_RETURN, AST_CLASS, AST_IMPORT, AST_PASS,
+    AST_BREAK, AST_CONTINUE, AST_GLOBAL, AST_NONLOCAL,
+    AST_TRY, AST_RAISE, AST_WITH, AST_DELETE,
+    /* Patterns */
+    AST_ANNOTATED_NAME, AST_KWARG,
+} AstKind;
+
+/* Forward declarations. */
+typedef struct AstNode AstNode;
+typedef struct AstBlock AstBlock;
+
+struct AstBlock {
+    AstNode **items;
+    size_t    count;
+    size_t    capacity;
+};
+
+/* Binary operators that carry meaning beyond the token: e.g. comparison
+ * chains and the // and ** arithmetic operators. */
+typedef enum {
+    BIN_ADD, BIN_SUB, BIN_MUL, BIN_DIV, BIN_FLOORDIV, BIN_MOD, BIN_POW,
+    BIN_AND, BIN_OR, BIN_XOR, BIN_SHL, BIN_SHR,
+} BinOpKind;
+
+typedef enum {
+    CMP_EQ, CMP_NE, CMP_LT, CMP_GT, CMP_LE, CMP_GE, CMP_IN, CMP_NOTIN, CMP_IS, CMP_ISNOT,
+} CmpOpKind;
+
+typedef enum {
+    UN_NEG, UN_POS, UN_NOT, UN_BITNOT,
+} UnaryOpKind;
+
+struct AstNode {
+    AstKind kind;
+    SxlLoc  loc;
+
+    union {
+        struct { sxl_i64 v; }              integer;
+        struct { sxl_f64 v; }              floating;
+        struct { char *v; size_t len; }    string;
+        struct { bool v; }                 boolean;
+        struct { char *name; size_t len; } name;
+
+        struct { AstNode **items; size_t count; size_t capacity; } list;
+
+        struct {
+            AstNode **keys; size_t key_count, key_cap;
+            AstNode **vals; size_t val_count, val_cap;
+        } dict;
+
+        struct {
+            BinOpKind op;
+            AstNode *lhs, *rhs;
+        } binop;
+
+        struct {
+            UnaryOpKind op;
+            AstNode *operand;
+        } unary;
+
+        struct {
+            /* and / or - short circuit */
+            bool is_or;
+            AstNode *lhs, *rhs;
+        } logical;
+
+        struct {
+            CmpOpKind op;
+            AstNode *lhs, *rhs;
+        } compare;
+
+        struct {
+            AstNode *callee;
+            AstNode **args; size_t arg_count, arg_cap;
+            /* Keyword args: array of AstNode with kind AST_KWARG. */
+            AstNode **kwargs; size_t kw_count, kw_cap;
+        } call;
+
+        struct {
+            AstNode *obj;
+            AstNode *index;       /* may be NULL when start-only slice */
+            AstNode *slice_start;
+            AstNode *slice_stop;
+            AstNode *slice_step;
+            bool is_slice;
+        } index;
+
+        struct {
+            AstNode *obj;
+            char *attr; size_t attr_len;
+        } attr;
+
+        struct {
+            AstNode *target;    /* AST_NAME, AST_INDEX, AST_ATTR or AST_LIST for unpacking */
+            AstNode *value;
+        } assign;
+
+        struct {
+            BinOpKind op;       /* operator this compound-assign folds into */
+            AstNode *target;
+            AstNode *value;
+        } augassign;
+
+        struct {
+            AstNode *cond, *then_branch, *else_branch;
+        } ternary;
+
+        struct {
+            char **params; size_t param_count, param_cap;
+            AstNode **defaults; /* parallel to params; NULL when no default */
+            AstBlock *body;
+            char *name; size_t name_len;
+            bool is_async;
+        } func;
+
+        struct {
+            AstNode *value;  /* may be NULL */
+        } ret;
+
+        struct {
+            char *name; size_t name_len;
+            AstNode **bases; size_t base_count, base_cap;
+            AstBlock *body;
+        } class_def;
+
+        struct {
+            char **names; size_t name_count, name_cap;
+            char *module; size_t module_len;  /* for "from X import ..." */
+            char *alias; size_t alias_len;    /* for "import X as Y" */
+        } import;
+
+        struct {
+            AstBlock *body;
+        } block;
+
+        struct {
+            AstNode **clauses; /* each clause: AST_IF with cond and then-branch */
+            size_t clause_count, clause_cap;
+            AstBlock *else_branch;
+        } if_stmt;
+
+        struct {
+            AstNode *target;   /* AST_NAME */
+            AstNode *iterable;
+            AstBlock *body;
+            AstBlock *else_branch; /* optional */
+        } for_stmt;
+
+        struct {
+            AstNode *cond;
+            AstBlock *body;
+            AstBlock *else_branch;
+        } while_stmt;
+
+        struct {
+            char **names; size_t name_count, name_cap;  /* for `global x` etc */
+        } names_list;
+
+        struct {
+            AstNode *try_body;       /* block */
+            AstNode **handlers; size_t handler_count, handler_cap;
+            AstBlock *else_branch;
+            AstBlock *finally_branch;
+        } try_stmt;
+
+        struct {
+            char *exc_name; size_t exc_name_len;
+            AstBlock *body;
+        } except_handler;
+
+        struct {
+            AstNode *exc;  /* may be NULL */
+        } raise;
+
+        struct {
+            char *key; size_t key_len;
+            AstNode *value;
+        } kwarg;
+
+        struct {
+            char *name; size_t name_len;
+            AstNode *annotation;  /* may be NULL */
+        } annotated_name;
+    } u;
+};
+
+/* Arena used to allocate AST nodes and their owned strings. */
+typedef struct {
+    char  *buf;
+    size_t used;
+    size_t cap;
+} AstArena;
+
+void        ast_arena_init(AstArena *a);
+void        ast_arena_free(AstArena *a);
+AstNode    *ast_alloc(AstArena *a, AstKind kind, SxlLoc loc);
+char       *ast_strdup(AstArena *a, const char *s, size_t n);
+AstBlock   *ast_block_new(AstArena *a);
+void        ast_block_push(AstArena *a, AstBlock *b, AstNode *n);
+
+/* Helper constructors that read like the grammar they implement. */
+AstNode *ast_int(AstArena *a, sxl_i64 v, SxlLoc loc);
+AstNode *ast_float(AstArena *a, sxl_f64 v, SxlLoc loc);
+AstNode *ast_string(AstArena *a, const char *s, size_t n, SxlLoc loc);
+AstNode *ast_bool(AstArena *a, bool v, SxlLoc loc);
+AstNode *ast_none(AstArena *a, SxlLoc loc);
+AstNode *ast_name(AstArena *a, const char *s, size_t n, SxlLoc loc);
+AstNode *ast_binop(AstArena *a, BinOpKind op, AstNode *l, AstNode *r, SxlLoc loc);
+AstNode *ast_unary(AstArena *a, UnaryOpKind op, AstNode *operand, SxlLoc loc);
+AstNode *ast_logical(AstArena *a, bool is_or, AstNode *l, AstNode *r, SxlLoc loc);
+AstNode *ast_compare(AstArena *a, CmpOpKind op, AstNode *l, AstNode *r, SxlLoc loc);
+AstNode *ast_call(AstArena *a, AstNode *callee, SxlLoc loc);
+AstNode *ast_index(AstArena *a, AstNode *obj, AstNode *idx, SxlLoc loc);
+AstNode *ast_attr(AstArena *a, AstNode *obj, const char *name, size_t n, SxlLoc loc);
+AstNode *ast_assign(AstArena *a, AstNode *target, AstNode *value, SxlLoc loc);
+AstNode *ast_augassign(AstArena *a, BinOpKind op, AstNode *target, AstNode *value, SxlLoc loc);
+AstNode *ast_expr_stmt(AstArena *a, AstNode *e);
+AstNode *ast_if(AstArena *a, SxlLoc loc);
+AstNode *ast_for(AstArena *a, AstNode *target, AstNode *iter, SxlLoc loc);
+AstNode *ast_while(AstArena *a, AstNode *cond, SxlLoc loc);
+AstNode *ast_func(AstArena *a, const char *name, size_t n, SxlLoc loc);
+AstNode *ast_class(AstArena *a, const char *name, size_t n, SxlLoc loc);
+AstNode *ast_import(AstArena *a, SxlLoc loc);
+AstNode *ast_return(AstArena *a, AstNode *v, SxlLoc loc);
+AstNode *ast_pass(AstArena *a, SxlLoc loc);
+AstNode *ast_break(AstArena *a, SxlLoc loc);
+AstNode *ast_continue(AstArena *a, SxlLoc loc);
+AstNode *ast_list(AstArena *a, SxlLoc loc);
+AstNode *ast_dict(AstArena *a, SxlLoc loc);
+
+#endif /* SXL_AST_H */

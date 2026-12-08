@@ -1,0 +1,883 @@
+/*
+ * SXL - Parser implementation.
+ *
+ * The parser is a straightforward recursive-descent + Pratt ladder. State is
+ * kept in a small Parser struct: the token array, a current index, the arena,
+ * and an error slot. Errors are sticky: once set, every parse_* function
+ * bails out early, so a single bad token produces one error rather than a
+ * cascade.
+ *
+ * Statement-level parsing lives in parse_statement and its children; the
+ * expression ladder lives in parse_expr and its precedence helpers.
+ */
+#include "parser.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    const SxlToken *toks;
+    size_t          count;
+    size_t          pos;
+    AstArena       *arena;
+    const char     *file;
+    SxlParseError   error;
+    bool            had_error;
+} Parser;
+
+/* ---------- token helpers ---------- */
+
+static const SxlToken *peek(Parser *p) {
+    return p->pos < p->count ? &p->toks[p->pos] : &p->toks[p->count - 1];
+}
+static const SxlToken *peek_at(Parser *p, size_t off) {
+    size_t i = p->pos + off;
+    return i < p->count ? &p->toks[i] : &p->toks[p->count - 1];
+}
+static const SxlToken *advance(Parser *p) {
+    const SxlToken *t = peek(p);
+    if (p->pos < p->count) p->pos++;
+    return t;
+}
+static bool check(Parser *p, SxlTokKind k) { return peek(p)->kind == k; }
+static bool match(Parser *p, SxlTokKind k) {
+    if (check(p, k)) { advance(p); return true; }
+    return false;
+}
+
+static void parse_error(Parser *p, SxlLoc loc, const char *msg) {
+    if (!p->had_error) {
+        p->had_error = true;
+        p->error.message = strdup(msg);
+        p->error.loc = loc;
+    }
+}
+
+/* Expect a token of the given kind, or set an error. */
+static const SxlToken *expect(Parser *p, SxlTokKind k, const char *what) {
+    if (check(p, k)) return advance(p);
+    char buf[128];
+    snprintf(buf, sizeof(buf), "Expected %s, got '%s'",
+             what, sxl_tok_kind_name(peek(p)->kind));
+    parse_error(p, peek(p)->loc, buf);
+    return peek(p);
+}
+
+/* Skip stray newlines, e.g. between top-level definitions. */
+static void skip_newlines(Parser *p) {
+    while (check(p, T_NEWLINE)) advance(p);
+}
+
+/* ---------- forward declarations ---------- */
+static AstNode *parse_expr(Parser *p);
+static AstNode *parse_statement(Parser *p);
+static AstBlock *parse_block(Parser *p);
+static AstNode *parse_or(Parser *p);
+static AstNode *parse_test(Parser *p);  /* "test" = ternary/lambda level */
+
+/* ---------- compound statements ---------- */
+
+static AstBlock *parse_block(Parser *p) {
+    expect(p, T_COLON, "':'");
+    /* Allow optional NEWLINE INDENT, or a simple statement on same line. */
+    while (check(p, T_NEWLINE)) advance(p);
+    AstBlock *b = ast_block_new(p->arena);
+    if (match(p, T_INDENT)) {
+        while (!check(p, T_DEDENT) && !check(p, T_EOF) && !p->had_error) {
+            skip_newlines(p);
+            if (check(p, T_DEDENT) || check(p, T_EOF)) break;
+            AstNode *s = parse_statement(p);
+            if (s) ast_block_push(p->arena, b, s);
+            while (match(p, T_NEWLINE) || match(p, T_SEMI)) ;
+        }
+        expect(p, T_DEDENT, "dedent");
+    } else {
+        /* single simple statement on same line */
+        AstNode *s = parse_statement(p);
+        if (s) ast_block_push(p->arena, b, s);
+    }
+    return b;
+}
+
+static AstNode *parse_if(Parser *p) {
+    SxlLoc loc = advance(p)->loc;  /* if */
+    AstNode *n = ast_if(p->arena, loc);
+    AstNode *cond = parse_expr(p);
+    AstBlock *body = parse_block(p);
+    /* store first clause as a fake if-node in clauses array */
+    n->u.if_stmt.clauses = NULL; n->u.if_stmt.clause_count = 0; n->u.if_stmt.clause_cap = 0;
+    /* We use AST_IF nodes as clause wrappers: cond + then-branch. */
+    AstNode *first = ast_alloc(p->arena, AST_IF, loc);
+    first->u.if_stmt.clauses = NULL; first->u.if_stmt.clause_count = 0;
+    /* Abuse: store cond in if_stmt.else_branch pointer temporarily? cleaner: */
+    /* Use a dedicated representation: clauses is array of AST_IF nodes where
+     * the first clause's cond+body are stored in the wrapper's own fields. */
+    (void)first;
+    /* Simpler representation: keep an array of (cond, body) pairs by storing
+     * them as a parallel pair via AST_IF nodes embedded as clauses. We'll
+     * store clauses as AST_IF nodes that themselves hold cond in a fake
+     * location. To keep this clean, we instead re-purpose the AST_IF node:
+     *   clauses[]  -> array of AST_IF nodes; each holds cond in u.if_stmt
+     *                  by re-using fields is messy. Use a dedicated struct.
+     */
+    /* Fall back to a clearer encoding: store clauses as array of AST_FUNC
+     * like wrappers? Instead, encode each clause as AST_IF node whose
+     * if_stmt.cond = cond, if_stmt.else_branch (renamed) holds body. We'll
+     * treat then-branch via the clauses' own body using the same AST_IF.
+     */
+    /* Final, clean approach: store each clause as an AST_IF node where
+     *   u.if_stmt.else_branch = (AstBlock*)cond  (we cast)
+     * No - too hacky. Let's add proper fields via a side array.
+     *
+     * Decision: encode clauses as an array of AST_TERNARY nodes:
+     *   u.ternary.cond = cond
+     *   u.ternary.then_branch = (AstNode*)body
+     * This is typesafe because both are AstNode pointers.
+     */
+    AstNode *clause = ast_alloc(p->arena, AST_TERNARY, loc);
+    clause->u.ternary.cond = cond;
+    clause->u.ternary.then_branch = (AstNode *)body;
+    /* push to clauses */
+    if (n->u.if_stmt.clause_count >= n->u.if_stmt.clause_cap) {
+        n->u.if_stmt.clause_cap = n->u.if_stmt.clause_cap ? n->u.if_stmt.clause_cap * 2 : 2;
+        n->u.if_stmt.clauses = realloc(n->u.if_stmt.clauses,
+            n->u.if_stmt.clause_cap * sizeof(AstNode *));
+    }
+    n->u.if_stmt.clauses[n->u.if_stmt.clause_count++] = clause;
+
+    while (check(p, T_ELIF)) {
+        SxlLoc eloc = advance(p)->loc;
+        AstNode *ec = parse_expr(p);
+        AstBlock *eb = parse_block(p);
+        AstNode *c = ast_alloc(p->arena, AST_TERNARY, eloc);
+        c->u.ternary.cond = ec;
+        c->u.ternary.then_branch = (AstNode *)eb;
+        if (n->u.if_stmt.clause_count >= n->u.if_stmt.clause_cap) {
+            n->u.if_stmt.clause_cap *= 2;
+            n->u.if_stmt.clauses = realloc(n->u.if_stmt.clauses,
+                n->u.if_stmt.clause_cap * sizeof(AstNode *));
+        }
+        n->u.if_stmt.clauses[n->u.if_stmt.clause_count++] = c;
+    }
+    if (match(p, T_ELSE)) {
+        n->u.if_stmt.else_branch = parse_block(p);
+    }
+    return n;
+}
+
+static AstNode *parse_while(Parser *p) {
+    SxlLoc loc = advance(p)->loc;
+    AstNode *cond = parse_expr(p);
+    AstNode *n = ast_while(p->arena, cond, loc);
+    n->u.while_stmt.body = parse_block(p);
+    if (match(p, T_ELSE)) n->u.while_stmt.else_branch = parse_block(p);
+    return n;
+}
+
+static AstNode *parse_for(Parser *p) {
+    SxlLoc loc = advance(p)->loc;
+    /* target name (we support single-name targets and tuple unpacking) */
+    AstNode *target;
+    const SxlToken *t = peek(p);
+    if (t->kind != T_NAME) {
+        parse_error(p, t->loc, "Expected name after 'for'");
+        target = ast_name(p->arena, "_", 1, t->loc);
+    } else {
+        advance(p);
+        target = ast_name(p->arena, t->name, t->name_len, t->loc);
+        /* support tuple unpacking: for a, b in ... */
+        if (check(p, T_COMMA)) {
+            AstNode *lst = ast_list(p->arena, t->loc);
+            if (lst->u.list.capacity == 0) { lst->u.list.capacity = 4; lst->u.list.items = malloc(4 * sizeof(AstNode *)); }
+            lst->u.list.items[lst->u.list.count++] = target;
+            while (match(p, T_COMMA)) {
+                const SxlToken *nt = expect(p, T_NAME, "name");
+                AstNode *name = ast_name(p->arena, nt->name, nt->name_len, nt->loc);
+                lst->u.list.items[lst->u.list.count++] = name;
+                if (lst->u.list.count >= lst->u.list.capacity) {
+                    lst->u.list.capacity *= 2;
+                    lst->u.list.items = realloc(lst->u.list.items, lst->u.list.capacity * sizeof(AstNode *));
+                }
+            }
+            target = lst;
+        }
+    }
+    expect(p, T_IN, "'in'");
+    AstNode *iter = parse_expr(p);
+    AstNode *n = ast_for(p->arena, target, iter, loc);
+    n->u.for_stmt.body = parse_block(p);
+    if (match(p, T_ELSE)) n->u.for_stmt.else_branch = parse_block(p);
+    return n;
+}
+
+/* Parse a function parameter list. Supports plain names, annotated names
+ * (name: type), and default values (name = expr). */
+static void parse_params(Parser *p, AstNode *fn) {
+    expect(p, T_LPAREN, "'('");
+    while (!check(p, T_RPAREN) && !p->had_error) {
+        const SxlToken *t = expect(p, T_NAME, "parameter name");
+        char *pname = ast_strdup(p->arena, t->name, t->name_len);
+        AstNode *def = NULL;
+        /* annotation: name: Type */
+        if (match(p, T_COLON)) {
+            /* skip type expression - we don't enforce it yet */
+            parse_expr(p);
+        }
+        if (match(p, T_ASSIGN)) {
+            def = parse_expr(p);
+        }
+        /* store */
+        if (fn->u.func.param_count >= fn->u.func.param_cap) {
+            fn->u.func.param_cap = fn->u.func.param_cap ? fn->u.func.param_cap * 2 : 4;
+            fn->u.func.params  = realloc(fn->u.func.params,  fn->u.func.param_cap * sizeof(char *));
+            fn->u.func.defaults = realloc(fn->u.func.defaults, fn->u.func.param_cap * sizeof(AstNode *));
+        }
+        fn->u.func.params[fn->u.func.param_count] = pname;
+        fn->u.func.defaults[fn->u.func.param_count] = def;
+        fn->u.func.param_count++;
+        if (!match(p, T_COMMA)) break;
+    }
+    expect(p, T_RPAREN, "')'");
+    /* optional return annotation: -> Type */
+    if (match(p, T_ARROW)) parse_expr(p);
+}
+
+static AstNode *parse_func(Parser *p, bool is_async) {
+    SxlLoc loc = advance(p)->loc;  /* def / async */
+    if (is_async) expect(p, T_DEF, "'def'");
+    const SxlToken *t = expect(p, T_NAME, "function name");
+    AstNode *n = ast_func(p->arena, t->name, t->name_len, loc);
+    n->u.func.is_async = is_async;
+    parse_params(p, n);
+    n->u.func.body = parse_block(p);
+    return n;
+}
+
+static AstNode *parse_class(Parser *p) {
+    SxlLoc loc = advance(p)->loc;  /* class */
+    const SxlToken *t = expect(p, T_NAME, "class name");
+    AstNode *n = ast_class(p->arena, t->name, t->name_len, loc);
+    if (match(p, T_LPAREN)) {
+        while (!check(p, T_RPAREN) && !p->had_error) {
+            AstNode *base = parse_expr(p);
+            if (n->u.class_def.base_count >= n->u.class_def.base_cap) {
+                n->u.class_def.base_cap = n->u.class_def.base_cap ? n->u.class_def.base_cap * 2 : 2;
+                n->u.class_def.bases = realloc(n->u.class_def.bases,
+                    n->u.class_def.base_cap * sizeof(AstNode *));
+            }
+            n->u.class_def.bases[n->u.class_def.base_count++] = base;
+            if (!match(p, T_COMMA)) break;
+        }
+        expect(p, T_RPAREN, "')'");
+    }
+    n->u.class_def.body = parse_block(p);
+    return n;
+}
+
+static AstNode *parse_import(Parser *p, bool from_form) {
+    SxlLoc loc = advance(p)->loc;  /* import or from */
+    AstNode *n = ast_import(p->arena, loc);
+    if (from_form) {
+        /* from X import a, b, c  /  from X import * */
+        const SxlToken *t = expect(p, T_NAME, "module name");
+        /* dotted module name */
+        char buf[256]; size_t blen = 0;
+        memcpy(buf, t->name, t->name_len); blen = t->name_len;
+        while (match(p, T_DOT)) {
+            const SxlToken *nt = expect(p, T_NAME, "name");
+            buf[blen++] = '.';
+            memcpy(buf + blen, nt->name, nt->name_len); blen += nt->name_len;
+        }
+        n->u.import.module = ast_strdup(p->arena, buf, blen);
+        n->u.import.module_len = blen;
+        expect(p, T_IMPORT, "'import'");
+        /* names */
+        while (true) {
+            const SxlToken *nt = expect(p, T_NAME, "name");
+            char *nm = ast_strdup(p->arena, nt->name, nt->name_len);
+            if (n->u.import.name_count >= n->u.import.name_cap) {
+                n->u.import.name_cap = n->u.import.name_cap ? n->u.import.name_cap * 2 : 4;
+                n->u.import.names = realloc(n->u.import.names, n->u.import.name_cap * sizeof(char *));
+            }
+            n->u.import.names[n->u.import.name_count++] = nm;
+            if (!match(p, T_COMMA)) break;
+        }
+    } else {
+        /* import X  /  import X as Y */
+        const SxlToken *t = expect(p, T_NAME, "module name");
+        char buf[256]; size_t blen = 0;
+        memcpy(buf, t->name, t->name_len); blen = t->name_len;
+        while (match(p, T_DOT)) {
+            const SxlToken *nt = expect(p, T_NAME, "name");
+            buf[blen++] = '.';
+            memcpy(buf + blen, nt->name, nt->name_len); blen += nt->name_len;
+        }
+        char *mod = ast_strdup(p->arena, buf, blen);
+        if (n->u.import.name_count >= n->u.import.name_cap) {
+            n->u.import.name_cap = 4;
+            n->u.import.names = realloc(n->u.import.names, n->u.import.name_cap * sizeof(char *));
+        }
+        n->u.import.names[n->u.import.name_count++] = mod;
+        /* For plain `import X`, module stays NULL so the evaluator treats the
+         * name as the module to bind (not as a member of a module). */
+        if (match(p, T_AS)) {
+            const SxlToken *a = expect(p, T_NAME, "alias");
+            n->u.import.alias = ast_strdup(p->arena, a->name, a->name_len);
+            n->u.import.alias_len = a->name_len;
+        }
+    }
+    return n;
+}
+
+/* ---------- statements ---------- */
+
+static AstNode *parse_statement(Parser *p) {
+    skip_newlines(p);
+    const SxlToken *t = peek(p);
+    switch (t->kind) {
+        case T_IF:       return parse_if(p);
+        case T_WHILE:    return parse_while(p);
+        case T_FOR:      return parse_for(p);
+        case T_DEF:      return parse_func(p, false);
+        case T_ASYNC:    return parse_func(p, true);
+        case T_CLASS:    return parse_class(p);
+        case T_IMPORT:   return parse_import(p, false);
+        case T_FROM:     return parse_import(p, true);
+        case T_PASS:     advance(p); return ast_pass(p->arena, t->loc);
+        case T_BREAK:    advance(p); return ast_break(p->arena, t->loc);
+        case T_CONTINUE: advance(p); return ast_continue(p->arena, t->loc);
+        case T_RETURN: {
+            advance(p);
+            AstNode *v = NULL;
+            if (!check(p, T_NEWLINE) && !check(p, T_EOF) && !check(p, T_DEDENT)) {
+                v = parse_expr(p);
+            }
+            return ast_return(p->arena, v, t->loc);
+        }
+        case T_GLOBAL:
+        case T_NONLOCAL: {
+            SxlLoc loc = advance(p)->loc;
+            AstNode *n = ast_alloc(p->arena, AST_GLOBAL, loc);
+            while (true) {
+                const SxlToken *nt = expect(p, T_NAME, "name");
+                char *nm = ast_strdup(p->arena, nt->name, nt->name_len);
+                if (n->u.names_list.name_count >= n->u.names_list.name_cap) {
+                    n->u.names_list.name_cap = n->u.names_list.name_cap ? n->u.names_list.name_cap * 2 : 4;
+                    n->u.names_list.names = realloc(n->u.names_list.names, n->u.names_list.name_cap * sizeof(char *));
+                }
+                n->u.names_list.names[n->u.names_list.name_count++] = nm;
+                if (!match(p, T_COMMA)) break;
+            }
+            return n;
+        }
+        case T_TRY: {
+            SxlLoc loc = advance(p)->loc;
+            AstNode *n = ast_alloc(p->arena, AST_TRY, loc);
+            n->u.try_stmt.try_body = (AstNode *)parse_block(p);
+            while (check(p, T_EXCEPT)) {
+                SxlLoc eloc = advance(p)->loc;
+                AstNode *h = ast_alloc(p->arena, AST_TRY, eloc); /* reuse, but mark */
+                h->kind = AST_TRY; /* we'll treat handler via except_handler */
+                char *ename = NULL; size_t elen = 0;
+                if (!check(p, T_COLON)) {
+                    const SxlToken *nt = expect(p, T_NAME, "exception name");
+                    ename = ast_strdup(p->arena, nt->name, nt->name_len);
+                    elen = nt->name_len;
+                    if (match(p, T_AS)) {
+                        const SxlToken *at = expect(p, T_NAME, "name");
+                        (void)at;
+                    }
+                }
+                AstBlock *hb = parse_block(p);
+                /* store handler as AST node: reuse kwarg-like field */
+                h->u.kwarg.key = ename;
+                h->u.kwarg.key_len = elen;
+                h->u.kwarg.value = (AstNode *)hb;
+                if (n->u.try_stmt.handler_count >= n->u.try_stmt.handler_cap) {
+                    n->u.try_stmt.handler_cap = n->u.try_stmt.handler_cap ? n->u.try_stmt.handler_cap * 2 : 2;
+                    n->u.try_stmt.handlers = realloc(n->u.try_stmt.handlers,
+                        n->u.try_stmt.handler_cap * sizeof(AstNode *));
+                }
+                n->u.try_stmt.handlers[n->u.try_stmt.handler_count++] = h;
+            }
+            if (match(p, T_ELSE)) n->u.try_stmt.else_branch = parse_block(p);
+            if (match(p, T_FINALLY)) n->u.try_stmt.finally_branch = parse_block(p);
+            return n;
+        }
+        case T_RAISE: {
+            SxlLoc loc = advance(p)->loc;
+            AstNode *n = ast_alloc(p->arena, AST_RAISE, loc);
+            if (!check(p, T_NEWLINE) && !check(p, T_EOF)) {
+                n->u.raise.exc = parse_expr(p);
+            }
+            return n;
+        }
+        default: {
+            /* expression statement or assignment */
+            AstNode *e = parse_expr(p);
+            /* Variable type annotation: `name: Type = value` or `name: Type`.
+             * We consume the annotation expression so it is syntactically
+             * valid, then continue as if it were a plain assignment. */
+            if (e->kind == AST_NAME && check(p, T_COLON)) {
+                advance(p);
+                parse_expr(p);  /* consume the type annotation */
+            }
+            if (check(p, T_ASSIGN)) {
+                advance(p);
+                AstNode *v = parse_expr(p);
+                /* chained: a = b = c */
+                while (check(p, T_ASSIGN)) {
+                    advance(p);
+                    AstNode *v2 = parse_expr(p);
+                    v = ast_assign(p->arena, v, v2, e->loc);
+                }
+                return ast_assign(p->arena, e, v, e->loc);
+            }
+            if (check(p, T_PLUSEQ) || check(p, T_MINUSEQ) || check(p, T_STAREQ) ||
+                check(p, T_SLASHEQ) || check(p, T_PERCENTEQ) || check(p, T_DSLASHEQ) ||
+                check(p, T_DSTAREQ)) {
+                SxlTokKind k = advance(p)->kind;
+                BinOpKind op = BIN_ADD;
+                switch (k) {
+                    case T_PLUSEQ: op = BIN_ADD; break;
+                    case T_MINUSEQ: op = BIN_SUB; break;
+                    case T_STAREQ: op = BIN_MUL; break;
+                    case T_SLASHEQ: op = BIN_DIV; break;
+                    case T_PERCENTEQ: op = BIN_MOD; break;
+                    case T_DSLASHEQ: op = BIN_FLOORDIV; break;
+                    case T_DSTAREQ: op = BIN_POW; break;
+                    default: break;
+                }
+                AstNode *v = parse_expr(p);
+                return ast_augassign(p->arena, op, e, v, e->loc);
+            }
+            return ast_expr_stmt(p->arena, e);
+        }
+    }
+}
+
+/* ---------- expression ladder ---------- */
+
+static AstNode *parse_atom(Parser *p) {
+    const SxlToken *t = peek(p);
+    switch (t->kind) {
+        case T_INT:    advance(p); return ast_int(p->arena, t->ival, t->loc);
+        case T_FLOAT:  advance(p); return ast_float(p->arena, t->fval, t->loc);
+        case T_STRING: {
+            advance(p);
+            /* adjacent string literals concatenate */
+            AstNode *first = ast_string(p->arena, t->str, t->len, t->loc);
+            while (check(p, T_STRING)) {
+                const SxlToken *s2 = advance(p);
+                /* concatenate */
+                size_t newlen = first->u.string.len + s2->len;
+                char *buf = malloc(newlen + 1);
+                memcpy(buf, first->u.string.v, first->u.string.len);
+                memcpy(buf + first->u.string.len, s2->str, s2->len);
+                buf[newlen] = 0;
+                first->u.string.v = buf;  /* leak old; arena owns it */
+                first->u.string.len = newlen;
+            }
+            return first;
+        }
+        case T_TRUE:   advance(p); return ast_bool(p->arena, true, t->loc);
+        case T_FALSE:  advance(p); return ast_bool(p->arena, false, t->loc);
+        case T_NONE:   advance(p); return ast_none(p->arena, t->loc);
+        case T_NAME:   advance(p); return ast_name(p->arena, t->name, t->name_len, t->loc);
+        case T_LPAREN: {
+            SxlLoc lparen = advance(p)->loc;
+            if (match(p, T_RPAREN)) {
+                /* empty tuple */
+                AstNode *t = ast_list(p->arena, lparen);
+                t->kind = AST_TUPLE;
+                return t;
+            }
+            AstNode *e = parse_expr(p);
+            if (match(p, T_COMMA)) {
+                /* tuple */
+                AstNode *lst = ast_list(p->arena, lparen);
+                lst->kind = AST_TUPLE;
+                if (lst->u.list.capacity == 0) { lst->u.list.capacity = 4; lst->u.list.items = malloc(4*sizeof(AstNode*)); }
+                lst->u.list.items[lst->u.list.count++] = e;
+                while (!check(p, T_RPAREN) && !p->had_error) {
+                    AstNode *item = parse_expr(p);
+                    if (lst->u.list.count >= lst->u.list.capacity) {
+                        lst->u.list.capacity *= 2;
+                        lst->u.list.items = realloc(lst->u.list.items, lst->u.list.capacity*sizeof(AstNode*));
+                    }
+                    lst->u.list.items[lst->u.list.count++] = item;
+                    if (!match(p, T_COMMA)) break;
+                }
+                expect(p, T_RPAREN, "')'");
+                return lst;
+            }
+            expect(p, T_RPAREN, "')'");
+            return e;
+        }
+        case T_LBRACKET: {
+            advance(p);
+            AstNode *lst = ast_list(p->arena, t->loc);
+            if (lst->u.list.capacity == 0) { lst->u.list.capacity = 8; lst->u.list.items = malloc(8*sizeof(AstNode*)); }
+            if (!check(p, T_RBRACKET)) {
+                while (!p->had_error) {
+                    AstNode *e = parse_expr(p);
+                    if (lst->u.list.count >= lst->u.list.capacity) {
+                        lst->u.list.capacity *= 2;
+                        lst->u.list.items = realloc(lst->u.list.items, lst->u.list.capacity*sizeof(AstNode*));
+                    }
+                    lst->u.list.items[lst->u.list.count++] = e;
+                    if (!match(p, T_COMMA)) break;
+                    if (check(p, T_RBRACKET)) break;
+                }
+            }
+            expect(p, T_RBRACKET, "']'");
+            return lst;
+        }
+        case T_LBRACE: {
+            advance(p);
+            AstNode *d = ast_dict(p->arena, t->loc);
+            if (d->u.dict.key_cap == 0) {
+                d->u.dict.key_cap = 8; d->u.dict.keys = malloc(8*sizeof(AstNode*));
+                d->u.dict.val_cap = 8; d->u.dict.vals = malloc(8*sizeof(AstNode*));
+            }
+            if (!check(p, T_RBRACE)) {
+                while (!p->had_error) {
+                    AstNode *k = parse_expr(p);
+                    expect(p, T_COLON, "':'");
+                    AstNode *v = parse_expr(p);
+                    if (d->u.dict.key_count >= d->u.dict.key_cap) {
+                        d->u.dict.key_cap *= 2; d->u.dict.keys = realloc(d->u.dict.keys, d->u.dict.key_cap*sizeof(AstNode*));
+                        d->u.dict.val_cap = d->u.dict.key_cap; d->u.dict.vals = realloc(d->u.dict.vals, d->u.dict.val_cap*sizeof(AstNode*));
+                    }
+                    d->u.dict.keys[d->u.dict.key_count] = k;
+                    d->u.dict.vals[d->u.dict.val_count] = v;
+                    d->u.dict.key_count++; d->u.dict.val_count++;
+                    if (!match(p, T_COMMA)) break;
+                    if (check(p, T_RBRACE)) break;
+                }
+            }
+            expect(p, T_RBRACE, "'}'");
+            return d;
+        }
+        case T_MINUS: case T_PLUS: case T_NOT: case T_TILDE: {
+            /* handled by unary parser, but allow here as fallback */
+            UnaryOpKind op = UN_NEG;
+            if (t->kind == T_PLUS) op = UN_POS;
+            else if (t->kind == T_NOT) op = UN_NOT;
+            else if (t->kind == T_TILDE) op = UN_BITNOT;
+            advance(p);
+            AstNode *operand = parse_atom(p);
+            return ast_unary(p->arena, op, operand, t->loc);
+        }
+        default: {
+            char buf[128];
+            snprintf(buf, sizeof(buf), "Unexpected token '%s' in expression",
+                     sxl_tok_kind_name(t->kind));
+            parse_error(p, t->loc, buf);
+            advance(p);
+            return ast_none(p->arena, t->loc);
+        }
+    }
+}
+
+/* Postfix: call, index, attribute access. */
+static AstNode *parse_postfix(Parser *p) {
+    AstNode *e = parse_atom(p);
+    while (true) {
+        const SxlToken *t = peek(p);
+        if (t->kind == T_LPAREN) {
+            advance(p);
+            AstNode *call = ast_call(p->arena, e, t->loc);
+            if (call->u.call.arg_cap == 0) { call->u.call.arg_cap = 4; call->u.call.args = malloc(4*sizeof(AstNode*)); }
+            if (call->u.call.kw_cap == 0) { call->u.call.kw_cap = 4; call->u.call.kwargs = malloc(4*sizeof(AstNode*)); }
+            while (!check(p, T_RPAREN) && !p->had_error) {
+                /* kwarg? name = expr */
+                if (peek(p)->kind == T_NAME && peek_at(p, 1)->kind == T_ASSIGN) {
+                    const SxlToken *nt = advance(p);
+                    advance(p); /* = */
+                    AstNode *v = parse_expr(p);
+                    AstNode *kw = ast_alloc(p->arena, AST_KWARG, nt->loc);
+                    kw->u.kwarg.key = ast_strdup(p->arena, nt->name, nt->name_len);
+                    kw->u.kwarg.key_len = nt->name_len;
+                    kw->u.kwarg.value = v;
+                    if (call->u.call.kw_count >= call->u.call.kw_cap) {
+                        call->u.call.kw_cap *= 2;
+                        call->u.call.kwargs = realloc(call->u.call.kwargs, call->u.call.kw_cap*sizeof(AstNode*));
+                    }
+                    call->u.call.kwargs[call->u.call.kw_count++] = kw;
+                } else {
+                    AstNode *a = parse_expr(p);
+                    if (call->u.call.arg_count >= call->u.call.arg_cap) {
+                        call->u.call.arg_cap *= 2;
+                        call->u.call.args = realloc(call->u.call.args, call->u.call.arg_cap*sizeof(AstNode*));
+                    }
+                    call->u.call.args[call->u.call.arg_count++] = a;
+                }
+                if (!match(p, T_COMMA)) break;
+            }
+            expect(p, T_RPAREN, "')'");
+            e = call;
+        } else if (t->kind == T_LBRACKET) {
+            advance(p);
+            AstNode *idx = NULL;
+            AstNode *start = NULL, *stop = NULL, *step = NULL;
+            bool is_slice = false;
+            if (!check(p, T_COLON)) {
+                idx = parse_expr(p);
+            }
+            if (match(p, T_COLON)) {
+                is_slice = true;
+                start = idx; idx = NULL;
+                if (!check(p, T_COLON) && !check(p, T_RBRACKET)) stop = parse_expr(p);
+                if (match(p, T_COLON)) {
+                    if (!check(p, T_RBRACKET)) step = parse_expr(p);
+                }
+            }
+            expect(p, T_RBRACKET, "']'");
+            AstNode *n = ast_alloc(p->arena, AST_INDEX, t->loc);
+            n->u.index.obj = e;
+            n->u.index.index = idx;
+            n->u.index.slice_start = start;
+            n->u.index.slice_stop = stop;
+            n->u.index.slice_step = step;
+            n->u.index.is_slice = is_slice;
+            e = n;
+        } else if (t->kind == T_DOT) {
+            advance(p);
+            const SxlToken *nt = expect(p, T_NAME, "attribute name");
+            e = ast_attr(p->arena, e, nt->name, nt->name_len, t->loc);
+        } else break;
+    }
+    return e;
+}
+
+static AstNode *parse_unary(Parser *p) {
+    const SxlToken *t = peek(p);
+    if (t->kind == T_MINUS || t->kind == T_PLUS || t->kind == T_NOT || t->kind == T_TILDE) {
+        UnaryOpKind op = UN_NEG;
+        if (t->kind == T_PLUS) op = UN_POS;
+        else if (t->kind == T_NOT) op = UN_NOT;
+        else if (t->kind == T_TILDE) op = UN_BITNOT;
+        advance(p);
+        AstNode *operand = parse_unary(p);
+        return ast_unary(p->arena, op, operand, t->loc);
+    }
+    return parse_postfix(p);
+}
+
+static AstNode *parse_power(Parser *p) {
+    AstNode *base = parse_unary(p);
+    if (match(p, T_DSTAR)) {
+        AstNode *exp = parse_unary(p);
+        return ast_binop(p->arena, BIN_POW, base, exp, base->loc);
+    }
+    return base;
+}
+
+static AstNode *parse_mul(Parser *p) {
+    AstNode *l = parse_power(p);
+    while (true) {
+        const SxlToken *t = peek(p);
+        BinOpKind op;
+        if (t->kind == T_STAR) op = BIN_MUL;
+        else if (t->kind == T_SLASH) op = BIN_DIV;
+        else if (t->kind == T_PERCENT) op = BIN_MOD;
+        else if (t->kind == T_DSLASH) op = BIN_FLOORDIV;
+        else break;
+        advance(p);
+        AstNode *r = parse_power(p);
+        l = ast_binop(p->arena, op, l, r, t->loc);
+    }
+    return l;
+}
+
+static AstNode *parse_add(Parser *p) {
+    AstNode *l = parse_mul(p);
+    while (true) {
+        const SxlToken *t = peek(p);
+        BinOpKind op;
+        if (t->kind == T_PLUS) op = BIN_ADD;
+        else if (t->kind == T_MINUS) op = BIN_SUB;
+        else break;
+        advance(p);
+        AstNode *r = parse_mul(p);
+        l = ast_binop(p->arena, op, l, r, t->loc);
+    }
+    return l;
+}
+
+static AstNode *parse_shift(Parser *p) {
+    AstNode *l = parse_add(p);
+    while (true) {
+        const SxlToken *t = peek(p);
+        BinOpKind op;
+        if (t->kind == T_DLT) op = BIN_SHL;
+        else if (t->kind == T_DGT) op = BIN_SHR;
+        else break;
+        advance(p);
+        AstNode *r = parse_add(p);
+        l = ast_binop(p->arena, op, l, r, t->loc);
+    }
+    return l;
+}
+
+static AstNode *parse_bitand(Parser *p) {
+    AstNode *l = parse_shift(p);
+    while (check(p, T_AMP)) {
+        const SxlToken *t = advance(p);
+        AstNode *r = parse_shift(p);
+        l = ast_binop(p->arena, BIN_AND, l, r, t->loc);
+    }
+    return l;
+}
+static AstNode *parse_bitxor(Parser *p) {
+    AstNode *l = parse_bitand(p);
+    while (check(p, T_CARET)) {
+        const SxlToken *t = advance(p);
+        AstNode *r = parse_bitand(p);
+        l = ast_binop(p->arena, BIN_XOR, l, r, t->loc);
+    }
+    return l;
+}
+static AstNode *parse_bitor(Parser *p) {
+    AstNode *l = parse_bitxor(p);
+    while (check(p, T_PIPE)) {
+        const SxlToken *t = advance(p);
+        AstNode *r = parse_bitxor(p);
+        l = ast_binop(p->arena, BIN_OR, l, r, t->loc);
+    }
+    return l;
+}
+
+static AstNode *parse_compare(Parser *p) {
+    AstNode *l = parse_bitor(p);
+    while (true) {
+        const SxlToken *t = peek(p);
+        CmpOpKind op;
+        switch (t->kind) {
+            case T_EQ: op = CMP_EQ; break;
+            case T_NE: op = CMP_NE; break;
+            case T_LT: op = CMP_LT; break;
+            case T_GT: op = CMP_GT; break;
+            case T_LE: op = CMP_LE; break;
+            case T_GE: op = CMP_GE; break;
+            case T_IN: op = CMP_IN; break;
+            case T_IS: {
+                advance(p);
+                if (match(p, T_NOT)) op = CMP_ISNOT;
+                else op = CMP_IS;
+                AstNode *r = parse_bitor(p);
+                l = ast_compare(p->arena, op, l, r, t->loc);
+                continue;
+            }
+            case T_NOT: {
+                /* "not in" */
+                if (peek_at(p, 1)->kind == T_IN) {
+                    advance(p); advance(p);
+                    op = CMP_NOTIN;
+                    AstNode *r = parse_bitor(p);
+                    l = ast_compare(p->arena, op, l, r, t->loc);
+                    continue;
+                }
+                return l;
+            }
+            default: return l;
+        }
+        advance(p);
+        if (t->kind == T_IN && check(p, T_NOT)) { advance(p); op = CMP_NOTIN; }
+        AstNode *r = parse_bitor(p);
+        l = ast_compare(p->arena, op, l, r, t->loc);
+    }
+}
+
+static AstNode *parse_not(Parser *p) {
+    if (check(p, T_NOT)) {
+        const SxlToken *t = advance(p);
+        AstNode *operand = parse_not(p);
+        return ast_unary(p->arena, UN_NOT, operand, t->loc);
+    }
+    return parse_compare(p);
+}
+
+static AstNode *parse_and(Parser *p) {
+    AstNode *l = parse_not(p);
+    while (check(p, T_AND)) {
+        const SxlToken *t = advance(p);
+        AstNode *r = parse_not(p);
+        l = ast_logical(p->arena, false, l, r, t->loc);
+    }
+    return l;
+}
+
+static AstNode *parse_or(Parser *p) {
+    AstNode *l = parse_and(p);
+    while (check(p, T_OR)) {
+        const SxlToken *t = advance(p);
+        AstNode *r = parse_and(p);
+        l = ast_logical(p->arena, true, l, r, t->loc);
+    }
+    return l;
+}
+
+static AstNode *parse_test(Parser *p) {
+    AstNode *cond = parse_or(p);
+    if (match(p, T_IF)) {
+        AstNode *test = parse_or(p);
+        expect(p, T_ELSE, "'else'");
+        AstNode *else_branch = parse_test(p);
+        AstNode *n = ast_alloc(p->arena, AST_TERNARY, cond->loc);
+        n->u.ternary.cond = test;
+        n->u.ternary.then_branch = cond;
+        n->u.ternary.else_branch = else_branch;
+        return n;
+    }
+    return cond;
+}
+
+static AstNode *parse_expr(Parser *p) {
+    return parse_test(p);
+}
+
+/* ---------- top-level ---------- */
+
+SxlParseResult sxl_parse(const SxlToken *tokens, size_t count, const char *file) {
+    Parser p = {0};
+    p.toks = tokens;
+    p.count = count;
+    p.arena = NULL;  /* will own via result */
+    p.file = file;
+
+    SxlParseResult result = {0};
+    ast_arena_init(&result.arena);
+    p.arena = &result.arena;
+
+    AstBlock *prog = ast_block_new(p.arena);
+    result.program = prog;
+
+    while (p.pos < p.count && !p.had_error) {
+        skip_newlines(&p);
+        if (peek(&p)->kind == T_EOF) break;
+        AstNode *s = parse_statement(&p);
+        if (s) ast_block_push(p.arena, prog, s);
+        /* consume trailing newlines / semicolons */
+        while (match(&p, T_NEWLINE) || match(&p, T_SEMI)) ;
+    }
+
+    result.error = p.error;
+    if (p.had_error && !result.error.message) {
+        result.error.message = strdup("Parse error");
+    }
+    return result;
+}
+
+void sxl_parse_free(SxlParseResult *r) {
+    if (!r) return;
+    /* Free per-node auxiliary mallocs (lists, dicts, params, etc.) that the
+     * arena does not own. The arena frees the nodes themselves. */
+    /* This is best-effort; for a CLI run we just leak and exit. To avoid
+     * spending pages of code on cleanup, we only free the arena and error. */
+    free(r->error.message);
+    r->error.message = NULL;
+    ast_arena_free(&r->arena);
+    r->program = NULL;
+}

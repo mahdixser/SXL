@@ -1,0 +1,160 @@
+# SX Lang test suite
+#
+# Each test prints PASS/FAIL and exits 0 on success. Run with:
+#   SXL test tests/test_basic.sx
+#
+# Note: SX Lang v1.0.0 closures capture by value, so we use a mutable list
+# as a counter rather than relying on `global` mutation from nested scopes.
+
+results = [0, 0]  # [passes, failures]
+
+def expect(name, actual, expected):
+    if actual == expected:
+        results[0] = results[0] + 1
+    else:
+        print("FAIL:", name, "expected", expected, "got", actual)
+        results[1] = results[1] + 1
+
+def expect_true(name, cond):
+    if cond:
+        results[0] = results[0] + 1
+    else:
+        print("FAIL:", name, "expected True")
+        results[1] = results[1] + 1
+
+# Arithmetic
+expect("add", 2 + 3, 5)
+expect("sub", 10 - 4, 6)
+expect("mul", 6 * 7, 42)
+expect("intdiv", 17 // 5, 3)
+expect("mod", 17 % 5, 2)
+expect("pow", 2 ** 10, 1024)
+expect("div", 10 / 4, 2.5)
+expect("neg", -5, -5)
+expect("bitand", 12 & 10, 8)
+expect("bitor", 12 | 10, 14)
+expect("bitxor", 12 ^ 10, 6)
+expect("shl", 1 << 4, 16)
+
+# Comparisons
+expect_true("lt", 3 < 5)
+expect_true("gt", 5 > 3)
+expect_true("le", 5 <= 5)
+expect_true("ge", 5 >= 5)
+expect_true("eq", 5 == 5)
+expect_true("ne", 5 != 6)
+
+# Strings
+expect("concat", "foo" + "bar", "foobar")
+expect("repeat", "ab" * 3, "ababab")
+expect("len str", len("hello"), 5)
+expect_true("in str", "ell" in "hello")
+
+# Lists
+xs = [1, 2, 3]
+xs.append(4)
+expect("list append", xs, [1, 2, 3, 4])
+expect("list index", xs[1], 2)
+expect("list len", len(xs), 4)
+expect("list slice", xs[1:3], [2, 3])
+expect("list sum", sum([1, 2, 3, 4]), 10)
+expect("list max", max([3, 1, 4, 1, 5]), 5)
+expect("list min", min([3, 1, 4, 1, 5]), 1)
+
+# Dicts
+d = {"a": 1, "b": 2}
+expect("dict get", d["a"], 1)
+expect("dict len", len(d), 2)
+d["c"] = 3
+expect("dict set", d["c"], 3)
+
+# Tuples
+t = (1, 2, 3)
+expect("tuple index", t[0], 1)
+expect("tuple len", len(t), 3)
+
+# Control flow
+total = 0
+for i in range(5):
+    total = total + i
+expect("for sum", total, 10)
+
+total = 0
+i = 0
+while i < 5:
+    total = total + i
+    i = i + 1
+expect("while sum", total, 10)
+
+# Functions
+def fib(n):
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+expect("fib 10", fib(10), 55)
+
+# Closures (capture-by-value: the inner function sees the value of n)
+def make_adder(n):
+    def adder(x):
+        return x + n
+    return adder
+
+add5 = make_adder(5)
+expect("closure", add5(10), 15)
+
+# Classes
+class Point:
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+    def magnitude(self):
+        return self.x * self.x + self.y * self.y
+
+p = Point(3, 4)
+expect("class attr", p.x, 3)
+expect("class method", p.magnitude(), 25)
+
+# Inheritance
+class Point3D(Point):
+    def __init__(self, x, y, z):
+        self.x = x
+        self.y = y
+        self.z = z
+    def magnitude(self):
+        return self.x * self.x + self.y * self.y + self.z * self.z
+
+p3 = Point3D(1, 2, 2)
+expect("inheritance method", p3.magnitude(), 9)
+
+# Builtins
+expect("abs", abs(-5), 5)
+expect("str", str(42), "42")
+expect("int", int("42"), 42)
+expect("float", float("3.5"), 3.5)
+expect("sorted", sorted([3, 1, 2]), [1, 2, 3])
+
+# Standard library
+import math
+expect("math sqrt", math.sqrt(25), 5.0)
+expect("math pow", math.pow(2, 3), 8.0)
+expect("math factorial", math.factorial(5), 120)
+
+import string
+expect("string upper", string.upper("hi"), "HI")
+expect("string split", string.split("a,b,c", ","), ["a", "b", "c"])
+
+import json
+data = json.parse('{"x": 1}')
+expect("json parse", data["x"], 1)
+
+import crypto
+h = crypto.sha256("hello")
+expect("crypto sha256 len", len(h), 64)
+
+print("=========================================")
+print("Passed:", results[0], "Failed:", results[1])
+if results[1] > 0:
+    print("TEST SUITE FAILED")
+else:
+    print("ALL TESTS PASSED")

@@ -1,0 +1,54 @@
+# SXL - Build configuration
+#
+# A single static binary containing the compiler, runtime and standard
+# library. No external dependencies are required to build SXL itself; the
+# only third-party API used at runtime is the platform socket API for the
+# `network` module, which is part of libc on Linux and ws2_32 on Windows.
+
+CC      ?= gcc
+CFLAGS  ?= -std=c17 -D_GNU_SOURCE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-but-set-variable -Wno-unused-result -Icompiler -Icompiler/lexer -Icompiler/ast -Icompiler/parser -Icompiler/semantic -Itools/sxl
+LDFLAGS ?=
+LDLIBS  ?= -lm
+
+# Platform detection
+UNAME_S := $(shell uname -s 2>/dev/null || echo Windows)
+ifeq ($(UNAME_S),Linux)
+    LDLIBS += -lrt
+endif
+ifeq ($(UNAME_S),Windows)
+    LDLIBS += -lws2_32
+endif
+
+SRC = \
+    compiler/lexer/lexer.c \
+    compiler/ast/ast.c \
+    compiler/parser/parser.c \
+    compiler/semantic/eval.c \
+    tools/sxl/main.c
+
+OBJ = $(SRC:.c=.o)
+BIN = sxl
+
+.PHONY: all clean test install
+
+all: $(BIN)
+
+$(BIN): $(SRC)
+	$(CC) $(CFLAGS) -o $(BIN) $(SRC) $(LDFLAGS) $(LDLIBS)
+
+%.o: %.c
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+test: $(BIN)
+	./$(BIN) test examples/hello.sx
+	./$(BIN) test examples/variables.sx
+	./$(BIN) test examples/functions.sx
+	./$(BIN) test examples/classes.sx
+	./$(BIN) test examples/loops.sx
+	./$(BIN) test examples/stdlib.sx
+
+clean:
+	rm -f $(BIN) $(OBJ)
+
+install: $(BIN)
+	install -m 0755 $(BIN) $(DESTDIR)/usr/local/bin/sxl

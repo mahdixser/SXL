@@ -1,0 +1,60 @@
+# SX Lang - Standard library tour
+#
+# Shows the core standard library modules that ship with SXL: math, string,
+# json, crypto, os, time, random, system and security.
+
+import math
+import string
+import json
+import crypto
+import os
+import time
+import random
+import system
+import security
+
+# Math.
+print("sqrt(25) =", math.sqrt(25))
+print("pow(2, 10) =", math.pow(2, 10))
+print("sin(0) =", math.sin(0))
+print("factorial(5) =", math.factorial(5))
+print("pi =", math.pi)
+
+# String utilities.
+print(string.upper("hello"))
+print(string.lower("HELLO"))
+print(string.split("a,b,c", ","))
+print(string.trim("  hello  "))
+print(string.contains("hello world", "world"))
+
+# JSON parse and stringify.
+data = json.parse('{"name": "SX", "version": 1}')
+print("parsed name:", data["name"])
+text = json.stringify({"greeting": "hello", "count": 42})
+print("stringified:", text)
+
+# Cryptography.
+print("sha256('Hello World') =", crypto.sha256("Hello World"))
+print("random bytes len:", len(crypto.random_bytes(16)))
+
+# OS.
+print("platform:", os.platform())
+print("cpu count:", os.cpu_count())
+print("cwd:", os.cwd())
+
+# Time.
+print("now:", time.now())
+
+# Random.
+random.seed(42)
+print("random int 1..100:", random.int(1, 100))
+print("random float:", random.float())
+
+# System.
+print("arch:", system.arch())
+print("features:", system.features())
+
+# Security (file hash; uses this very file as input).
+result = security.hash_file("examples/stdlib.sx")
+print("file sha256:", result.sha256)
+print("file size:", result.size)

@@ -1,0 +1,214 @@
+# SX Lang Standard Library Reference
+
+The SXL standard library ships with the toolchain. Modules are imported with
+`import name`. The built-in functions listed first are available without any
+import.
+
+## Built-in functions
+
+### `print(*args)`
+Prints all arguments separated by spaces, followed by a newline.
+
+### `input(prompt = "")`
+Prints the prompt (if given) and reads one line from stdin, without the
+trailing newline.
+
+### `len(x)`
+Returns the length of a string, list, tuple, dict or range.
+
+### `range(stop)` / `range(start, stop)` / `range(start, stop, step)`
+Returns a lazy range object usable in `for` loops and `len`.
+
+### `type(x)`
+Returns a string describing the type of `x` (`"int"`, `"string"`, `"list"`,
+`"dict"`, `"function"`, `"class"`, `"instance"`, ...).
+
+### `str(x)` / `repr(x)`
+Returns the string form of `x`. `repr` produces a debug-style form (strings
+are quoted, escapes shown).
+
+### `int(x)` / `float(x)` / `bool(x)`
+Converts `x` to the named type.
+
+### `abs(x)`
+Returns the absolute value of a number.
+
+### `sum(iterable, start = 0)`
+Returns the sum of all elements plus `start`.
+
+### `min(*args)` / `max(*args)`
+Returns the smallest/largest argument, or the smallest/largest element of a
+single iterable argument.
+
+### `sorted(iterable)`
+Returns a new list containing the elements of the iterable in ascending
+order.
+
+### `enumerate(iterable, start = 0)`
+Returns a list of `(index, item)` tuples.
+
+### `zip(*iterables)`
+Returns a list of tuples, the i-th tuple containing the i-th element of each
+iterable. Stops when the shortest iterable is exhausted.
+
+### `list(iterable)` / `tuple(iterable)` / `dict(iterable)`
+Construct the named collection from an iterable.
+
+### `ord(c)` / `chr(n)`
+`ord` returns the code point of a single-character string. `chr` returns a
+single-character string for a code point.
+
+### `hex(n)`
+Returns the hex string of an integer, e.g. `"0xff"`.
+
+### `exit(code = 0)`
+Exits the process with the given code.
+
+## `math`
+
+Mathematical functions. Angles for trig functions are in radians.
+
+| Function      | Description                          |
+|---------------|--------------------------------------|
+| `math.sqrt(x)`| Square root                          |
+| `math.pow(a,b)`| `a` raised to the power `b`         |
+| `math.sin(x)` | Sine                                 |
+| `math.cos(x)` | Cosine                               |
+| `math.tan(x)` | Tangent                              |
+| `math.asin(x)`| Arc sine                             |
+| `math.acos(x)`| Arc cosine                           |
+| `math.atan(x)`| Arc tangent                          |
+| `math.log(x)` | Natural logarithm                    |
+| `math.log2(x)`| Base-2 logarithm                     |
+| `math.log10(x)`| Base-10 logarithm                   |
+| `math.exp(x)` | `e` raised to `x`                    |
+| `math.floor(x)`| Floor                               |
+| `math.ceil(x)`| Ceiling                              |
+| `math.abs(x)` | Absolute value                       |
+| `math.factorial(n)`| Integer factorial               |
+| `math.pi`     | 3.141592653589793...                 |
+| `math.e`      | 2.718281828459045...                 |
+
+## `fs` (also importable as `filesystem`)
+
+Filesystem operations.
+
+| Function             | Description                                  |
+|----------------------|----------------------------------------------|
+| `fs.read(path)`      | Read a file as a string                      |
+| `fs.write(path, s)`  | Write a string to a file, replacing contents |
+| `fs.append(path, s)` | Append a string to a file                    |
+| `fs.exists(path)`    | Return `True` if the path exists             |
+| `fs.delete(path)`    | Delete a file; return `True` on success      |
+| `fs.mkdir(path)`     | Create a directory                           |
+| `fs.list(path)`      | List directory entries as a list of strings  |
+
+## `string`
+
+String utility functions.
+
+| Function                       | Description                          |
+|--------------------------------|--------------------------------------|
+| `string.upper(s)`              | Uppercase                            |
+| `string.lower(s)`              | Lowercase                            |
+| `string.split(s, sep)`         | Split `s` on `sep`                   |
+| `string.replace(s, a, b)`      | Placeholder; prefer `s.replace(a,b)` |
+| `string.contains(s, sub)`      | Membership test                      |
+| `string.trim(s)`               | Strip leading/trailing whitespace    |
+
+String methods on values are also available: `s.upper()`, `s.lower()`,
+`s.split(sep)`, `s.strip()`, `s.replace(a, b)`, `s.contains(sub)`,
+`s.starts_with(sub)`, `s.ends_with(sub)`.
+
+## `json`
+
+JSON parsing and serialisation.
+
+| Function            | Description                              |
+|---------------------|------------------------------------------|
+| `json.parse(s)`     | Parse a JSON string into SXL values      |
+| `json.stringify(v)` | Serialise an SXL value to a JSON string  |
+
+Objects become dicts, arrays become lists, `true`/`false`/`null` become
+`True`/`False`/`None`.
+
+## `crypto`
+
+Cryptographic primitives. The SHA-256 implementation is self-contained (no
+external crypto dependency).
+
+| Function                  | Description                                    |
+|---------------------------|------------------------------------------------|
+| `crypto.sha256(s)`        | Hex SHA-256 digest of a string                 |
+| `crypto.random_bytes(n)`  | `n` pseudo-random bytes (xorshift; not secure) |
+
+`crypto.random_bytes` uses a non-cryptographic PRNG. It is suitable for
+testing, simulations and non-adversarial use. A CSPRNG is on the roadmap.
+
+## `network`
+
+Networking primitives.
+
+| Function             | Description                                       |
+|----------------------|---------------------------------------------------|
+| `network.get(url)`   | HTTP/1.0 GET; returns `{"status": int, "text": str}` |
+| `network.interfaces()`| Returns a list of `{"name": str, "ip": str}` dicts |
+
+`network.get` supports `http://` URLs. HTTPS is on the roadmap.
+
+## `os`
+
+Operating-system interfaces.
+
+| Function             | Description                              |
+|----------------------|------------------------------------------|
+| `os.platform()`      | `"linux"` or `"windows"`                 |
+| `os.cpu_count()`     | Number of online CPUs                    |
+| `os.environment(name)`| Value of an environment variable, or None |
+| `os.system(cmd)`     | Run a shell command; return exit status  |
+| `os.cwd()`           | Current working directory                |
+| `os.exit(code)`      | Exit the process                         |
+
+## `time`
+
+Time utilities.
+
+| Function         | Description                                   |
+|------------------|-----------------------------------------------|
+| `time.now()`     | Unix timestamp as a float                     |
+| `time.sleep(s)`  | Sleep for `s` seconds (float accepted)        |
+
+## `random`
+
+Pseudo-random number generation (xorshift128+).
+
+| Function                  | Description                              |
+|---------------------------|------------------------------------------|
+| `random.int(a, b)`        | Random integer in `[a, b]` inclusive     |
+| `random.int(b)`           | Random integer in `[0, b)`               |
+| `random.float()`          | Random float in `[0, 1)`                 |
+| `random.seed(n)`          | Seed the generator                       |
+
+## `system`
+
+System introspection.
+
+| Function            | Description                                  |
+|---------------------|----------------------------------------------|
+| `system.arch()`     | `"x86_64"` or `"arm64"`                      |
+| `system.features()` | List of detected CPU features (e.g. `sse2`)  |
+| `system.platform()` | Same as `os.platform()`                      |
+| `system.cpu_count()`| Same as `os.cpu_count()`                     |
+
+## `security`
+
+Defensive security utilities.
+
+| Function                  | Description                                                |
+|---------------------------|------------------------------------------------------------|
+| `security.hash_file(path)`| Returns `{"sha256": str, "size": int, "path": str}`        |
+| `security.inspect_tls(host)`| Stub returning a defensive TLS inspection report         |
+
+`security` is designed for **defensive** use: file integrity verification,
+audit automation, and authorised inspection of systems you own or are
+explicitly authorised to test. It does not provide offensive capability.

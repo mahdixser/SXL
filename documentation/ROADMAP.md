@@ -1,0 +1,86 @@
+# SX Lang Roadmap
+
+This document tracks the planned evolution of SX Lang. The v1.0.0 release
+delivers a complete, working language: a Python-inspired syntax, a tested
+tree-walking interpreter, and a standard library covering the core use
+cases. Each subsequent release will move SXL closer to its long-term goal of
+native execution performance while preserving the simple developer
+experience.
+
+The versioning policy is `MAJOR.MINOR.PATCH`:
+
+- **MAJOR** for very large changes (a new execution engine, breaking syntax
+  changes).
+- **MINOR** for medium changes (new standard-library modules, new language
+  constructs).
+- **PATCH** for small changes (bug fixes, minor improvements).
+
+## v1.0.x — Stabilisation and polish
+
+- Bug fixes reported against the v1.0.0 interpreter.
+- Additional standard-library module coverage (compression, regex, csv,
+  subprocess).
+- Improved error messages with "did you mean" suggestions for undefined
+  names.
+- Fuzz testing of the lexer and parser to harden against malformed input.
+
+## v1.1 — Intermediate representation
+
+- Introduce a typed intermediate representation (IR) between the AST and the
+  evaluator.
+- The IR will be the foundation for both optimisation passes and the future
+  native backend.
+- The tree-walking interpreter remains available as a fallback and as the
+  reference semantics.
+- Constant folding, dead-code elimination and simple inlining at the IR
+  level.
+
+## v2.0 — Native execution
+
+- AOT compilation to native machine code, producing standalone executables.
+- A JIT mode that compiles hot functions in memory.
+- LLVM or Cranelift as the code-generation backend, accessed through a C
+  API so the compiler stays in C.
+- Profile-guided optimisation as a follow-on capability.
+- Benchmark suite comparing SXL against C, Rust and Python on equivalent
+  workloads, with reproducible scripts.
+
+## v2.x — Performance and low-level control
+
+- SIMD intrinsics (SSE, AVX2, AVX-512, ARM NEON) with runtime CPU feature
+  detection and portable fallbacks.
+- Inline assembly syntax for carefully selected performance-critical
+  routines.
+- Manual memory management primitives: arenas, memory pools, custom
+  allocators.
+- A static type checker that enforces the `i32`/`f64`/... annotations v1
+  accepts and ignores.
+- Ownership and borrowing-inspired safety checks in safe mode.
+
+## v3.0 — Ecosystem
+
+- A package manager (`SXP`) with dependency resolution, lock files, signed
+  releases and an official package registry.
+- A source-level debugger with breakpoints, variable inspection and stack
+  traces.
+- A language server implementing the Language Server Protocol for editor
+  integration.
+- A formatter that produces canonical source layout.
+- A documentation generator that emits API docs from module metadata.
+- A cross-platform GUI library with a consistent API on Windows and Linux.
+
+## Cross-cutting work
+
+- Cross-platform CI on Linux and Windows, x86-64 and ARM64.
+- Reproducible builds: bit-identical binaries from the same source tree.
+- Security auditing of the standard library, especially the cryptography and
+  networking modules.
+- Stability guarantees for the public language surface and module ABI.
+
+## Non-goals
+
+- SXL will not claim to be faster than C, Rust or Mojo without reproducible
+  benchmarks.
+- SXL will not invent proprietary cryptographic algorithms.
+- SXL will not add malware-generation, credential-theft, stealth or
+  security-evasion features. The security ecosystem is strictly defensive.

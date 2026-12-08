@@ -1,0 +1,48 @@
+# SX Lang - Functions
+#
+# Functions are defined with `def`. Parameters may have type annotations and
+# default values. Functions are first-class values: they can be passed as
+# arguments and returned from other functions.
+
+def add(a: i32, b: i32) -> i32:
+    return a + b
+
+def greet(name):
+    print("Hello", name)
+
+def factorial(n):
+    if n <= 1:
+        return 1
+    return n * factorial(n - 1)
+
+def make_counter(start = 0):
+    count = start
+    def inc():
+        count = count + 1
+        return count
+    return inc
+
+print(add(10, 20))
+greet("World")
+print("5! =", factorial(5))
+
+# Default arguments.
+def power(base, exp = 2):
+    return base ** exp
+
+print(power(3))
+print(power(3, 4))
+
+# Higher-order functions.
+def apply(fn, x):
+    return fn(x)
+
+print(apply(factorial, 6))
+
+# Recursion with multiple branches.
+def fib(n):
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+print("fib(10) =", fib(10))

@@ -1,0 +1,22 @@
+# Build artifacts
+sxl
+sxl_asan
+*.o
+*.obj
+*.exe
+*.pdb
+
+# Editor files
+*.swp
+*~
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Project scaffolding
+sxl_project/
+core
+core.*
