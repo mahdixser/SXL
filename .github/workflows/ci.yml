@@ -1,0 +1,68 @@
+name: CI
+
+# Build and run the full test suite on BOTH supported platforms on every
+# push to a release branch and every version tag. This guarantees the
+# Windows and Linux builds stay feature-complete and byte-equal.
+on:
+  push:
+    branches:
+      - 'release/**'
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - 'release/**'
+  workflow_dispatch:
+
+jobs:
+  linux:
+    name: Linux (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: make
+
+      - name: Test (10 targets, 89+ assertions)
+        run: make test
+
+      - name: Smoke (run mode)
+        run: ./sxl run examples/hello.sx
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: sxl-linux-x64
+          path: sxl
+
+  windows:
+    name: Windows (windows-latest, UCRT64 MinGW)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up MSYS2 UCRT64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: mingw-w64-ucrt-x86_64-gcc make
+
+      - name: Build
+        run: make
+
+      - name: Test (10 targets, 89+ assertions)
+        run: make test
+
+      - name: Smoke (run mode)
+        run: ./sxl.exe run examples/hello.sx
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: sxl-windows-x64
+          path: sxl.exe

@@ -10,12 +10,23 @@ CFLAGS  ?= -std=c17 -D_GNU_SOURCE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-u
 LDFLAGS ?=
 LDLIBS  ?= -lm
 
-# Platform detection
+# Platform detection.
+# Covers: Linux (uname -> Linux), MSYS2/MinGW shells (uname -> MINGW*_NT-*,
+# MSYS_NT-*), and native cmd.exe/PowerShell where uname is absent (OS=Windows_NT).
 UNAME_S := $(shell uname -s 2>/dev/null || echo Windows)
-ifeq ($(UNAME_S),Linux)
+ifeq ($(OS),Windows_NT)
+    BIN := sxl.exe
+    LDLIBS += -lws2_32
+else ifeq ($(UNAME_S),Linux)
     LDLIBS += -lrt
-endif
-ifeq ($(UNAME_S),Windows)
+else ifneq (,$(findstring MINGW,$(UNAME_S)))
+    BIN := sxl.exe
+    LDLIBS += -lws2_32
+else ifneq (,$(findstring MSYS,$(UNAME_S)))
+    BIN := sxl.exe
+    LDLIBS += -lws2_32
+else ifneq (,$(findstring UCRT64,$(UNAME_S)))
+    BIN := sxl.exe
     LDLIBS += -lws2_32
 endif
 
@@ -27,7 +38,6 @@ SRC = \
     tools/sxl/main.c
 
 OBJ = $(SRC:.c=.o)
-BIN = sxl
 
 .PHONY: all clean test install
 
@@ -55,4 +65,4 @@ clean:
 	rm -f $(BIN) $(OBJ)
 
 install: $(BIN)
-	install -m 0755 $(BIN) $(DESTDIR)/usr/local/bin/sxl
+	install -m 0755 $(BIN) $(DESTDIR)/usr/local/bin/$(BIN)
