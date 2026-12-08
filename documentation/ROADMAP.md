@@ -17,9 +17,12 @@ The versioning policy is `MAJOR.MINOR.PATCH`:
 
 ## v1.0.x — Stabilisation and polish
 
-- Bug fixes reported against the v1.0.0 interpreter.
-- Additional standard-library module coverage (compression, regex, csv,
-  subprocess).
+- Bug fixes reported against the v1.0.0 interpreter. (v1.2.0 corrected
+  `nonlocal`/closure scoping and step slicing; v1.1.0 fixed slice starts
+  and dict.pop retention.)
+- Additional standard-library module coverage. Done so far: base64,
+  hashlib, subprocess, datetime, csv (v1.1.0) and re, statistics (v1.2.0);
+  compression is still open.
 - Improved error messages with "did you mean" suggestions for undefined
   names.
 - Fuzz testing of the lexer and parser to harden against malformed input.

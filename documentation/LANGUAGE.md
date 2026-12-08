@@ -172,8 +172,28 @@ Raises a runtime error that propagates up to the nearest `try` block.
 
 ### `global` / `nonlocal`
 
-Parsed and accepted. In v1.0.0 closures capture by value, so these are
-informational; a future release will implement shared-scope mutation.
+`global x` routes every following assignment to `x` in a function body to
+the global scope. `nonlocal x` updates the nearest enclosing function scope.
+Since v1.2.0 scopes are reference-counted and closures capture their defining
+scope chain by reference, so both forms mutate the real binding:
+
+```python
+def make_counter():
+    count = 0
+    def inc():
+        nonlocal count
+        count = count + 1
+        return count
+    return inc
+
+c = make_counter()
+c()  # 1
+c()  # 2
+```
+
+Closures also see mutations made after the definition (Python-style late
+binding): `f = lambda: x; x = 2; f()` returns `2`. A plain assignment inside
+a function shadows a global of the same name, as in Python.
 
 ## Expressions
 
@@ -206,7 +226,9 @@ xs[::2]          # slice with step
 xs[1:]           # open-ended slice
 ```
 
-Slicing works on lists, tuples and strings.
+Slicing works on lists, tuples and strings. A negative `step` walks
+backwards: `xs[::-1]` reverses, `xs[4:1:-1]` steps down. An omitted start
+or stop is filled in per the step direction.
 
 ### Attribute access
 
@@ -255,12 +277,53 @@ Lambdas capture their defining environment like named functions.
 [c for c in "hello"]                     # iterate a string
 ```
 
+### Set literals and set algebra (v1.2)
+
+```python
+{1, 2, 3}                # set (deduplicated; {} is an empty dict)
+set([3, 1, 3, 2])        # from any iterable -> {3, 1, 2}
+a | b                    # union
+a & b                    # intersection
+a - b                    # difference
+a ^ b                    # symmetric difference
+x in s                   # membership; iterate with for / comprehensions
+s.add(x)                 # methods: add, remove, discard, clear, copy,
+                         # contains, union, intersection, difference,
+                         # symmetric_difference, issubset, issuperset
+{n % 3 for n in range(9)}   # set comprehension
+```
+
+### f-strings (v1.2)
+
+Prefix a string with `f` to interpolate expressions:
+
+```python
+name = "SX"
+print(f"hello {name}, {1 + 2}, {name.upper()}")
+print(f"literal braces: {{like this}}")
+```
+
+Any expression is allowed inside the braces. `{{` and `}}` produce literal
+braces and the usual backslash escapes work in the literal parts.
+
+### Tuple unpacking assignments (v1.2)
+
+```python
+a, b = 1, 2              # multiple assignment
+a, b = b, a              # swap
+x, (y, z) = 1, (2, 3)    # nested unpacking
+p, q = [10, 20]          # unpack any list/tuple
+for k, v in [("a", 1)]:  # unpacking in for loops
+    print(k, v)
+```
+
 ### List, tuple, dict literals
 
 ```python
 [1, 2, 3]                # list
 (1, 2, 3)                # tuple
 {"key": "value"}         # dict
+d1 | d2                  # v1.2: merge dicts (d2 wins on conflicts)
 ```
 
 ## Built-in functions
@@ -269,9 +332,14 @@ Available without import:
 
 ```
 print, input, len, range, type, str, repr, int, float, bool, abs,
-sum, min, max, sorted, enumerate, zip, list, dict, tuple, ord, chr,
-hex, open, exit
+sum, min, max, sorted, enumerate, zip, list, dict, tuple, set, any,
+all, map, filter, reversed, isinstance, dir, ord, chr, hex, open, exit
 ```
+
+`map` and `filter` return lists; `reversed` returns a reversed list.
+`isinstance` accepts a builtin constructor (`isinstance(x, int)`), a class,
+a type-name string or a tuple of those. `dir(v)` lists method and attribute
+names for the value.
 
 See [STDLIB.md](STDLIB.md) for the full reference.
 

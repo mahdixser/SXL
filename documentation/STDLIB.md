@@ -51,6 +51,33 @@ Returns a list of `(index, item)` tuples.
 Returns a list of tuples, the i-th tuple containing the i-th element of each
 iterable. Stops when the shortest iterable is exhausted.
 
+### `set(iterable)` (v1.2)
+
+Builds a set (unordered, deduplicated) from any iterable. Sets support the
+algebra operators `| & - ^`, membership tests and the methods listed in the
+language reference.
+
+### `any(iterable)` / `all(iterable)` (v1.2)
+
+`any` is true when at least one element is truthy; `all` is true when every
+element is. Both are false/true respectively on empty iterables.
+
+### `map(fn, iterable)` / `filter(fn, iterable)` / `reversed(iterable)` (v1.2)
+
+`map` applies `fn` to every element and returns a list. `filter` keeps the
+elements for which `fn` returns a truthy value (`None` as `fn` keeps the
+truthy elements) and returns a list. `reversed` returns a reversed list.
+
+### `isinstance(value, type)` (v1.2)
+
+Type check. `type` may be a builtin constructor (`int`, `str`, `list`, ...),
+a class, a type-name string, or a tuple of any of those.
+
+### `dir(value)` (v1.2)
+
+Returns the list of method/attribute names for the value: builtin methods
+for core types, and scope names for modules, classes and instances.
+
 ### `list(iterable)` / `tuple(iterable)` / `dict(iterable)`
 Construct the named collection from an iterable.
 
@@ -260,3 +287,44 @@ CSV parsing and serialisation with RFC 4180-style quoting.
 |-------------------------|------------------------------------------------------|
 | `csv.parse(s, delim=",")` | Parse a CSV string into a list of rows (each a list of strings) |
 | `csv.stringify(rows, delim=",")` | Serialise a list of rows to a CSV string     |
+
+## `re` (v1.2)
+
+Regular expressions via a compact backtracking engine. Supported syntax:
+literals, `.` (any character except newline), character classes
+`[a-z0-9_]` with ranges, negation (`[^...]`) and the shorthands
+`\d \D \w \W \s \S`, other backslash escapes as literal characters,
+anchors `^` and `$`, greedy and lazy quantifiers (`*`, `+`, `?`, `{m}`,
+`{m,}`, `{m,n}`, each optionally followed by `?` for lazy) on
+single-character atoms and on groups, and groups `(...)` for grouping with
+top-level alternation via `|`. Capture groups are not extracted in v1.2;
+`findall` returns whole matches.
+
+Match results are dicts with `match`, `start` and `end` keys, accessible
+either as `m["match"]` or `m.match`.
+
+| Function                        | Description                                      |
+|---------------------------------|--------------------------------------------------|
+| `re.findall(pattern, s)`        | All matches as a list of strings                 |
+| `re.search(pattern, s)`         | First match anywhere, or None                    |
+| `re.match(pattern, s)`          | Match anchored at the start, or None             |
+| `re.fullmatch(pattern, s)`      | The whole string must match, or None             |
+| `re.sub(pattern, repl, s, n)`   | Replace matches with `repl`; `n` limits the count (default: all) |
+| `re.split(pattern, s)`          | Split at matches                                 |
+| `re.escape(s)`                  | Escape all regex metacharacters                  |
+
+## `statistics` (v1.2)
+
+Descriptive statistics over a list of numbers.
+
+| Function                        | Description                                      |
+|---------------------------------|--------------------------------------------------|
+| `statistics.mean(data)`         | Arithmetic mean                                  |
+| `statistics.median(data)`       | Middle value (average of the two middles)        |
+| `statistics.mode(data)`         | Most frequent value                              |
+| `statistics.variance(data)`     | Sample variance (n-1 denominator)                |
+| `statistics.stdev(data)`        | Sample standard deviation                        |
+| `statistics.pvariance(data)`    | Population variance (n denominator)              |
+| `statistics.pstdev(data)`       | Population standard deviation                    |
+| `statistics.harmonic_mean(data)`| Harmonic mean                                    |
+| `statistics.geometric_mean(data)` | Geometric mean                                 |

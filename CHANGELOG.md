@@ -4,6 +4,83 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-08
+
+A medium-sized release centred on data-model expressiveness (sets, tuple
+unpacking, step slicing, f-strings), a batch of higher-order builtins, two
+new standard-library modules, and a correction of the closure scoping model
+so `nonlocal` and Python-style late binding work as expected.
+
+### Added
+
+- **Set literals and set algebra.** `{1, 2, 3}` builds a set (deduplicated,
+  unordered), `{}` stays an empty dict, and `set(iterable)` converts any
+  iterable. The operators `|` (union), `&` (intersection), `-` (difference)
+  and `^` (symmetric difference) work between sets, `in` / `not in` test
+  membership, and sets iterate in `for` loops and comprehensions. Set
+  methods: `add`, `remove`, `discard`, `clear`, `copy`, `contains`, `union`,
+  `intersection`, `difference`, `symmetric_difference`, `issubset` and
+  `issuperset`.
+- **Set comprehensions.** `{expr for target in iter if cond}` produces a
+  set, mirroring list comprehensions.
+- **Tuple unpacking assignments.** `a, b = 1, 2`, nested forms such as
+  `x, (y, z) = 1, (2, 3)`, unpacking from any list/tuple on the right-hand
+  side (`a, b = pair`), bare tuple expressions (`a, b = b, a` swaps), and
+  multi-target `for` loops over sequences of pairs (already supported in
+  v1.1, now also usable with the new dict `items()` output).
+- **Step slicing.** Full `seq[start:stop:step]` support on strings, lists
+  and tuples, including negative steps: `s[::-1]` reverses, `xs[::2]`
+  takes every second element.
+- **f-strings.** `f"value: {expr}"` interpolates any expression (calls,
+  arithmetic, attribute access) into a string. `{{` and `}}` escape to
+  literal braces, and the usual backslash escapes work in the literal
+  parts.
+- **Dict merge operator.** `d1 | d2` returns a new dict with `d2`'s values
+  winning on key conflicts. Dict equality now compares by content (same
+  keys with equal values), matching Python.
+- **New builtins.** `set`, `any`, `all`, `map` (returns a list),
+  `filter` (returns a list; accepts `None` as a truthiness filter),
+  `reversed` (returns a reversed list), `isinstance` (works with builtin
+  constructors like `int`, classes, type-name strings, or tuples of those)
+  and `dir` (method/attribute names for every core type, module, class or
+  instance).
+- **String methods.** `startswith` / `endswith` (canonical names; the old
+  `starts_with` / `ends_with` remain as aliases), `title`, `capitalize`,
+  `isdigit`, `isalpha`, `isalnum`, `isspace`, `splitlines`, `center` and
+  `zfill`.
+- **`re` module.** A compact backtracking regex engine: `findall`, `search`,
+  `match`, `fullmatch`, `sub` (with optional count) and `split`, plus
+  `escape`. Supported syntax: literals, `.`, character classes with ranges
+  and negation, the shorthands `\d \D \w \W \s \S`, anchors `^` and
+  `$`, greedy and lazy quantifiers `* + ?` and counted `{m}` `{m,}` `{m,n}`
+  (on single-character atoms and on groups), and groups for grouping with
+  top-level alternation via `|`. `search`/`match`/`fullmatch` return a dict
+  with `match`, `start` and `end` keys (accessible as attributes), or
+  `None`. Capture-group extraction is not supported in v1.2; `findall`
+  returns whole matches.
+- **`statistics` module.** `mean`, `median`, `mode`, `variance`, `stdev`,
+  `pvariance`, `pstdev`, `harmonic_mean` and `geometric_mean`.
+- **`v1.2_features.sx` example** and **`tests/test_v120.sx`** with 89
+  assertions covering every item above.
+
+### Fixed
+
+- **`nonlocal` assignments now reach the enclosing function.** In v1.1 the
+  keyword parsed but writes created a local binding, so closure counters
+  never incremented. Scopes are now reference-counted and closures capture
+  the defining scope chain by reference instead of copying it, which also
+  gives closures Python-style late binding: they observe mutations of the
+  captured variables made after the function definition.
+- **`global x` assignments** write to the global scope even when the name
+  does not exist yet, and plain assignments inside functions no longer
+  accidentally update globals; local names shadow global ones as in Python.
+- **`s[::-1]` and all slices with a step** failed to parse in v1.1 because
+  `::` was lexed as a single token; colons are now always single tokens.
+- **Bare `::` regression risk** removed: the unused `::` token kind is no
+  longer produced by the lexer.
+- Invalid regex patterns (unbalanced groups or brackets) now raise a clear
+  runtime error instead of silently returning no matches.
+
 ## [1.1.0] - 2026-12-08
 
 A medium-sized release that adds functional-programming features, expands the

@@ -357,7 +357,8 @@ static AstNode *parse_statement(Parser *p) {
         case T_GLOBAL:
         case T_NONLOCAL: {
             SxlLoc loc = advance(p)->loc;
-            AstNode *n = ast_alloc(p->arena, AST_GLOBAL, loc);
+            bool is_nl = (t->kind == T_NONLOCAL);
+            AstNode *n = ast_alloc(p->arena, is_nl ? AST_NONLOCAL : AST_GLOBAL, loc);
             while (true) {
                 const SxlToken *nt = expect(p, T_NAME, "name");
                 char *nm = ast_strdup(p->arena, nt->name, nt->name_len);
@@ -368,6 +369,7 @@ static AstNode *parse_statement(Parser *p) {
                 n->u.names_list.names[n->u.names_list.name_count++] = nm;
                 if (!match(p, T_COMMA)) break;
             }
+            n->u.names_list.is_nonlocal = is_nl;
             return n;
         }
         case T_TRY: {
@@ -415,6 +417,25 @@ static AstNode *parse_statement(Parser *p) {
         default: {
             /* expression statement or assignment */
             AstNode *e = parse_expr(p);
+            /* Multiple assignment / unpacking targets: a, b = 1, 2.
+             * If a comma follows and an assignment comes, the collected
+             * names become an AST_LIST target handled by assign_target. */
+            AstNode *comma_targets = NULL;
+            if (check(p, T_COMMA)) {
+                AstNode *lst = ast_list(p->arena, e->loc);
+                if (lst->u.list.capacity == 0) { lst->u.list.capacity = 4; lst->u.list.items = malloc(4*sizeof(AstNode*)); }
+                lst->u.list.items[lst->u.list.count++] = e;
+                while (match(p, T_COMMA)) {
+                    if (check(p, T_ASSIGN)) break;  /* trailing comma: a, = ... */
+                    AstNode *t2 = parse_expr(p);
+                    if (lst->u.list.count >= lst->u.list.capacity) {
+                        lst->u.list.capacity *= 2;
+                        lst->u.list.items = realloc(lst->u.list.items, lst->u.list.capacity*sizeof(AstNode*));
+                    }
+                    lst->u.list.items[lst->u.list.count++] = t2;
+                }
+                comma_targets = lst;
+            }
             /* Variable type annotation: `name: Type = value` or `name: Type`.
              * We consume the annotation expression so it is syntactically
              * valid, then continue as if it were a plain assignment. */
@@ -424,7 +445,26 @@ static AstNode *parse_statement(Parser *p) {
             }
             if (check(p, T_ASSIGN)) {
                 advance(p);
+                if (comma_targets) e = comma_targets;
                 AstNode *v = parse_expr(p);
+                /* Bare tuple on the right-hand side: a, b = 1, 2 / a, b = b, a */
+                if (check(p, T_COMMA)) {
+                    AstNode *tup = ast_list(p->arena, v->loc);
+                    tup->kind = AST_TUPLE;
+                    if (tup->u.list.capacity == 0) { tup->u.list.capacity = 4; tup->u.list.items = malloc(4*sizeof(AstNode*)); }
+                    tup->u.list.items[tup->u.list.count++] = v;
+                    while (match(p, T_COMMA)) {
+                        if (check(p, T_NEWLINE) || check(p, T_EOF) ||
+                            check(p, T_DEDENT) || check(p, T_SEMI)) break;
+                        AstNode *v2 = parse_expr(p);
+                        if (tup->u.list.count >= tup->u.list.capacity) {
+                            tup->u.list.capacity *= 2;
+                            tup->u.list.items = realloc(tup->u.list.items, tup->u.list.capacity*sizeof(AstNode*));
+                        }
+                        tup->u.list.items[tup->u.list.count++] = v2;
+                    }
+                    v = tup;
+                }
                 /* chained: a = b = c */
                 while (check(p, T_ASSIGN)) {
                     advance(p);
@@ -432,6 +472,11 @@ static AstNode *parse_statement(Parser *p) {
                     v = ast_assign(p->arena, v, v2, e->loc);
                 }
                 return ast_assign(p->arena, e, v, e->loc);
+            }
+            if (comma_targets) {
+                /* Bare comma list without assignment: treat as a tuple expr. */
+                comma_targets->kind = AST_TUPLE;
+                e = comma_targets;
             }
             if (check(p, T_PLUSEQ) || check(p, T_MINUSEQ) || check(p, T_STAREQ) ||
                 check(p, T_SLASHEQ) || check(p, T_PERCENTEQ) || check(p, T_DSLASHEQ) ||
@@ -457,6 +502,150 @@ static AstNode *parse_statement(Parser *p) {
 }
 
 /* ---------- expression ladder ---------- */
+
+/* Decode the escape sequences used in f-string literal parts. Reads at most
+ * n bytes from src, appending decoded output to buf; returns bytes consumed. */
+static void fstring_append_unescaped(char **buf, size_t *blen, size_t *bcap,
+                                     const char *s, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (c == '\\' && i + 1 < n) {
+            char e = s[++i];
+            switch (e) {
+                case 'n': c = '\n'; break;
+                case 't': c = '\t'; break;
+                case 'r': c = '\r'; break;
+                case '0': c = '\0'; break;
+                case 'a': c = '\a'; break;
+                case 'b': c = '\b'; break;
+                case 'f': c = '\f'; break;
+                case 'v': c = '\v'; break;
+                /* \\ \' \" and anything else: the escaped char itself */
+                default: c = e; break;
+            }
+        }
+        if (*blen + 1 >= *bcap) { *bcap = *bcap ? *bcap * 2 : 16; *buf = realloc(*buf, *bcap); }
+        (*buf)[(*blen)++] = c;
+    }
+}
+
+/* Parse one embedded f-string expression by lexing and recursively parsing
+ * the source fragment. The nested parse result's arena is intentionally kept
+ * alive (the returned node lives in it); CLI runs are short-lived, so this
+ * bounded leak keeps lifetime handling simple. */
+static AstNode *parse_fstring_expr(Parser *p, const char *text, size_t n, SxlLoc loc) {
+    char *src = malloc(n + 1);
+    memcpy(src, text, n);
+    src[n] = 0;
+    AstNode *out = NULL;
+    SxlLexResult lex = sxl_lex(src, "<fstring>");
+    if (!lex.error && lex.tokens.count > 0) {
+        SxlParseResult pr = sxl_parse(lex.tokens.items, lex.tokens.count, "<fstring>");
+        if (!pr.error.message && pr.program && pr.program->count > 0 &&
+            pr.program->items[0]->kind == AST_EXPR_STMT) {
+            AstNode *stmt = pr.program->items[0];
+            if (stmt->u.block.body && stmt->u.block.body->count > 0) {
+                out = stmt->u.block.body->items[0];
+            }
+        }
+        /* Note: pr is leaked on purpose - see comment above. */
+    } else if (lex.error) {
+        free(lex.error);
+    }
+    sxl_lex_free(&lex);
+    free(src);
+    if (!out) {
+        parse_error(p, loc, "Invalid expression in f-string");
+        return ast_none(p->arena, loc);
+    }
+    return out;
+}
+
+/* Build an AST_FSTRING node from a raw f-string template. The node reuses
+ * the u.list union member: items are the parts (AST_STRING literal chunks
+ * and expression nodes), evaluated and concatenated at runtime. */
+static AstNode *parse_fstring(Parser *p, const SxlToken *t) {
+    const char *s = t->str;
+    size_t n = t->len;
+    AstNode *node = ast_alloc(p->arena, AST_FSTRING, t->loc);
+    node->u.list.capacity = 4;
+    node->u.list.count = 0;
+    node->u.list.items = malloc(4 * sizeof(AstNode *));
+    size_t i = 0, lit_start = 0;
+    while (i < n) {
+        char c = s[i];
+        if (c == '{') {
+            if (i + 1 < n && s[i+1] == '{') {
+                /* literal {{ -> flush pending text, emit one '{' */
+                if (i > lit_start) {
+                    char *buf = NULL; size_t blen = 0, bcap = 0;
+                    fstring_append_unescaped(&buf, &blen, &bcap, s + lit_start, i - lit_start);
+                    AstNode *part = ast_string(p->arena, buf, blen, t->loc);
+                    free(buf);
+                    node->u.list.items[node->u.list.count++] = part;
+                }
+                AstNode *brace = ast_string(p->arena, "{", 1, t->loc);
+                node->u.list.items[node->u.list.count++] = brace;
+                i += 2;
+                lit_start = i;
+                continue;
+            }
+            /* flush literal part */
+            if (i > lit_start) {
+                char *buf = NULL; size_t blen = 0, bcap = 0;
+                fstring_append_unescaped(&buf, &blen, &bcap, s + lit_start, i - lit_start);
+                AstNode *part = ast_string(p->arena, buf, blen, t->loc);
+                free(buf);
+                node->u.list.items[node->u.list.count++] = part;
+            }
+            /* find the closing brace of the expression */
+            size_t j = i + 1;
+            while (j < n && s[j] != '}') j++;
+            if (j >= n) {
+                parse_error(p, t->loc, "Unterminated '{' in f-string");
+                return node;
+            }
+            size_t elen = j - i - 1;
+            /* skip trivial whitespace around the expression */
+            const char *etext = s + i + 1;
+            while (elen > 0 && (etext[0] == ' ' || etext[0] == '\t')) { etext++; elen--; }
+            while (elen > 0 && (etext[elen-1] == ' ' || etext[elen-1] == '\t')) elen--;
+            if (elen == 0) {
+                parse_error(p, t->loc, "Empty '{}' in f-string");
+                return node;
+            }
+            AstNode *expr = parse_fstring_expr(p, etext, elen, t->loc);
+            node->u.list.items[node->u.list.count++] = expr;
+            i = j + 1;
+            lit_start = i;
+            continue;
+        }
+        if (c == '}' && i + 1 < n && s[i+1] == '}') {
+            /* literal }} -> flush pending text, emit one '}' */
+            if (i > lit_start) {
+                char *buf = NULL; size_t blen = 0, bcap = 0;
+                fstring_append_unescaped(&buf, &blen, &bcap, s + lit_start, i - lit_start);
+                AstNode *part = ast_string(p->arena, buf, blen, t->loc);
+                free(buf);
+                node->u.list.items[node->u.list.count++] = part;
+            }
+            AstNode *brace = ast_string(p->arena, "}", 1, t->loc);
+            node->u.list.items[node->u.list.count++] = brace;
+            i += 2;
+            lit_start = i;
+            continue;
+        }
+        i++;
+    }
+    if (n > lit_start) {
+        char *buf = NULL; size_t blen = 0, bcap = 0;
+        fstring_append_unescaped(&buf, &blen, &bcap, s + lit_start, n - lit_start);
+        AstNode *part = ast_string(p->arena, buf, blen, t->loc);
+        free(buf);
+        node->u.list.items[node->u.list.count++] = part;
+    }
+    return node;
+}
 
 static AstNode *parse_atom(Parser *p) {
     const SxlToken *t = peek(p);
@@ -484,6 +673,10 @@ static AstNode *parse_atom(Parser *p) {
         case T_FALSE:  advance(p); return ast_bool(p->arena, false, t->loc);
         case T_NONE:   advance(p); return ast_none(p->arena, t->loc);
         case T_NAME:   advance(p); return ast_name(p->arena, t->name, t->name_len, t->loc);
+        case T_FSTRING: {
+            advance(p);
+            return parse_fstring(p, t);
+        }
         case T_LPAREN: {
             SxlLoc lparen = advance(p)->loc;
             if (match(p, T_RPAREN)) {
@@ -578,29 +771,95 @@ static AstNode *parse_atom(Parser *p) {
         }
         case T_LBRACE: {
             advance(p);
-            AstNode *d = ast_dict(p->arena, t->loc);
-            if (d->u.dict.key_cap == 0) {
-                d->u.dict.key_cap = 8; d->u.dict.keys = malloc(8*sizeof(AstNode*));
-                d->u.dict.val_cap = 8; d->u.dict.vals = malloc(8*sizeof(AstNode*));
+            /* {} is an empty dict (Python semantics); sets use set(). */
+            if (check(p, T_RBRACE)) {
+                advance(p);
+                return ast_dict(p->arena, t->loc);
             }
-            if (!check(p, T_RBRACE)) {
+            /* Parse the first expression, then decide the brace kind:
+             * `:` -> dict literal, `for` -> set comprehension, else set. */
+            AstNode *first = parse_expr(p);
+            if (check(p, T_COLON)) {
+                AstNode *d = ast_dict(p->arena, t->loc);
+                if (d->u.dict.key_cap == 0) {
+                    d->u.dict.key_cap = 8; d->u.dict.keys = malloc(8*sizeof(AstNode*));
+                    d->u.dict.val_cap = 8; d->u.dict.vals = malloc(8*sizeof(AstNode*));
+                }
+                advance(p);  /* ':' */
+                AstNode *v = parse_expr(p);
+                d->u.dict.keys[d->u.dict.key_count] = first;
+                d->u.dict.vals[d->u.dict.val_count] = v;
+                d->u.dict.key_count++; d->u.dict.val_count++;
                 while (!p->had_error) {
+                    if (!match(p, T_COMMA)) break;
+                    if (check(p, T_RBRACE)) break;
                     AstNode *k = parse_expr(p);
                     expect(p, T_COLON, "':'");
-                    AstNode *v = parse_expr(p);
+                    AstNode *v2 = parse_expr(p);
                     if (d->u.dict.key_count >= d->u.dict.key_cap) {
                         d->u.dict.key_cap *= 2; d->u.dict.keys = realloc(d->u.dict.keys, d->u.dict.key_cap*sizeof(AstNode*));
                         d->u.dict.val_cap = d->u.dict.key_cap; d->u.dict.vals = realloc(d->u.dict.vals, d->u.dict.val_cap*sizeof(AstNode*));
                     }
                     d->u.dict.keys[d->u.dict.key_count] = k;
-                    d->u.dict.vals[d->u.dict.val_count] = v;
+                    d->u.dict.vals[d->u.dict.val_count] = v2;
                     d->u.dict.key_count++; d->u.dict.val_count++;
-                    if (!match(p, T_COMMA)) break;
-                    if (check(p, T_RBRACE)) break;
                 }
+                expect(p, T_RBRACE, "'}'");
+                return d;
+            }
+            if (check(p, T_FOR)) {
+                /* Set comprehension: {expr for target in iter (if cond)*}. */
+                advance(p);  /* consume 'for' */
+                const SxlToken *vt = expect(p, T_NAME, "name");
+                AstNode *target = ast_name(p->arena, vt->name, vt->name_len, vt->loc);
+                if (check(p, T_COMMA)) {
+                    AstNode *tlist = ast_list(p->arena, vt->loc);
+                    if (tlist->u.list.capacity == 0) { tlist->u.list.capacity = 4; tlist->u.list.items = malloc(4*sizeof(AstNode*)); }
+                    tlist->u.list.items[tlist->u.list.count++] = target;
+                    while (match(p, T_COMMA)) {
+                        const SxlToken *nt = expect(p, T_NAME, "name");
+                        AstNode *name = ast_name(p->arena, nt->name, nt->name_len, nt->loc);
+                        if (tlist->u.list.count >= tlist->u.list.capacity) {
+                            tlist->u.list.capacity *= 2;
+                            tlist->u.list.items = realloc(tlist->u.list.items, tlist->u.list.capacity*sizeof(AstNode*));
+                        }
+                        tlist->u.list.items[tlist->u.list.count++] = name;
+                    }
+                    target = tlist;
+                }
+                expect(p, T_IN, "'in'");
+                AstNode *iter = parse_or(p);
+                AstNode *cond = NULL;
+                if (check(p, T_IF)) {
+                    advance(p);
+                    cond = parse_or(p);
+                }
+                expect(p, T_RBRACE, "'}'");
+                AstNode *sc = ast_alloc(p->arena, AST_SETCOMP, t->loc);
+                sc->u.listcomp.expr = first;
+                sc->u.listcomp.target = target;
+                sc->u.listcomp.iter = iter;
+                sc->u.listcomp.cond = cond;
+                sc->u.listcomp.next = NULL;
+                return sc;
+            }
+            /* Set literal: an AST_LIST-shaped node retagged as AST_SET. */
+            AstNode *s = ast_list(p->arena, t->loc);
+            s->kind = AST_SET;
+            if (s->u.list.capacity == 0) { s->u.list.capacity = 8; s->u.list.items = malloc(8*sizeof(AstNode*)); }
+            s->u.list.items[s->u.list.count++] = first;
+            while (!p->had_error) {
+                if (!match(p, T_COMMA)) break;
+                if (check(p, T_RBRACE)) break;
+                AstNode *e2 = parse_expr(p);
+                if (s->u.list.count >= s->u.list.capacity) {
+                    s->u.list.capacity *= 2;
+                    s->u.list.items = realloc(s->u.list.items, s->u.list.capacity*sizeof(AstNode*));
+                }
+                s->u.list.items[s->u.list.count++] = e2;
             }
             expect(p, T_RBRACE, "'}'");
-            return d;
+            return s;
         }
         case T_MINUS: case T_PLUS: case T_NOT: case T_TILDE: {
             /* handled by unary parser, but allow here as fallback */

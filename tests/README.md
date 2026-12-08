@@ -6,7 +6,9 @@ command.
 ## Running
 
 ```bash
-sxl test tests/test_basic.sx
+sxl test tests/test_basic.sx   # v1.0/v1.1 core + stdlib tests (84 assertions)
+sxl test tests/test_v120.sx    # v1.2 features: sets, unpacking, slicing,
+                               # f-strings, builtins, re, statistics, closures
 ```
 
 Or run all tests via the Makefile target:

@@ -21,12 +21,17 @@ attached to the matching GitHub release as a source archive.
 - **Cross-platform.** Builds and runs on Linux and Windows with a single C17
   compiler. No external runtime dependencies.
 - **Comprehensive standard library.** `math`, `fs`, `string`, `json`,
-  `crypto`, `network`, `os`, `time`, `random`, `system`, `security` ship in
-  the box.
+  `crypto`, `network`, `os`, `time`, `random`, `system`, `security`,
+  `base64`, `hashlib`, `subprocess`, `datetime`, `csv`, `re` and
+  `statistics` ship in the box.
+- **Sets, unpacking and f-strings.** Set algebra with `| & - ^`, tuple
+  unpacking (`a, b = b, a`), step slicing (`s[::-1]`) and interpolated
+  f-strings (`f"hi {name}"`).
 - **Classes and inheritance.** Object-oriented programming with constructors,
   methods, attributes and single inheritance.
 - **Closures and first-class functions.** Functions capture their defining
-  environment and can be passed around as values.
+  scope by reference (Python-style late binding) and work together with
+  `nonlocal` and `global`.
 - **Helpful errors.** Source locations, readable messages and clear
   diagnostics for lexical, syntax and runtime errors.
 
@@ -101,6 +106,22 @@ print("squares of evens:", [square(n) for n in evens])
 
 # Datetime formatting.
 print("today:", datetime.format("%Y-%m-%d"))
+
+# Sets, unpacking and f-strings (v1.2).
+seen = {1, 2, 3} | {3, 4}
+first, second = 2, 1
+first, second = second, first
+print("unique:", seen, "swapped:", f"{first}>{second}")
+
+# Step slicing and higher-order builtins.
+xs = [0, 1, 2, 3, 4, 5]
+print("reversed:", xs[::-1], "evens:", filter(lambda n: n % 2 == 0, xs))
+
+# Regular expressions and statistics.
+import re
+import statistics
+print("digits:", re.findall("[0-9]+", "abc 123 def 45"))
+print("mean:", statistics.mean([2, 4, 4, 5, 5, 7, 9]))
 ```
 
 ## Command-line interface
@@ -112,7 +133,8 @@ sxl build main.sx                 # ahead-of-time build (roadmap)
 sxl check main.sx                 # parse and report, no execution
 sxl format main.sx                # emit the source (basic formatter)
 sxl init my_project               # scaffold a new project
-sxl test tests/test_basic.sx      # run a test file
+sxl test tests/test_basic.sx      # run the v1.0-1.1 test suite
+sxl test tests/test_v120.sx       # run the v1.2 test suite
 sxl benchmark main.sx             # time a program
 sxl repl                          # interactive read-eval-print loop
 sxl clean                         # remove build artifacts
@@ -132,8 +154,9 @@ SX-Lang/
         semantic/      eval.h, eval.c, builtins.inc
     tools/
         sxl/           main.c            # CLI entry point
-    examples/          hello, variables, functions, loops, classes, stdlib
-    tests/             test_basic.sx
+    examples/          hello, variables, functions, loops, classes, stdlib,
+                       v1.1_features, v1.2_features
+    tests/             test_basic.sx, test_v120.sx
     documentation/     architecture, language reference, roadmap
     Makefile
     README.md

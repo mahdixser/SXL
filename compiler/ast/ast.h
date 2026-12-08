@@ -29,6 +29,7 @@ typedef enum {
     AST_INDEX, AST_ATTR, AST_SLICE, AST_ASSIGN, AST_AUGASSIGN,
     AST_TERNARY, AST_LAMBDA, AST_FSTRING,
     AST_LISTCOMP,  /* list comprehension: [expr for target in iter (if cond)*] */
+    AST_SETCOMP,   /* set comprehension: {expr for target in iter (if cond)*} */
     /* Statements */
     AST_EXPR_STMT, AST_BLOCK, AST_IF, AST_FOR, AST_WHILE,
     AST_FUNC, AST_RETURN, AST_CLASS, AST_IMPORT, AST_PASS,
@@ -187,6 +188,7 @@ struct AstNode {
 
         struct {
             char **names; size_t name_count, name_cap;  /* for `global x` etc */
+            bool is_nonlocal;  /* true when written as `nonlocal x, y` */
         } names_list;
 
         struct {

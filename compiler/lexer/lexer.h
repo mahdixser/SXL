@@ -33,6 +33,7 @@ typedef enum {
     T_INT,          /* integer literal                              */
     T_FLOAT,        /* floating point literal                       */
     T_STRING,       /* string literal                               */
+    T_FSTRING,      /* f-string literal (raw template text)         */
     T_TRUE,         /* keyword True                                 */
     T_FALSE,        /* keyword False                                */
     T_NONE,         /* keyword None                                 */

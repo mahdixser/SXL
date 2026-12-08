@@ -88,7 +88,8 @@ static SxlValue bi_len(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw
     if (n < 1) { set_error(g_err.loc, "len() expects 1 argument"); *ok = false; return make_none(); }
     SxlValue v = args[0];
     if (v.kind == VAL_STRING) return make_int((sxl_i64)v.u.obj->str_len);
-    if (v.kind == VAL_LIST || v.kind == VAL_TUPLE) return make_int((sxl_i64)v.u.obj->list_count);
+    if (v.kind == VAL_LIST || v.kind == VAL_TUPLE || v.kind == VAL_SET)
+        return make_int((sxl_i64)v.u.obj->list_count);
     if (v.kind == VAL_DICT) return make_int((sxl_i64)v.u.obj->key_count);
     if (v.kind == VAL_RANGE) {
         sxl_i64 st = v.u.obj->range_step;
@@ -137,6 +138,7 @@ static SxlValue bi_type(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nk
         case VAL_LIST: name = "list"; break;
         case VAL_TUPLE: name = "tuple"; break;
         case VAL_DICT: name = "dict"; break;
+        case VAL_SET: name = "set"; break;
         case VAL_FUNC: name = "function"; break;
         case VAL_BUILTIN: name = "builtin"; break;
         case VAL_CLASS: name = v.u.obj->class_node ? v.u.obj->class_node->u.class_def.name : "class"; break;
@@ -240,7 +242,7 @@ static SxlValue bi_min(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw
     /* if first arg is not iterable, treat all args as the iterable */
     bool args_form = !(src.kind == VAL_LIST || src.kind == VAL_TUPLE ||
                        src.kind == VAL_RANGE || src.kind == VAL_STRING ||
-                       src.kind == VAL_DICT);
+                       src.kind == VAL_DICT || src.kind == VAL_SET);
     if (args_form) {
         for (int i = 0; i < n; i++) {
             if (first) { best = args[i]; first = false; }
@@ -273,7 +275,7 @@ static SxlValue bi_max(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw
     bool first = true; SxlValue best = make_none();
     bool args_form = !(src.kind == VAL_LIST || src.kind == VAL_TUPLE ||
                        src.kind == VAL_RANGE || src.kind == VAL_STRING ||
-                       src.kind == VAL_DICT);
+                       src.kind == VAL_DICT || src.kind == VAL_SET);
     if (args_form) {
         for (int i = 0; i < n; i++) {
             if (first) { best = args[i]; first = false; }
@@ -1774,6 +1776,1082 @@ static SxlScope *make_csv_module(void) {
     return m;
 }
 
+/* ============================================================
+ * v1.2.0 builtins: set, any, all, map, filter, reversed,
+ * isinstance, dir. These live at the end of builtins.inc and
+ * reuse the eval helpers above (this file is #included by
+ * eval.c, so static functions from it are visible here).
+ * ============================================================ */
+
+/* Call a function VALUE (VAL_FUNC / VAL_BUILTIN / VAL_BOUND) with already
+ * evaluated arguments. Used by map/filter and other higher-order builtins. */
+static SxlValue call_function_value(SxlValue fn, SxlValue *args, int n_args,
+                                    SxlEnv *env, SxlLoc loc, bool *ok) {
+    *ok = true;
+    if (fn.kind == VAL_BUILTIN) {
+        bool bok = true;
+        return fn.u.obj->builtin(env, args, n_args, NULL, 0, &bok);
+    }
+    if (fn.kind == VAL_FUNC) {
+        AstNode *fnode = fn.u.obj->func_node;
+        SxlEnv *callenv = env_new(env->globals);
+        callenv->locals = scope_new(fn.u.obj->closure ? fn.u.obj->closure->locals : NULL);
+        for (size_t i = 0; i < fnode->u.func.param_count && *ok; i++) {
+            const char *pname = fnode->u.func.params[i];
+            if ((int)i < n_args) {
+                scope_set(callenv->locals, pname, args[i]);
+            } else if (fnode->u.func.defaults[i]) {
+                bool defok;
+                SxlValue dv = eval_node(fnode->u.func.defaults[i],
+                                        fn.u.obj->closure ? fn.u.obj->closure : env, &defok);
+                if (!defok) *ok = false;
+                scope_set(callenv->locals, pname, dv);
+                value_release(dv);
+            } else {
+                set_error(loc, "Missing argument '%s' to function", pname);
+                *ok = false;
+            }
+        }
+        SxlValue result = make_none();
+        if (*ok) {
+            bool bkok;
+            Flow fl = eval_block(fnode->u.func.body, callenv, &bkok);
+            if (!bkok) *ok = false;
+            if (fl.kind == FLOW_RETURN) { result = fl.value; value_retain(result); }
+        }
+        env_free(callenv);
+        return result;
+    }
+    if (fn.kind == VAL_BOUND) {
+        SxlValue method = fn.u.obj->method;
+        SxlValue recv = fn.u.obj->receiver;
+        SxlValue *newargs = malloc(sizeof(SxlValue) * (n_args + 1));
+        newargs[0] = value_retain(recv);
+        for (int i = 0; i < n_args; i++) newargs[i + 1] = value_retain(args[i]);
+        SxlValue result = call_function_value(method, newargs, n_args + 1, env, loc, ok);
+        for (int i = 0; i < n_args + 1; i++) value_release(newargs[i]);
+        free(newargs);
+        return result;
+    }
+    set_error(loc, "Callback is not callable");
+    *ok = false;
+    return make_none();
+}
+
+static SxlValue bi_set(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    SxlValue out = make_set();
+    if (n < 1) return out;
+    IterState st;
+    if (!iter_init(args[0], &st)) {
+        set_error(g_err.loc, "set() expects an iterable");
+        *ok = false; value_release(out);
+        return make_none();
+    }
+    SxlValue item;
+    while (iter_next(&st, &item) && *ok) {
+        set_add(out, item);
+        value_release(item);
+    }
+    iter_free(&st);
+    return out;
+}
+
+static SxlValue bi_any(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    if (n < 1) { *ok = false; return make_none(); }
+    IterState st;
+    if (!iter_init(args[0], &st)) {
+        set_error(g_err.loc, "any() expects an iterable");
+        *ok = false; return make_none();
+    }
+    SxlValue item;
+    bool found = false;
+    while (iter_next(&st, &item)) {
+        if (is_truthy(item)) { value_release(item); found = true; break; }
+        value_release(item);
+    }
+    iter_free(&st);
+    return make_bool(found);
+}
+
+static SxlValue bi_all(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    if (n < 1) { *ok = false; return make_none(); }
+    IterState st;
+    if (!iter_init(args[0], &st)) {
+        set_error(g_err.loc, "all() expects an iterable");
+        *ok = false; return make_none();
+    }
+    SxlValue item;
+    bool all = true;
+    while (iter_next(&st, &item)) {
+        if (!is_truthy(item)) { value_release(item); all = false; break; }
+        value_release(item);
+    }
+    iter_free(&st);
+    return make_bool(all);
+}
+
+static SxlValue bi_map(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    if (n < 2) {
+        set_error(g_err.loc, "map() expects a function and an iterable");
+        *ok = false; return make_none();
+    }
+    SxlValue out = make_list();
+    IterState st;
+    if (!iter_init(args[1], &st)) {
+        set_error(g_err.loc, "map() expects an iterable");
+        *ok = false; value_release(out); return make_none();
+    }
+    SxlValue item;
+    while (iter_next(&st, &item) && *ok) {
+        SxlValue one[1] = { item };
+        SxlValue r = call_function_value(args[0], one, 1, env, g_err.loc, ok);
+        value_release(item);
+        if (!*ok) break;
+        list_push(out, r);
+        value_release(r);
+    }
+    iter_free(&st);
+    if (!*ok) { value_release(out); return make_none(); }
+    return out;
+}
+
+static SxlValue bi_filter(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    if (n < 2) {
+        set_error(g_err.loc, "filter() expects a function and an iterable");
+        *ok = false; return make_none();
+    }
+    SxlValue out = make_list();
+    IterState st;
+    if (!iter_init(args[1], &st)) {
+        set_error(g_err.loc, "filter() expects an iterable");
+        *ok = false; value_release(out); return make_none();
+    }
+    SxlValue item;
+    while (iter_next(&st, &item) && *ok) {
+        bool keep;
+        if (args[0].kind == VAL_NONE) {
+            keep = is_truthy(item);
+        } else {
+            SxlValue one[1] = { item };
+            SxlValue r = call_function_value(args[0], one, 1, env, g_err.loc, ok);
+            keep = *ok ? is_truthy(r) : false;
+            value_release(r);
+        }
+        if (!*ok) { value_release(item); break; }
+        if (keep) list_push(out, item);
+        value_release(item);
+    }
+    iter_free(&st);
+    if (!*ok) { value_release(out); return make_none(); }
+    return out;
+}
+
+static SxlValue bi_reversed(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    if (n < 1) { *ok = false; return make_none(); }
+    SxlValue out = make_list();
+    IterState st;
+    if (!iter_init(args[0], &st)) {
+        set_error(g_err.loc, "reversed() expects an iterable");
+        *ok = false; value_release(out); return make_none();
+    }
+    SxlValue item;
+    while (iter_next(&st, &item)) {
+        list_push(out, item);
+        value_release(item);
+    }
+    iter_free(&st);
+    for (size_t i = 0, j = out.u.obj->list_count; i + 1 < j; i++, j--) {
+        SxlValue t = out.u.obj->list[i];
+        out.u.obj->list[i] = out.u.obj->list[j - 1];
+        out.u.obj->list[j - 1] = t;
+    }
+    return out;
+}
+
+/* Type name of a value (mirrors bi_type's names). */
+static const char *value_type_name(SxlValue v) {
+    switch (v.kind) {
+        case VAL_NONE: return "NoneType";
+        case VAL_BOOL: return "bool";
+        case VAL_INT: return "int";
+        case VAL_FLOAT: return "float";
+        case VAL_STRING: return "string";
+        case VAL_LIST: return "list";
+        case VAL_TUPLE: return "tuple";
+        case VAL_DICT: return "dict";
+        case VAL_SET: return "set";
+        case VAL_FUNC: return "function";
+        case VAL_BUILTIN: return "builtin";
+        case VAL_CLASS: return v.u.obj->class_node ? v.u.obj->class_node->u.class_def.name : "class";
+        case VAL_INSTANCE: return v.u.obj->cls && v.u.obj->cls->u.obj->class_node
+            ? v.u.obj->cls->u.obj->class_node->u.class_def.name : "instance";
+        case VAL_RANGE: return "range";
+        case VAL_MODULE: return "module";
+        default: return "unknown";
+    }
+}
+
+static SxlValue bi_isinstance(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    if (n != 2) {
+        set_error(g_err.loc, "isinstance() expects 2 arguments");
+        *ok = false; return make_none();
+    }
+    SxlValue v = args[0], t = args[1];
+    if (t.kind == VAL_CLASS) {
+        bool result = v.kind == VAL_INSTANCE && v.u.obj->cls &&
+                      v.u.obj->cls->u.obj == t.u.obj;
+        return make_bool(result);
+    }
+    /* isinstance(x, int) style: type-check through the builtin constructor. */
+    if (t.kind == VAL_BUILTIN) {
+        static const struct { const char *fn, *ty; } tmap[] = {
+            {"int", "int"}, {"float", "float"}, {"str", "string"},
+            {"bool", "bool"}, {"list", "list"}, {"dict", "dict"},
+            {"set", "set"}, {"tuple", "tuple"}, {NULL, NULL}};
+        for (int i = 0; tmap[i].fn; i++) {
+            if (strcmp(t.u.obj->builtin_name, tmap[i].fn) == 0) {
+                return make_bool(strcmp(value_type_name(v), tmap[i].ty) == 0);
+            }
+        }
+        return make_bool(false);
+    }
+    if (t.kind == VAL_STRING) {
+        return make_bool(strcmp(value_type_name(v), t.u.obj->str) == 0);
+    }
+    if (t.kind == VAL_LIST || t.kind == VAL_TUPLE) {
+        for (size_t i = 0; i < t.u.obj->list_count; i++) {
+            SxlValue ti = t.u.obj->list[i];
+            if (ti.kind == VAL_CLASS && v.kind == VAL_INSTANCE && v.u.obj->cls &&
+                v.u.obj->cls->u.obj == ti.u.obj) return make_bool(true);
+            if (ti.kind == VAL_STRING &&
+                strcmp(value_type_name(v), ti.u.obj->str) == 0) return make_bool(true);
+            if (ti.kind == VAL_BUILTIN) {
+                static const struct { const char *fn, *ty; } tmap[] = {
+                    {"int", "int"}, {"float", "float"}, {"str", "string"},
+                    {"bool", "bool"}, {"list", "list"}, {"dict", "dict"},
+                    {"set", "set"}, {"tuple", "tuple"}, {NULL, NULL}};
+                for (int k = 0; tmap[k].fn; k++) {
+                    if (strcmp(ti.u.obj->builtin_name, tmap[k].fn) == 0 &&
+                        strcmp(value_type_name(v), tmap[k].ty) == 0)
+                        return make_bool(true);
+                }
+            }
+        }
+        return make_bool(false);
+    }
+    set_error(g_err.loc, "isinstance() second argument must be a type, class or tuple");
+    *ok = false;
+    return make_none();
+}
+
+static SxlValue bi_dir(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    SxlValue out = make_list();
+    if (n < 1) return out;
+    SxlValue v = args[0];
+    if (v.kind == VAL_MODULE) {
+        SxlScope *s = v.u.obj->module_env->locals;
+        for (size_t i = 0; i < s->count; i++) {
+            SxlValue name = make_string_c(s->names[i]);
+            list_push(out, name);
+            value_release(name);
+        }
+        return out;
+    }
+    if (v.kind == VAL_CLASS) {
+        SxlScope *s = v.u.obj->class_env->locals;
+        for (size_t i = 0; i < s->count; i++) {
+            SxlValue name = make_string_c(s->names[i]);
+            list_push(out, name);
+            value_release(name);
+        }
+        return out;
+    }
+    if (v.kind == VAL_INSTANCE) {
+        SxlScope *s = v.u.obj->attrs->locals;
+        for (size_t i = 0; i < s->count; i++) {
+            SxlValue name = make_string_c(s->names[i]);
+            list_push(out, name);
+            value_release(name);
+        }
+        if (v.u.obj->cls) {
+            SxlScope *cs = v.u.obj->cls->u.obj->class_env->locals;
+            for (size_t i = 0; i < cs->count; i++) {
+                SxlValue name = make_string_c(cs->names[i]);
+                list_push(out, name);
+                value_release(name);
+            }
+        }
+        return out;
+    }
+    /* Core types: advertise their builtin method names. */
+    static const char *str_methods[] = {
+        "upper", "lower", "split", "strip", "lstrip", "rstrip", "replace",
+        "contains", "startswith", "endswith", "find", "rfind", "count",
+        "join", "repeat", "format", "title", "capitalize", "isdigit",
+        "isalpha", "isalnum", "isspace", "splitlines", "center", "zfill", NULL };
+    static const char *list_methods[] = {
+        "append", "pop", "len", "extend", "insert", "remove", "reverse",
+        "sort", "copy", "index", "count", NULL };
+    static const char *dict_methods[] = {
+        "keys", "values", "get", "items", "pop", "update", "copy", "contains", NULL };
+    static const char *set_methods[] = {
+        "add", "remove", "discard", "clear", "copy", "contains", "union",
+        "intersection", "difference", "symmetric_difference", "issubset",
+        "issuperset", NULL };
+    const char **names = NULL;
+    switch (v.kind) {
+        case VAL_STRING: names = str_methods; break;
+        case VAL_LIST: case VAL_TUPLE: names = list_methods; break;
+        case VAL_DICT: names = dict_methods; break;
+        case VAL_SET: names = set_methods; break;
+        default: break;
+    }
+    if (names) {
+        for (int i = 0; names[i]; i++) {
+            SxlValue name = make_string_c(names[i]);
+            list_push(out, name);
+            value_release(name);
+        }
+    }
+    return out;
+}
+
+/* ============================================================
+ * re module: a compact backtracking regex engine.
+ *
+ * Supported syntax (a pragmatic subset, documented in the release
+ * notes): literals, '.' (any char), character classes [...] with
+ * ranges and negation, shorthand escapes \\d \\D \\w \\W \\s \\S,
+ * other escapes as literals, anchors ^ and $, quantifiers * + ?
+ * (greedy and lazy) on single-character atoms, groups (...) for
+ * grouping and top-level alternation with |.
+ * ============================================================ */
+
+typedef struct {
+    const char *pat; size_t plen;
+    const char *str; size_t slen;
+    bool failed;      /* set on invalid pattern */
+    char errmsg[96];
+} Rx;
+
+/* Match a single character against the atom starting at pat[pi].
+ * Sets *plen to the pattern bytes the atom occupies. */
+static bool rx_atom_char(Rx *rx, size_t pi, size_t *plen, unsigned char c) {
+    const char *p = rx->pat;
+    char a = p[pi];
+    if (a == '.') { *plen = 1; return c != '\n'; }
+    if (a == '\\') {
+        if (pi + 1 >= rx->plen) {
+            rx->failed = true;
+            snprintf(rx->errmsg, sizeof(rx->errmsg), "trailing backslash in pattern");
+            return false;
+        }
+        char e = p[pi + 1];
+        *plen = 2;
+        switch (e) {
+            case 'd': return isdigit(c) != 0;
+            case 'D': return !isdigit(c);
+            case 'w': return (isalnum(c) || c == '_') != 0;
+            case 'W': return !(isalnum(c) || c == '_');
+            case 's': return isspace(c) != 0;
+            case 'S': return !isspace(c);
+            case 'n': return c == '\n';
+            case 't': return c == '\t';
+            case 'r': return c == '\r';
+            default:  return c == (unsigned char)e;
+        }
+    }
+    if (a == '[') {
+        /* find closing bracket */
+        size_t j = pi + 1;
+        bool neg = false;
+        if (j < rx->plen && p[j] == '^') { neg = true; j++; }
+        size_t body_start = j;
+        while (j < rx->plen && (p[j] != ']' || j == body_start)) j++;
+        if (j >= rx->plen) {
+            rx->failed = true;
+            snprintf(rx->errmsg, sizeof(rx->errmsg), "unterminated character class");
+            return false;
+        }
+        *plen = (j - pi) + 1;
+        bool in = false;
+        for (size_t k = body_start; k < j; k++) {
+            unsigned char lo = (unsigned char)p[k];
+            if (lo == '\\' && k + 1 < j) {
+                k++;
+                char e = p[k];
+                bool hit =
+                    e == 'd' ? isdigit(c) != 0 :
+                    e == 'w' ? (isalnum(c) || c == '_') != 0 :
+                    e == 's' ? isspace(c) != 0 :
+                    e == 'n' ? c == '\n' :
+                    e == 't' ? c == '\t' :
+                    c == (unsigned char)e;
+                if (hit) in = true;
+                continue;
+            }
+            if (k + 2 < j && p[k + 1] == '-') {
+                unsigned char hi = (unsigned char)p[k + 2];
+                if (c >= lo && c <= hi) { in = true; }
+                k += 2;
+                continue;
+            }
+            if (c == lo) in = true;
+        }
+        return neg ? !in : in;
+    }
+    /* plain literal */
+    *plen = 1;
+    return c == (unsigned char)a;
+}
+
+/* Does the atom at pi match a single character at s[si]? */
+static bool rx_atom_here(Rx *rx, size_t pi, size_t si) {
+    if (si >= rx->slen) return false;
+    size_t plen;
+    return rx_atom_char(rx, pi, &plen, (unsigned char)rx->str[si]);
+}
+
+/* Pattern length of the atom at pi (without any quantifier). */
+static size_t rx_atom_plen(Rx *rx, size_t pi) {
+    size_t plen = 1;
+    if (pi >= rx->plen) return 0;
+    if (rx->pat[pi] == '[') {
+        size_t j = pi + 1;
+        if (j < rx->plen && rx->pat[j] == '^') j++;
+        size_t body_start = j;
+        while (j < rx->plen && (rx->pat[j] != ']' || j == body_start)) j++;
+        return (j < rx->plen) ? (j - pi + 1) : (rx->plen - pi);
+    }
+    if (rx->pat[pi] == '\\' && pi + 1 < rx->plen) return 2;
+    if (rx->pat[pi] == '(') {
+        /* group: find matching ')' with nesting */
+        int depth = 0;
+        size_t j = pi;
+        for (; j < rx->plen; j++) {
+            if (rx->pat[j] == '\\') { j++; continue; }
+            if (rx->pat[j] == '(') depth++;
+            else if (rx->pat[j] == ')') { depth--; if (depth == 0) return j - pi + 1; }
+        }
+        rx->failed = true;
+        snprintf(rx->errmsg, sizeof(rx->errmsg), "unterminated group in pattern");
+        return rx->plen - pi;
+    }
+    return plen;
+}
+
+/* Match pattern[pi..pj) against the subject starting at si. On success
+ * returns true and sets *end to the subject offset after the match. */
+static bool rx_match_seq(Rx *rx, size_t pi, size_t pj, size_t si, size_t *end);
+
+/* Try one alternative of a group / top-level branch. */
+static bool rx_match_branch(Rx *rx, size_t pi, size_t pj, size_t si, size_t *end) {
+    return rx_match_seq(rx, pi, pj, si, end);
+}
+
+/* Count consecutive single-character atom matches from si. */
+static size_t rx_run_len(Rx *rx, size_t pi, size_t si) {
+    size_t k = si;
+    while (k < rx->slen && rx_atom_here(rx, pi, k)) k++;
+    return k - si;
+}
+
+/* Apply a group atom min..max times (greedy), then continue with the rest
+ * of the sequence. Each application recurses, so backtracking works. */
+static bool rx_apply_group(Rx *rx, size_t body, size_t body_end,
+                           size_t rest_pi, size_t rest_pj,
+                           size_t si, size_t min, size_t max, size_t *end) {
+    if (rx->failed) return false;
+    if (min == 0) {
+        size_t e;
+        if (rx_match_seq(rx, rest_pi, rest_pj, si, &e)) { *end = e; return true; }
+    }
+    if (max > 0) {
+        size_t e2;
+        if (rx_match_branch(rx, body, body_end, si, &e2) && e2 >= si) {
+            size_t nmin = min > 0 ? min - 1 : 0;
+            if (rx_apply_group(rx, body, body_end, rest_pi, rest_pj, e2, nmin, max - 1, end))
+                return true;
+        }
+    }
+    return false;
+}
+
+/* Parse a quantifier starting at q within pattern[pi..pj). Returns the
+ * number of pattern bytes consumed (0 = no quantifier here) and fills
+ * lo/hi bounds and the lazy flag. */
+static size_t rx_parse_quant(Rx *rx, size_t q, size_t pj,
+                             size_t *lo, size_t *hi, bool *lazy) {
+    *lo = 0; *hi = 0; *lazy = false;
+    if (q >= pj) return 0;
+    char c = rx->pat[q];
+    if (c == '*') { *lo = 0; *hi = (size_t)-1; }
+    else if (c == '+') { *lo = 1; *hi = (size_t)-1; }
+    else if (c == '?') { *lo = 0; *hi = 1; }
+    else if (c == '{') {
+        /* {m}  {m,}  {m,n} */
+        size_t k = q + 1;
+        size_t m_start = k;
+        while (k < pj && rx->pat[k] >= '0' && rx->pat[k] <= '9') k++;
+        if (k == m_start) return 0;   /* not a quantifier: literal '{' */
+        long m = strtol(rx->pat + m_start, NULL, 10);
+        long nv;
+        if (k < pj && rx->pat[k] == ',') {
+            k++;
+            size_t n_start = k;
+            while (k < pj && rx->pat[k] >= '0' && rx->pat[k] <= '9') k++;
+            nv = (k > n_start) ? strtol(rx->pat + n_start, NULL, 10) : -1;
+        } else {
+            nv = m;
+        }
+        if (k >= pj || rx->pat[k] != '}') return 0;
+        *lo = (size_t)(m < 0 ? 0 : m);
+        *hi = (nv < 0) ? (size_t)-1 : (size_t)nv;
+        if (*hi != (size_t)-1 && *hi < *lo) {
+            rx->failed = true;
+            snprintf(rx->errmsg, sizeof(rx->errmsg), "invalid quantifier range");
+            return 0;
+        }
+        k++;
+        if (k < pj && rx->pat[k] == '?') { *lazy = true; k++; }
+        return k - q;
+    }
+    else return 0;
+    if (q + 1 < pj && rx->pat[q + 1] == '?') { *lazy = true; return 2; }
+    return 1;
+}
+
+/* Match pattern[pi..pj) against the subject starting at si. On success
+ * returns true and sets *end to the subject offset after the match. */
+static bool rx_match_seq(Rx *rx, size_t pi, size_t pj, size_t si, size_t *end) {
+    if (rx->failed) return false;
+
+    /* Top-level alternation: split at '|' outside any group or class. */
+    {
+        int depth = 0;
+        for (size_t k = pi; k < pj; k++) {
+            char c = rx->pat[k];
+            if (c == '\\') { k++; continue; }
+            if (c == '[') {
+                size_t j = k + 1;
+                if (j < pj && rx->pat[j] == '^') j++;
+                size_t body_start = j;
+                while (j < pj && (rx->pat[j] != ']' || j == body_start)) j++;
+                k = j;
+                continue;
+            }
+            if (c == '(') depth++;
+            else if (c == ')') depth--;
+            else if (c == '|' && depth == 0) {
+                size_t e;
+                if (rx_match_seq(rx, pi, k, si, &e)) { *end = e; return true; }
+                return rx_match_seq(rx, k + 1, pj, si, end);
+            }
+        }
+    }
+
+    if (pi >= pj) { *end = si; return true; }
+
+    /* Anchors. */
+    if (rx->pat[pi] == '^') {
+        if (si != 0) return false;
+        return rx_match_seq(rx, pi + 1, pj, si, end);
+    }
+    if (rx->pat[pi] == '$') {
+        if (si != rx->slen) return false;
+        return rx_match_seq(rx, pi + 1, pj, si, end);
+    }
+
+    /* Atom plus optional quantifier. */
+    size_t alen = rx_atom_plen(rx, pi);
+    if (rx->failed) return false;
+    size_t q = pi + alen;
+    size_t lo, hi;
+    bool lazy;
+    size_t qlen = rx_parse_quant(rx, q, pj, &lo, &hi, &lazy);
+    if (rx->failed) return false;
+    size_t rest = q + qlen;
+
+    /* Group atom: ( alternatives ). */
+    if (rx->pat[pi] == '(') {
+        size_t body = pi + 1, body_end = pi + alen - 1;
+        if (qlen == 0) {
+            size_t e;
+            /* Fast path: body is a single quantified single-char atom, e.g.
+             * (.+) or (\d{2,}). The quantifier must backtrack across the
+             * group boundary, so we run it here with the outer continuation. */
+            size_t atom_alen = rx_atom_plen(rx, body);
+            if (!rx->failed && atom_alen < (size_t)(body_end - body) &&
+                rx->pat[body] != '(' && rx->pat[body] != '^' && rx->pat[body] != '$') {
+                size_t blo, bhi;
+                bool blazy;
+                size_t bqlen = rx_parse_quant(rx, body + atom_alen, body_end, &blo, &bhi, &blazy);
+                if (!rx->failed && bqlen > 0 &&
+                    atom_alen + bqlen == (size_t)(body_end - body)) {
+                    size_t run = rx_run_len(rx, body, si);
+                    size_t hcap = (bhi == (size_t)-1) ? run : (run < bhi ? run : bhi);
+                    if (hcap < blo) return false;
+                    if (blazy) {
+                        for (size_t cnt = blo; cnt <= hcap; cnt++)
+                            if (rx_match_seq(rx, rest, pj, si + cnt, end)) return true;
+                        return false;
+                    }
+                    for (size_t cnt = hcap + 1; cnt-- > blo;) {
+                        if (rx_match_seq(rx, rest, pj, si + cnt, end)) return true;
+                    }
+                    return false;
+                }
+            }
+            /* General case: match the body once, then continue. Note the
+             * body's own quantifiers cannot backtrack past this boundary. */
+            if (rx_match_branch(rx, body, body_end, si, &e) &&
+                rx_match_seq(rx, rest, pj, e, end)) return true;
+            return false;
+        }
+        size_t max = hi;
+        if (max == (size_t)-1) max = rx->slen - si + 1;
+        return rx_apply_group(rx, body, body_end, rest, pj, si, lo, max, end);
+    }
+
+    /* Single-character atom. */
+    if (qlen == 0) {
+        if (!rx_atom_here(rx, pi, si)) return false;
+        return rx_match_seq(rx, pi + alen, pj, si + 1, end);
+    }
+    size_t run = rx_run_len(rx, pi, si);
+    size_t hcap = (hi == (size_t)-1) ? run : (run < hi ? run : hi);
+    if (hcap < lo) return false;
+    if (lazy) {
+        for (size_t cnt = lo; cnt <= hcap; cnt++) {
+            if (rx_match_seq(rx, rest, pj, si + cnt, end)) return true;
+        }
+        return false;
+    }
+    for (size_t cnt = hcap + 1; cnt-- > lo;) {
+        if (rx_match_seq(rx, rest, pj, si + cnt, end)) return true;
+    }
+    return false;
+}
+
+/* Compile-time pattern check: scan for obvious errors. */
+static bool rx_valid_pattern(const char *pat, size_t plen) {
+    int depth = 0;
+    for (size_t i = 0; i < plen; i++) {
+        char c = pat[i];
+        if (c == '\\') { i++; continue; }
+        if (c == '(') depth++;
+        else if (c == ')') { depth--; if (depth < 0) return false; }
+        else if (c == '[') {
+            /* skip to closing bracket */
+            size_t j = i + 1;
+            if (j < plen && pat[j] == '^') j++;
+            size_t body_start = j;
+            while (j < plen && (pat[j] != ']' || j == body_start)) j++;
+            if (j >= plen) return false;
+            i = j;
+        }
+    }
+    return depth == 0;
+}
+
+/* Match pattern against str starting at start; on success sets *mstart and
+ * *mend. Returns false when there is no match. */
+static bool rx_search(Rx *rx, size_t start, size_t *mstart, size_t *mend) {
+    for (size_t si = start; si <= rx->slen; si++) {
+        size_t e;
+        if (rx_match_seq(rx, 0, rx->plen, si, &e)) {
+            *mstart = si;
+            *mend = e;
+            return true;
+        }
+        if (rx->failed) return false;
+    }
+    return false;
+}
+
+/* Build the match dict: {"match": str, "start": int, "end": int}. */
+static SxlValue rx_make_match(const char *s, size_t start, size_t end) {
+    SxlValue d = make_dict();
+    SxlValue km = make_string_c("match");
+    SxlValue mv = make_string(s + start, end - start);
+    dict_set(d, km, mv);
+    SxlValue ks = make_string_c("start");
+    SxlValue sv = make_int((sxl_i64)start);
+    dict_set(d, ks, sv);
+    SxlValue ke = make_string_c("end");
+    SxlValue ev = make_int((sxl_i64)end);
+    dict_set(d, ke, ev);
+    value_release(km); value_release(mv);
+    value_release(ks); value_release(sv);
+    value_release(ke); value_release(ev);
+    return d;
+}
+
+/* Shared arg unpacking for the re functions. */
+static bool re_get_args(SxlValue *args, int n, const char *who,
+                        const char **pat, size_t *plen, const char **s, size_t *slen) {
+    if (n < 2 || args[0].kind != VAL_STRING || args[1].kind != VAL_STRING) {
+        set_error(g_err.loc, "%s() expects (pattern: string, text: string)", who);
+        return false;
+    }
+    *pat = args[0].u.obj->str;
+    *plen = args[0].u.obj->str_len;
+    *s = args[1].u.obj->str;
+    *slen = args[1].u.obj->str_len;
+    if (!rx_valid_pattern(*pat, *plen)) {
+        set_error(g_err.loc, "%s(): invalid regex pattern", who);
+        return false;
+    }
+    return true;
+}
+
+static SxlValue re_findall(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    const char *pat, *s; size_t plen, slen;
+    if (!re_get_args(args, n, "re.findall", &pat, &plen, &s, &slen)) { *ok = false; return make_none(); }
+    Rx rx = { pat, plen, s, slen, false, "" };
+    SxlValue out = make_list();
+    size_t pos = 0;
+    while (pos <= slen) {
+        size_t ms, me;
+        if (!rx_search(&rx, pos, &ms, &me)) {
+            if (rx.failed) { value_release(out); set_error(g_err.loc, "re: %s", rx.errmsg); *ok = false; return make_none(); }
+            break;
+        }
+        SxlValue m = make_string(s + ms, me - ms);
+        list_push(out, m);
+        value_release(m);
+        pos = (me > ms) ? me : ms + 1;
+    }
+    return out;
+}
+
+static SxlValue re_search(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    const char *pat, *s; size_t plen, slen;
+    if (!re_get_args(args, n, "re.search", &pat, &plen, &s, &slen)) { *ok = false; return make_none(); }
+    Rx rx = { pat, plen, s, slen, false, "" };
+    size_t ms, me;
+    if (!rx_search(&rx, 0, &ms, &me)) {
+        if (rx.failed) { set_error(g_err.loc, "re: %s", rx.errmsg); *ok = false; return make_none(); }
+        return make_none();
+    }
+    return rx_make_match(s, ms, me);
+}
+
+static SxlValue re_match(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    const char *pat, *s; size_t plen, slen;
+    if (!re_get_args(args, n, "re.match", &pat, &plen, &s, &slen)) { *ok = false; return make_none(); }
+    Rx rx = { pat, plen, s, slen, false, "" };
+    size_t e;
+    if (rx_match_seq(&rx, 0, rx.plen, 0, &e)) {
+        if (rx.failed) { set_error(g_err.loc, "re: %s", rx.errmsg); *ok = false; return make_none(); }
+        return rx_make_match(s, 0, e);
+    }
+    if (rx.failed) { set_error(g_err.loc, "re: %s", rx.errmsg); *ok = false; return make_none(); }
+    return make_none();
+}
+
+static SxlValue re_fullmatch(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    const char *pat, *s; size_t plen, slen;
+    if (!re_get_args(args, n, "re.fullmatch", &pat, &plen, &s, &slen)) { *ok = false; return make_none(); }
+    Rx rx = { pat, plen, s, slen, false, "" };
+    size_t e;
+    if (rx_match_seq(&rx, 0, rx.plen, 0, &e) && e == slen) {
+        if (rx.failed) { set_error(g_err.loc, "re: %s", rx.errmsg); *ok = false; return make_none(); }
+        return rx_make_match(s, 0, e);
+    }
+    if (rx.failed) { set_error(g_err.loc, "re: %s", rx.errmsg); *ok = false; return make_none(); }
+    return make_none();
+}
+
+static SxlValue re_sub(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    /* re.sub signature: (pattern, replacement, text[, count]) */
+    if (n < 3 || args[0].kind != VAL_STRING || args[1].kind != VAL_STRING ||
+        args[2].kind != VAL_STRING) {
+        set_error(g_err.loc, "re.sub() expects (pattern, replacement, text)");
+        *ok = false; return make_none();
+    }
+    const char *pat = args[0].u.obj->str;
+    size_t plen = args[0].u.obj->str_len;
+    const char *s = args[2].u.obj->str;
+    size_t slen = args[2].u.obj->str_len;
+    if (!rx_valid_pattern(pat, plen)) {
+        set_error(g_err.loc, "re.sub(): invalid regex pattern");
+        *ok = false; return make_none();
+    }
+    const char *rep = args[1].u.obj->str;
+    size_t replen = args[1].u.obj->str_len;
+    sxl_i64 maxcount = (n >= 4 && args[3].kind == VAL_INT) ? args[3].u.i : -1;
+    Rx rx = { pat, plen, s, slen, false, "" };
+    size_t cap = slen + 16, len = 0;
+    char *buf = malloc(cap);
+    size_t pos = 0;
+    sxl_i64 count = 0;
+    while (pos <= slen && (maxcount < 0 || count < maxcount)) {
+        size_t ms, me;
+        if (!rx_search(&rx, pos, &ms, &me)) {
+            if (rx.failed) { free(buf); set_error(g_err.loc, "re: %s", rx.errmsg); *ok = false; return make_none(); }
+            break;
+        }
+        /* copy up to match start */
+        while (len + (ms - pos) + 1 >= cap) { cap *= 2; buf = realloc(buf, cap); }
+        memcpy(buf + len, s + pos, ms - pos);
+        len += ms - pos;
+        /* replacement */
+        while (len + replen + 1 >= cap) { cap *= 2; buf = realloc(buf, cap); }
+        memcpy(buf + len, rep, replen);
+        len += replen;
+        count++;
+        pos = (me > ms) ? me : ms + 1;
+        if (ms == me && me >= slen) break;
+    }
+    while (len + (slen - pos) + 1 >= cap) { cap *= 2; buf = realloc(buf, cap); }
+    memcpy(buf + len, s + pos, slen - pos);
+    len += slen - pos;
+    SxlValue out = make_string(buf, len);
+    free(buf);
+    return out;
+}
+
+static SxlValue re_split(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    const char *pat, *s; size_t plen, slen;
+    if (!re_get_args(args, n, "re.split", &pat, &plen, &s, &slen)) { *ok = false; return make_none(); }
+    Rx rx = { pat, plen, s, slen, false, "" };
+    SxlValue out = make_list();
+    size_t pos = 0, last = 0;
+    while (pos <= slen) {
+        size_t ms, me;
+        if (!rx_search(&rx, pos, &ms, &me)) {
+            if (rx.failed) { value_release(out); set_error(g_err.loc, "re: %s", rx.errmsg); *ok = false; return make_none(); }
+            break;
+        }
+        SxlValue piece = make_string(s + last, ms - last);
+        list_push(out, piece);
+        value_release(piece);
+        pos = (me > ms) ? me : ms + 1;
+        last = me;
+        if (ms == me && me >= slen) break;
+    }
+    SxlValue piece = make_string(s + last, slen - last);
+    list_push(out, piece);
+    value_release(piece);
+    return out;
+}
+
+static SxlValue re_escape(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    if (n < 1 || args[0].kind != VAL_STRING) {
+        set_error(g_err.loc, "re.escape() expects a string");
+        *ok = false; return make_none();
+    }
+    const char *s = args[0].u.obj->str;
+    size_t slen = args[0].u.obj->str_len;
+    size_t cap = slen * 2 + 4, len = 0;
+    char *buf = malloc(cap);
+    for (size_t i = 0; i < slen; i++) {
+        char c = s[i];
+        if (!isalnum((unsigned char)c) && c != '_') {
+            if (len + 2 >= cap) { cap *= 2; buf = realloc(buf, cap); }
+            buf[len++] = '\\';
+        }
+        if (len + 1 >= cap) { cap *= 2; buf = realloc(buf, cap); }
+        buf[len++] = c;
+    }
+    SxlValue out = make_string(buf, len);
+    free(buf);
+    return out;
+}
+
+static SxlScope *make_re_module(void) {
+    SxlScope *m = scope_new(NULL);
+    reg_builtin(m, "findall", re_findall);
+    reg_builtin(m, "search", re_search);
+    reg_builtin(m, "match", re_match);
+    reg_builtin(m, "fullmatch", re_fullmatch);
+    reg_builtin(m, "sub", re_sub);
+    reg_builtin(m, "split", re_split);
+    reg_builtin(m, "escape", re_escape);
+    return m;
+}
+
+/* ============================================================
+ * statistics module: descriptive statistics over number lists.
+ * ============================================================ */
+
+static bool stats_get_numbers(SxlValue *args, int n, const char *who,
+                              double **out, size_t *cnt) {
+    if (n < 1 || !(args[0].kind == VAL_LIST || args[0].kind == VAL_TUPLE)) {
+        set_error(g_err.loc, "%s() expects a list of numbers", who);
+        return false;
+    }
+    size_t count = args[0].u.obj->list_count;
+    double *xs = malloc((count ? count : 1) * sizeof(double));
+    for (size_t i = 0; i < count; i++) {
+        SxlValue v = args[0].u.obj->list[i];
+        if (v.kind == VAL_INT) xs[i] = (double)v.u.i;
+        else if (v.kind == VAL_FLOAT) xs[i] = v.u.f;
+        else if (v.kind == VAL_BOOL) xs[i] = v.u.b ? 1.0 : 0.0;
+        else {
+            set_error(g_err.loc, "%s(): non-numeric value in data", who);
+            free(xs);
+            return false;
+        }
+    }
+    *out = xs;
+    *cnt = count;
+    return true;
+}
+
+static SxlValue stats_mean(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    double *xs; size_t cnt;
+    if (!stats_get_numbers(args, n, "statistics.mean", &xs, &cnt)) { *ok = false; return make_none(); }
+    if (cnt == 0) { free(xs); set_error(g_err.loc, "statistics.mean: empty data"); *ok = false; return make_none(); }
+    double sum = 0;
+    for (size_t i = 0; i < cnt; i++) sum += xs[i];
+    free(xs);
+    return make_float(sum / (double)cnt);
+}
+
+static SxlValue stats_median(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    double *xs; size_t cnt;
+    if (!stats_get_numbers(args, n, "statistics.median", &xs, &cnt)) { *ok = false; return make_none(); }
+    if (cnt == 0) { free(xs); set_error(g_err.loc, "statistics.median: empty data"); *ok = false; return make_none(); }
+    for (size_t i = 1; i < cnt; i++) {
+        double key = xs[i];
+        size_t j = i;
+        while (j > 0 && xs[j - 1] > key) { xs[j] = xs[j - 1]; j--; }
+        xs[j] = key;
+    }
+    double med;
+    if (cnt % 2 == 1) med = xs[cnt / 2];
+    else med = (xs[cnt / 2 - 1] + xs[cnt / 2]) / 2.0;
+    free(xs);
+    return make_float(med);
+}
+
+static SxlValue stats_mode(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    double *xs; size_t cnt;
+    if (!stats_get_numbers(args, n, "statistics.mode", &xs, &cnt)) { *ok = false; return make_none(); }
+    if (cnt == 0) { free(xs); set_error(g_err.loc, "statistics.mode: empty data"); *ok = false; return make_none(); }
+    double best = xs[0];
+    long bestc = 1;
+    for (size_t i = 0; i < cnt; i++) {
+        long c = 0;
+        for (size_t j = 0; j < cnt; j++)
+            if (xs[j] == xs[i]) c++;
+        if (c > bestc) { bestc = c; best = xs[i]; }
+    }
+    free(xs);
+    return make_float(best);
+}
+
+/* Variance with ddof semantics: sample (n-1) when sample=true, else n. */
+static bool stats_variance_core(SxlValue *args, int n, const char *who,
+                                bool sample, double *out) {
+    double *xs; size_t cnt;
+    if (!stats_get_numbers(args, n, who, &xs, &cnt)) return false;
+    size_t denom = sample ? cnt - 1 : cnt;
+    if (cnt == 0 || (sample && cnt < 2)) {
+        free(xs);
+        set_error(g_err.loc, "%s: needs at least %d data point(s)", who, sample ? 2 : 1);
+        return false;
+    }
+    double sum = 0;
+    for (size_t i = 0; i < cnt; i++) sum += xs[i];
+    double mean = sum / (double)cnt;
+    double acc = 0;
+    for (size_t i = 0; i < cnt; i++) acc += (xs[i] - mean) * (xs[i] - mean);
+    free(xs);
+    *out = acc / (double)denom;
+    return true;
+}
+
+static SxlValue stats_variance(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    double v;
+    if (!stats_variance_core(args, n, "statistics.variance", true, &v)) { *ok = false; return make_none(); }
+    return make_float(v);
+}
+
+static SxlValue stats_stdev(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    double v;
+    if (!stats_variance_core(args, n, "statistics.stdev", true, &v)) { *ok = false; return make_none(); }
+    return make_float(sqrt(v));
+}
+
+static SxlValue stats_pvariance(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    double v;
+    if (!stats_variance_core(args, n, "statistics.pvariance", false, &v)) { *ok = false; return make_none(); }
+    return make_float(v);
+}
+
+static SxlValue stats_pstdev(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    double v;
+    if (!stats_variance_core(args, n, "statistics.pstdev", false, &v)) { *ok = false; return make_none(); }
+    return make_float(sqrt(v));
+}
+
+static SxlValue stats_harmonic_mean(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    double *xs; size_t cnt;
+    if (!stats_get_numbers(args, n, "statistics.harmonic_mean", &xs, &cnt)) { *ok = false; return make_none(); }
+    if (cnt == 0) { free(xs); set_error(g_err.loc, "statistics.harmonic_mean: empty data"); *ok = false; return make_none(); }
+    double acc = 0;
+    for (size_t i = 0; i < cnt; i++) {
+        if (xs[i] == 0) { free(xs); set_error(g_err.loc, "statistics.harmonic_mean: zero value"); *ok = false; return make_none(); }
+        acc += 1.0 / xs[i];
+    }
+    free(xs);
+    return make_float((double)cnt / acc);
+}
+
+static SxlValue stats_geometric_mean(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    double *xs; size_t cnt;
+    if (!stats_get_numbers(args, n, "statistics.geometric_mean", &xs, &cnt)) { *ok = false; return make_none(); }
+    if (cnt == 0) { free(xs); set_error(g_err.loc, "statistics.geometric_mean: empty data"); *ok = false; return make_none(); }
+    double acc = 0;
+    for (size_t i = 0; i < cnt; i++) {
+        if (xs[i] <= 0) { free(xs); set_error(g_err.loc, "statistics.geometric_mean: non-positive value"); *ok = false; return make_none(); }
+        acc += log(xs[i]);
+    }
+    free(xs);
+    return make_float(exp(acc / (double)cnt));
+}
+
+static SxlScope *make_statistics_module(void) {
+    SxlScope *m = scope_new(NULL);
+    reg_builtin(m, "mean", stats_mean);
+    reg_builtin(m, "median", stats_median);
+    reg_builtin(m, "mode", stats_mode);
+    reg_builtin(m, "variance", stats_variance);
+    reg_builtin(m, "stdev", stats_stdev);
+    reg_builtin(m, "pvariance", stats_pvariance);
+    reg_builtin(m, "pstdev", stats_pstdev);
+    reg_builtin(m, "harmonic_mean", stats_harmonic_mean);
+    reg_builtin(m, "geometric_mean", stats_geometric_mean);
+    return m;
+}
+
 static void register_builtins(SxlScope *globals) {
     reg_builtin(globals, "print", bi_print);
     reg_builtin(globals, "input", bi_input);
@@ -1800,6 +2878,14 @@ static void register_builtins(SxlScope *globals) {
     reg_builtin(globals, "hex", bi_hex);
     reg_builtin(globals, "open", bi_open);
     reg_builtin(globals, "exit", bi_exit);
+    reg_builtin(globals, "set", bi_set);
+    reg_builtin(globals, "any", bi_any);
+    reg_builtin(globals, "all", bi_all);
+    reg_builtin(globals, "map", bi_map);
+    reg_builtin(globals, "filter", bi_filter);
+    reg_builtin(globals, "reversed", bi_reversed);
+    reg_builtin(globals, "isinstance", bi_isinstance);
+    reg_builtin(globals, "dir", bi_dir);
 }
 
 /* ---------- module loader ---------- */
@@ -1825,6 +2911,9 @@ static SxlValue import_module(const char *name, SxlEnv *env, bool *ok) {
     else if (strcmp(name, "subprocess") == 0) m = make_subprocess_module();
     else if (strcmp(name, "datetime") == 0) m = make_datetime_module();
     else if (strcmp(name, "csv") == 0)      m = make_csv_module();
+    else if (strcmp(name, "re") == 0)         m = make_re_module();
+    else if (strcmp(name, "regex") == 0)      m = make_re_module();
+    else if (strcmp(name, "statistics") == 0) m = make_statistics_module();
     else {
         set_error(g_err.loc, "No module named '%s'", name);
         *ok = false;

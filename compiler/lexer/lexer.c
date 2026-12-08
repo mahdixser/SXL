@@ -184,6 +184,45 @@ static void lex_string(Lexer *lx) {
     push_tok(lx, t);
 }
 
+/* Lex an f-string template. Called with lx positioned on the `f` prefix and
+ * the opening quote directly ahead. The template text is stored RAW (escapes
+ * and {{ / }} untouched); the parser splits it into literal parts and
+ * embedded expressions. */
+static void lex_fstring(Lexer *lx) {
+    /* NOTE: the `f` prefix has already been consumed by the identifier
+     * scanner; lx sits on the opening quote. */
+    char quote = advance(lx);  /* consume opening quote */
+    size_t cap = 32, len = 0;
+    char *buf = malloc(cap);
+    while (true) {
+        char c = peek(lx);
+        if (c == '\0' || c == '\n') {
+            lex_error(lx, "Unterminated f-string literal");
+            free(buf);
+            return;
+        }
+        if (c == quote) { advance(lx); break; }
+        if (c == '\\') {
+            /* keep escapes raw for the parser's literal parts */
+            if (len + 2 >= cap) { cap *= 2; buf = realloc(buf, cap); }
+            buf[len++] = advance(lx);
+            if (peek(lx) == '\0') break;
+            if (len + 1 >= cap) { cap *= 2; buf = realloc(buf, cap); }
+            buf[len++] = advance(lx);
+            continue;
+        }
+        if (len + 1 >= cap) { cap *= 2; buf = realloc(buf, cap); }
+        buf[len++] = advance(lx);
+    }
+    buf[len] = '\0';
+    SxlToken t = {0};
+    t.kind = T_FSTRING;
+    t.loc = SXL_LOC_HERE(lx->file, lx->line, lx->col);
+    t.str = buf;
+    t.len = len;
+    push_tok(lx, t);
+}
+
 /* Parse a numeric literal. Handles int (dec/hex/bin/oct) and float. */
 static void lex_number(Lexer *lx) {
     size_t start = lx->pos;
@@ -377,6 +416,11 @@ SxlLexResult sxl_lex(const char *source, const char *file_name) {
             size_t s = lx.pos;
             while (is_ident(peek(&lx))) advance(&lx);
             size_t n = lx.pos - s;
+            /* f-string prefix: f"..." or f'...' */
+            if (n == 1 && (peek(&lx) == '"' || peek(&lx) == '\'')) {
+                lex_fstring(&lx);
+                continue;
+            }
             SxlToken t = {0};
             t.kind = keyword_lookup(lx.src + s, n);
             t.loc = loc;
@@ -407,7 +451,8 @@ SxlLexResult sxl_lex(const char *source, const char *file_name) {
             case '}': advance(&lx); if (lx.paren_depth>0) lx.paren_depth--; TT(T_RBRACE); continue;
             case ',': advance(&lx); TT(T_COMMA); continue;
             case ':':
-                if (nx == ':') TT2(T_DCOLON);
+                /* `::` used to lex as one token, but that breaks slices like
+                 * s[::-1]. Colons are now always single tokens. */
                 advance(&lx); TT(T_COLON); continue;
             case '.': advance(&lx); TT(T_DOT); continue;
             case ';': advance(&lx); TT(T_SEMI); continue;
@@ -516,6 +561,7 @@ const char *sxl_tok_kind_name(SxlTokKind k) {
         case T_INT: return "integer";
         case T_FLOAT: return "float";
         case T_STRING: return "string";
+        case T_FSTRING: return "f-string";
         case T_NAME: return "name";
         case T_TRUE: return "True";
         case T_FALSE: return "False";

@@ -148,12 +148,14 @@ pointer to form an environment. Each function call pushes a new scope whose
 parent is the function's closure environment; module-level names live in the
 global scope.
 
-When a function is defined, its closure captures a **flat copy** of the
-currently visible bindings. This is a deliberate trade-off: it avoids the
-dangling-parent problem that arises when a call frame is freed before a
-closure is invoked, at the cost of not sharing mutable state between a
-closure and its enclosing scope. For v1.0.0 this is the right call; a
-proper refcounted-scope design is on the roadmap.
+When a function is defined, its closure captures the defining scope chain
+**by reference**. Since v1.2.0 scopes are reference-counted: a scope owns a
+reference on its parent, and a closure retains the defining frame's scope.
+When the defining call frame returns, the frame's scope stays alive until
+the last closure referencing it is released. This gives closures
+Python-style late binding (they observe later mutations of captured
+variables) and makes `nonlocal` writes from a closure body reach the
+enclosing frame.
 
 ### Control flow
 

@@ -40,12 +40,16 @@ $(BIN): $(SRC)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 test: $(BIN)
+	./$(BIN) test tests/test_basic.sx
+	./$(BIN) test tests/test_v120.sx
 	./$(BIN) test examples/hello.sx
 	./$(BIN) test examples/variables.sx
 	./$(BIN) test examples/functions.sx
 	./$(BIN) test examples/classes.sx
 	./$(BIN) test examples/loops.sx
 	./$(BIN) test examples/stdlib.sx
+	./$(BIN) test examples/v1.1_features.sx
+	./$(BIN) test examples/v1.2_features.sx
 
 clean:
 	rm -f $(BIN) $(OBJ)

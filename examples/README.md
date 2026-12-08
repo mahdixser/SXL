@@ -15,3 +15,4 @@ sxl examples/hello.sx
 | `classes.sx`      | Classes, methods, attributes, inheritance                 |
 | `stdlib.sx`       | A tour of the standard library modules                    |
 | `v1.1_features.sx`| Lambda functions, list comprehensions, new methods (v1.1) |
+| `v1.2_features.sx`| Sets, unpacking, step slicing, f-strings, `re`/`statistics`, closures (v1.2) |

@@ -1,0 +1,214 @@
+# SX Lang v1.2.0 test suite
+#
+# Covers the features added in v1.2.0: set literals and operations, tuple
+# unpacking, step slicing, f-strings, new builtins (set, any, all, map,
+# filter, reversed, isinstance, dir), new string methods, and the re and
+# statistics modules. It also verifies the corrected closure/nonlocal
+# semantics introduced by the v1.2.0 scope refactor.
+#
+# Run with: sxl test tests/test_v120.sx
+
+results = [0, 0]  # [passes, failures]
+
+def expect(name, actual, expected):
+    if actual == expected:
+        results[0] = results[0] + 1
+    else:
+        print("FAIL:", name, "expected", expected, "got", actual)
+        results[1] = results[1] + 1
+
+def expect_true(name, cond):
+    if cond:
+        results[0] = results[0] + 1
+    else:
+        print("FAIL:", name, "expected True")
+        results[1] = results[1] + 1
+
+# ---------- sets ----------
+s = {1, 2, 3}
+expect("set literal", len(s), 3)
+expect_true("set membership", 2 in s and 9 not in s)
+expect("set dedup", len({1, 1, 2}), 2)
+expect("set union", s | {3, 4}, {1, 2, 3, 4})
+expect("set intersection", s & {2, 3, 9}, {2, 3})
+expect("set difference", s - {3}, {1, 2})
+expect("set symmetric difference", s ^ {3, 4}, {1, 2, 4})
+expect("set builtin", set([5, 5, 6]) == {5, 6}, True)
+expect("set add", (lambda st: (st.add(7), 7 in st)[1])(set()), True)
+expect("set discard", (lambda st: (st.discard(1), 1 in st)[1])({1}), False)
+expect_true("empty set is falsy", not set())
+expect("set in comprehension", {n % 3 for n in range(9)}, {0, 1, 2})
+expect("set copy independent", (lambda a: (a.copy().add(9), 9 in a)[1])({1}), False)
+
+# ---------- tuple unpacking ----------
+a, b = 1, 2
+expect("unpack assign", a + b, 3)
+a, b = b, a
+expect("swap", (a, b), (2, 1))
+x, (y, z) = 1, (2, 3)
+expect("nested unpack", x + y + z, 6)
+acc = []
+for k, v in [("a", 1), ("b", 2)]:
+    acc.append(k + str(v))
+expect("for unpack", acc, ["a1", "b2"])
+d = {"p": 1, "q": 2}
+kv = []
+for key, val in d.items():
+    kv.append(key)
+expect("dict items unpack", kv, ["p", "q"])
+c1, c2 = [10, 20]
+expect("unpack from list", c1 * c2, 200)
+
+# ---------- step slicing ----------
+t = [0, 1, 2, 3, 4, 5]
+expect("slice step", t[0:6:2], [0, 2, 4])
+expect("slice negative step", t[::-1], [5, 4, 3, 2, 1, 0])
+expect("slice reverse partial", t[4:1:-1], [4, 3, 2])
+w = "abcdefg"
+expect("string step", w[::3], "adg")
+expect("string reverse", w[::-1], "gfedcba")
+expect("negative indices", w[-3:], "efg")
+
+# ---------- f-strings ----------
+name = "SX"
+ver = 2
+expect("fstring basic", f"hello {name} {ver}", "hello SX 2")
+expect("fstring expr", f"{1 + 2}", "3")
+expect("fstring call", f"{name.lower()}!", "sx!")
+expect("fstring braces", f"{{{name}}}", "{SX}")
+expect("fstring escapes", f"tab\tend", "tab\tend")
+
+# ---------- new builtins ----------
+expect("any", any([0, 0, 1]), True)
+expect("any empty", any([]), False)
+expect("all", all([1, 2, 3]), True)
+expect("all false", all([1, 0]), False)
+expect("map", map(lambda v: v * v, [1, 2, 3]), [1, 4, 9])
+expect("filter", filter(lambda v: v > 2, [1, 2, 3, 4]), [3, 4])
+expect("filter none", filter(None, [0, 1, "", "x"]), [1, "x"])
+expect("reversed", reversed([1, 2, 3]), [3, 2, 1])
+expect("reversed string iter", len(reversed(range(4))), 4)
+
+# a class for isinstance checks
+class User:
+    def __init__(self, nm):
+        self.name = nm
+
+expect("isinstance builtin", isinstance(5, int), True)
+expect("isinstance str", isinstance("s", str), True)
+expect("isinstance neg", isinstance(5, str), False)
+expect("isinstance class", isinstance(User("a"), User), True)
+expect("isinstance tuple", isinstance(3.5, (int, float)), True)
+
+# ---------- string methods ----------
+expect("startswith", "hello.sx".startswith("hello"), True)
+expect("endswith", "hello.sx".endswith(".sx"), True)
+expect("title", "hello world".title(), "Hello World")
+expect("capitalize", "hELLO".capitalize(), "Hello")
+expect("isdigit", "12345".isdigit(), True)
+expect("isdigit neg", "12a".isdigit(), False)
+expect("isalpha", "abc".isalpha(), True)
+expect("isalnum", "abc123".isalnum(), True)
+expect("isspace", "  \t".isspace(), True)
+expect("splitlines", "a\nb\nc".splitlines(), ["a", "b", "c"])
+expect("center", "hi".center(6), "  hi  ")
+expect("zfill", "42".zfill(5), "00042")
+expect("zfill sign", "-42".zfill(5), "-0042")
+expect("method chain", "  Make IT ".strip().lower().title(), "Make It")
+
+# ---------- re module ----------
+import re
+expect("re findall", re.findall("[0-9]+", "a1b22c333"), ["1", "22", "333"])
+expect("re alternation", re.findall("cat|dog", "cat dog cow"), ["cat", "dog"])
+expect("re groups", re.findall("(ab)+", "abab"), ["ab", "ab"])
+m = re.search("b+", "abbcb")
+expect("re search match", m.match, "bb")
+expect("re search start", m.start, 1)
+expect("re search end", m.end, 3)
+expect_true("re match anchored", re.match("ab", "abc") != None)
+expect_true("re match fail", re.match("bc", "abc") == None)
+expect("re fullmatch", re.fullmatch("[0-9]+", "12345") != None, True)
+expect("re fullmatch fail", re.fullmatch("[0-9]+", "12a") == None, True)
+expect("re sub", re.sub("[0-9]+", "N", "a1b22"), "aNbN")
+expect("re sub count", re.sub("[0-9]+", "N", "a1b22", 1), "aNb22")
+expect("re split", re.split("[,;]", "a,b;c"), ["a", "b", "c"])
+expect("re braces", re.findall("a{2}", "aaa baaa"), ["aa", "aa"])
+expect("re lazy", re.findall("<(.+?)>", "<x><yy>"), ["<x>", "<yy>"])
+expect("re escape", re.findall(re.escape("1+1"), "1+1=2"), ["1+1"])
+
+# ---------- statistics module ----------
+import statistics
+data = [2, 4, 4, 4, 5, 5, 7, 9]
+expect("stats mean", statistics.mean(data), 5.0)
+expect("stats median", statistics.median(data), 4.5)
+expect("stats mode", statistics.mode([1, 2, 2, 3]), 2.0)
+expect_true("stats variance", abs(statistics.variance(data) - 4.5714285714) < 1e-6)
+expect_true("stats stdev", abs(statistics.stdev([1, 2, 3, 4]) - 1.2909944487) < 1e-6)
+expect("stats pvariance", statistics.pvariance([1, 2, 3, 4]), 1.25)
+expect_true("stats harmonic", abs(statistics.harmonic_mean([1, 2, 4]) - 1.7142857) < 1e-5)
+expect_true("stats geometric", abs(statistics.geometric_mean([2, 8]) - 4.0) < 1e-9)
+
+# ---------- corrected closure / nonlocal semantics ----------
+def make_counter():
+    count = 0
+    def inc():
+        nonlocal count
+        count = count + 1
+        return count
+    return inc
+
+ctr = make_counter()
+ctr()
+ctr()
+expect("nonlocal counter", ctr(), 3)
+
+def outer2():
+    v = 0
+    def inner2():
+        nonlocal v
+        v = v + 5
+    inner2()
+    return v
+
+expect("nested nonlocal", outer2(), 5)
+
+late = []
+for i in range(3):
+    late.append(lambda: i)
+expect("closure late binding", [f() for f in late], [2, 2, 2])
+
+gx = 0
+def set_global():
+    global gx
+    gx = 7
+set_global()
+expect("global statement", gx, 7)
+
+sh = 5
+def shadow():
+    sh = 99
+    return sh
+expect("local shadows global", (shadow(), sh), (99, 5))
+
+# ---------- dict merge operator ----------
+d1 = {"a": 1}
+d2 = {"b": 2}
+expect("dict merge |", d1 | d2, {"a": 1, "b": 2})
+
+# ---------- try/except still works ----------
+caught = False
+try:
+    xs = [1]
+    y = xs[5]
+except:
+    caught = True
+expect_true("try except", caught)
+
+# ---------- summary ----------
+print("=========================================")
+print("Passed:", results[0], "Failed:", results[1])
+if results[1] > 0:
+    print("TEST SUITE FAILED")
+    return 1
+print("ALL TESTS PASSED")
+return 0

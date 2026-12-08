@@ -35,6 +35,7 @@ typedef enum {
     VAL_LIST,
     VAL_TUPLE,
     VAL_DICT,
+    VAL_SET,        /* unordered collection of unique elements */
     VAL_FUNC,       /* user-defined function (closure) */
     VAL_BUILTIN,    /* C-implemented builtin function */
     VAL_BOUND,      /* method bound to an instance */
@@ -93,19 +94,27 @@ struct SxlObject {
     SxlValue method;
 };
 
-/* A scope is a name->value binding. Scopes are chained to form environments. */
+/* A scope is a name->value binding. Scopes are chained to form environments.
+ * Scopes are reference-counted because closures share their defining scope
+ * chain: when the defining call frame goes away, the closure keeps the scope
+ * alive until it too is released. */
 struct SxlScope {
     char      **names;
     SxlValue  *vals;
     size_t     count;
     size_t     capacity;
     SxlScope  *parent;
+    int        ref;       /* number of owners of this scope */
 };
 
-/* An environment is a chain of scopes plus a reference to the global scope. */
+/* An environment is a chain of scopes plus a reference to the global scope.
+ * gdecl/ndecl record names declared with `global` / `nonlocal` in the
+ * current function so assignments are routed to the right scope. */
 struct SxlEnv {
     SxlScope *locals;
     SxlScope *globals;
+    char    **gdecl; size_t gdecl_count, gdecl_cap;   /* global x, y */
+    char    **ndecl; size_t ndecl_count, ndecl_cap;   /* nonlocal x, y */
 };
 
 /* Result of evaluating a program: an error string (NULL on success) plus
