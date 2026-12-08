@@ -1050,13 +1050,15 @@ static SxlValue eval_node(AstNode *n, SxlEnv *env, bool *ok) {
                 else if (obj.kind == VAL_STRING) len = (sxl_i64)obj.u.obj->str_len;
                 else { set_error(n->loc, "Cannot slice this value"); *ok = false; value_release(obj); return make_none(); }
                 if (step > 0) {
-                    if (!has_start || start < 0) start += len;
+                    if (!has_start) start = 0;
+                    else if (start < 0) start += len;
                     if (!has_stop) stop = len;
                     else if (stop < 0) stop += len;
                     if (start < 0) start = 0;
                     if (stop > len) stop = len;
                 } else {
-                    if (!has_start || start < 0) start += len;
+                    if (!has_start) start = len - 1;
+                    else if (start < 0) start += len;
                     if (!has_stop) stop = -1;
                     else if (stop < 0) stop += len;
                     if (start >= len) start = len - 1;
@@ -1179,6 +1181,100 @@ static SxlValue eval_node(AstNode *n, SxlEnv *env, bool *ok) {
             return make_none();
         }
 
+        case AST_LAMBDA: {
+            /* Build a VAL_FUNC that wraps the lambda. We synthesise an
+             * AST_FUNC node that points at the lambda's body as a single
+             * return statement, so the existing call path handles it. */
+            SxlObject *o = obj_new(VAL_FUNC);
+            /* Synthesise an AstNode wrapper that the evaluator treats like
+             * a function: we set func_node directly to a node whose body
+             * is a single return. We allocate that wrapper on the heap so
+             * it outlives the AST arena (closures may outlive the parse). */
+            AstNode *fnode = calloc(1, sizeof(AstNode));
+            fnode->kind = AST_FUNC;
+            fnode->u.func.params = n->u.lambda.params;
+            fnode->u.func.param_count = n->u.lambda.param_count;
+            fnode->u.func.param_cap = n->u.lambda.param_cap;
+            fnode->u.func.defaults = n->u.lambda.defaults;
+            /* body is a single AST_RETURN wrapping the body expression */
+            AstBlock *body = calloc(1, sizeof(AstBlock));
+            body->capacity = 1;
+            body->items = calloc(1, sizeof(AstNode *));
+            AstNode *ret = calloc(1, sizeof(AstNode));
+            ret->kind = AST_RETURN;
+            ret->loc = n->loc;
+            ret->u.ret.value = n->u.lambda.body;
+            body->items[body->count++] = ret;
+            fnode->u.func.body = body;
+            fnode->u.func.name = NULL;
+            fnode->u.func.name_len = 0;
+            o->func_node = fnode;
+            /* capture environment (flat copy like AST_FUNC) */
+            o->closure = env_new(env->globals);
+            o->closure->locals = scope_new(NULL);
+            for (SxlScope *sc = env->locals; sc; sc = sc->parent) {
+                for (size_t i = 0; i < sc->count; i++) {
+                    bool exists = false;
+                    for (size_t j = 0; j < o->closure->locals->count; j++) {
+                        if (strcmp(o->closure->locals->names[j], sc->names[i]) == 0) {
+                            exists = true; break;
+                        }
+                    }
+                    if (!exists) {
+                        scope_set(o->closure->locals, sc->names[i], sc->vals[i]);
+                    }
+                }
+            }
+            SxlValue fv = {0};
+            fv.kind = VAL_FUNC;
+            fv.u.obj = o;
+            return fv;
+        }
+
+        case AST_LISTCOMP: {
+            /* Evaluate [expr for target in iter (if cond)]. We iterate over
+             * the source, bind each item to the target in a fresh child
+             * scope, evaluate the optional condition, and if truthy append
+             * the output expression. Nested for-clauses chain via .next. */
+            SxlValue src = eval_node(n->u.listcomp.iter, env, ok);
+            if (!*ok) return make_none();
+            SxlValue out = make_list();
+            IterState st;
+            if (!iter_init(src, &st)) {
+                set_error(n->loc, "Cannot iterate over this value in comprehension");
+                *ok = false;
+                value_release(src);
+                value_release(out);
+                return make_none();
+            }
+            SxlValue item;
+            while (iter_next(&st, &item) && *ok) {
+                /* Bind target in a child scope so it does not leak. */
+                SxlEnv *child = env_new(env->globals);
+                child->locals = scope_new(env->locals);
+                bool aok = true;
+                assign_target(n->u.listcomp.target, item, child, n->loc, &aok);
+                value_release(item);
+                if (!aok) { *ok = false; env_free(child); break; }
+                if (n->u.listcomp.cond) {
+                    SxlValue c = eval_node(n->u.listcomp.cond, child, ok);
+                    if (!*ok) { env_free(child); break; }
+                    bool t = is_truthy(c);
+                    value_release(c);
+                    if (!t) { env_free(child); continue; }
+                }
+                SxlValue e = eval_node(n->u.listcomp.expr, child, ok);
+                env_free(child);
+                if (!*ok) break;
+                list_push(out, e);
+                value_release(e);
+            }
+            iter_free(&st);
+            value_release(src);
+            if (!*ok) { value_release(out); return make_none(); }
+            return out;
+        }
+
         case AST_ASSIGN: {
             SxlValue v = eval_node(n->u.assign.value, env, ok);
             if (!*ok) return make_none();
@@ -1262,6 +1358,107 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
                 SxlValue out = make_int((sxl_i64)obj.u.obj->list_count);
                 value_release(obj); return out;
             }
+            if (obj.kind == VAL_LIST && strcmp(m, "extend") == 0 && n_args == 1) {
+                SxlValue other = eval_node(args[0], env, ok);
+                if (!*ok) { value_release(obj); return make_none(); }
+                if (other.kind != VAL_LIST && other.kind != VAL_TUPLE) {
+                    set_error(loc, "list.extend expects a list");
+                    *ok = false; value_release(obj); value_release(other);
+                    return make_none();
+                }
+                for (size_t i = 0; i < other.u.obj->list_count; i++) list_push(obj, other.u.obj->list[i]);
+                value_release(other);
+                value_release(obj); return make_none();
+            }
+            if (obj.kind == VAL_LIST && strcmp(m, "insert") == 0 && n_args == 2) {
+                SxlValue idxv = eval_node(args[0], env, ok);
+                if (!*ok) { value_release(obj); return make_none(); }
+                SxlValue item = eval_node(args[1], env, ok);
+                if (!*ok) { value_release(obj); value_release(idxv); return make_none(); }
+                if (idxv.kind != VAL_INT) { set_error(loc, "list.insert index must be int"); *ok = false; value_release(obj); value_release(idxv); value_release(item); return make_none(); }
+                sxl_i64 idx = idxv.u.i;
+                if (idx < 0) idx += (sxl_i64)obj.u.obj->list_count;
+                if (idx < 0) idx = 0;
+                if (idx > (sxl_i64)obj.u.obj->list_count) idx = (sxl_i64)obj.u.obj->list_count;
+                size_t pos = (size_t)idx;
+                if (obj.u.obj->list_count >= obj.u.obj->list_cap) {
+                    obj.u.obj->list_cap = obj.u.obj->list_cap ? obj.u.obj->list_cap * 2 : 8;
+                    obj.u.obj->list = realloc(obj.u.obj->list, obj.u.obj->list_cap * sizeof(SxlValue));
+                }
+                memmove(obj.u.obj->list + pos + 1, obj.u.obj->list + pos,
+                        (obj.u.obj->list_count - pos) * sizeof(SxlValue));
+                obj.u.obj->list[pos] = value_retain(item);
+                obj.u.obj->list_count++;
+                value_release(idxv); value_release(item); value_release(obj);
+                return make_none();
+            }
+            if (obj.kind == VAL_LIST && strcmp(m, "remove") == 0 && n_args == 1) {
+                SxlValue item = eval_node(args[0], env, ok);
+                if (!*ok) { value_release(obj); return make_none(); }
+                bool found = false;
+                for (size_t i = 0; i < obj.u.obj->list_count; i++) {
+                    bool eq; if (value_equals(obj.u.obj->list[i], item, &eq) && eq) {
+                        value_release(obj.u.obj->list[i]);
+                        memmove(obj.u.obj->list + i, obj.u.obj->list + i + 1,
+                                (obj.u.obj->list_count - i - 1) * sizeof(SxlValue));
+                        obj.u.obj->list_count--;
+                        found = true;
+                        break;
+                    }
+                }
+                value_release(item);
+                if (!found) { set_error(loc, "list.remove: value not in list"); *ok = false; value_release(obj); return make_none(); }
+                value_release(obj); return make_none();
+            }
+            if (obj.kind == VAL_LIST && strcmp(m, "reverse") == 0) {
+                for (size_t i = 0, j = obj.u.obj->list_count - 1; i < j; i++, j--) {
+                    SxlValue t = obj.u.obj->list[i];
+                    obj.u.obj->list[i] = obj.u.obj->list[j];
+                    obj.u.obj->list[j] = t;
+                }
+                value_release(obj); return make_none();
+            }
+            if (obj.kind == VAL_LIST && strcmp(m, "sort") == 0) {
+                /* insertion sort by value_cmp */
+                for (size_t i = 1; i < obj.u.obj->list_count; i++) {
+                    SxlValue cur = obj.u.obj->list[i];
+                    sxl_i64 j = (sxl_i64)i - 1;
+                    while (j >= 0) {
+                        int c = value_cmp(cur, obj.u.obj->list[j], ok);
+                        if (!*ok) { value_release(obj); return make_none(); }
+                        if (c < 0) { obj.u.obj->list[j+1] = obj.u.obj->list[j]; j--; }
+                        else break;
+                    }
+                    obj.u.obj->list[j+1] = cur;
+                }
+                value_release(obj); return make_none();
+            }
+            if (obj.kind == VAL_LIST && strcmp(m, "copy") == 0) {
+                SxlValue out = make_list();
+                for (size_t i = 0; i < obj.u.obj->list_count; i++) list_push(out, obj.u.obj->list[i]);
+                value_release(obj); return out;
+            }
+            if (obj.kind == VAL_LIST && strcmp(m, "index") == 0 && n_args == 1) {
+                SxlValue item = eval_node(args[0], env, ok);
+                if (!*ok) { value_release(obj); return make_none(); }
+                sxl_i64 found = -1;
+                for (size_t i = 0; i < obj.u.obj->list_count; i++) {
+                    bool eq; if (value_equals(obj.u.obj->list[i], item, &eq) && eq) { found = (sxl_i64)i; break; }
+                }
+                value_release(item);
+                if (found < 0) { set_error(loc, "list.index: value not in list"); *ok = false; value_release(obj); return make_none(); }
+                value_release(obj); return make_int(found);
+            }
+            if (obj.kind == VAL_LIST && strcmp(m, "count") == 0 && n_args == 1) {
+                SxlValue item = eval_node(args[0], env, ok);
+                if (!*ok) { value_release(obj); return make_none(); }
+                sxl_i64 cnt = 0;
+                for (size_t i = 0; i < obj.u.obj->list_count; i++) {
+                    bool eq; if (value_equals(obj.u.obj->list[i], item, &eq) && eq) cnt++;
+                }
+                value_release(item); value_release(obj);
+                return make_int(cnt);
+            }
             if (obj.kind == VAL_DICT && strcmp(m, "keys") == 0) {
                 SxlValue out = make_list();
                 for (size_t i = 0; i < obj.u.obj->key_count; i++) list_push(out, obj.u.obj->keys[i]);
@@ -1278,9 +1475,91 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
                 SxlValue out;
                 if (!dict_get(obj, key, &out)) {
                     out = (n_args >= 2) ? eval_node(args[1], env, ok) : make_none();
+                } else {
+                    out = value_retain(out);  /* borrowed from dict */
                 }
                 value_release(key); value_release(obj);
                 return out;
+            }
+            if (obj.kind == VAL_DICT && strcmp(m, "items") == 0) {
+                SxlValue out = make_list();
+                for (size_t i = 0; i < obj.u.obj->key_count; i++) {
+                    SxlValue pair = make_list();
+                    pair.kind = VAL_TUPLE;
+                    list_push(pair, obj.u.obj->keys[i]);
+                    list_push(pair, obj.u.obj->vals[i]);
+                    list_push(out, pair);
+                    value_release(pair);
+                }
+                value_release(obj); return out;
+            }
+            if (obj.kind == VAL_DICT && strcmp(m, "pop") == 0 && n_args >= 1) {
+                SxlValue key = eval_node(args[0], env, ok);
+                if (!*ok) { value_release(obj); return make_none(); }
+                SxlValue out;
+                bool found = dict_get(obj, key, &out);
+                if (!found) {
+                    if (n_args >= 2) out = eval_node(args[1], env, ok);
+                    else { set_error(loc, "dict.pop: key not found"); *ok = false; value_release(obj); value_release(key); return make_none(); }
+                } else {
+                    out = value_retain(out);  /* borrowed from dict; retain before rebuild */
+                }
+                /* Rebuild the dict without the popped entry (avoids memmove
+                 * bookkeeping against potentially-out-of-sync counts). */
+                char tmp[32]; const char *kstr; size_t kstrlen;
+                bool have_kstr = true;
+                if (key.kind == VAL_STRING) { kstr = key.u.obj->str; kstrlen = key.u.obj->str_len; }
+                else if (key.kind == VAL_INT) { snprintf(tmp, sizeof(tmp), "%lld", (long long)key.u.i); kstr = tmp; kstrlen = strlen(tmp); }
+                else { have_kstr = false; }
+                if (have_kstr) {
+                    SxlValue newd = make_dict();
+                    for (size_t i = 0; i < obj.u.obj->key_count; i++) {
+                        bool match = (obj.u.obj->keys[i].kind == VAL_STRING &&
+                                      obj.u.obj->keys[i].u.obj->str_len == kstrlen &&
+                                      memcmp(obj.u.obj->keys[i].u.obj->str, kstr, kstrlen) == 0);
+                        if (!match) {
+                            dict_set(newd, obj.u.obj->keys[i], obj.u.obj->vals[i]);
+                        }
+                    }
+                    /* Replace obj contents with newd contents in place. */
+                    /* free old arrays */
+                    for (size_t i = 0; i < obj.u.obj->key_count; i++) value_release(obj.u.obj->keys[i]);
+                    for (size_t i = 0; i < obj.u.obj->val_count; i++) value_release(obj.u.obj->vals[i]);
+                    free(obj.u.obj->keys); free(obj.u.obj->vals);
+                    obj.u.obj->keys = newd.u.obj->keys; obj.u.obj->key_count = newd.u.obj->key_count; obj.u.obj->key_cap = newd.u.obj->key_cap;
+                    obj.u.obj->vals = newd.u.obj->vals; obj.u.obj->val_count = newd.u.obj->val_count; obj.u.obj->val_cap = newd.u.obj->val_cap;
+                    /* detach from newd so we don't double-free */
+                    newd.u.obj->keys = NULL; newd.u.obj->vals = NULL;
+                    newd.u.obj->key_count = newd.u.obj->val_count = 0;
+                    value_release(newd);
+                }
+                value_release(key); value_release(obj);
+                return out;
+            }
+            if (obj.kind == VAL_DICT && strcmp(m, "update") == 0 && n_args == 1) {
+                SxlValue other = eval_node(args[0], env, ok);
+                if (!*ok) { value_release(obj); return make_none(); }
+                if (other.kind != VAL_DICT) { set_error(loc, "dict.update expects a dict"); *ok = false; value_release(obj); value_release(other); return make_none(); }
+                for (size_t i = 0; i < other.u.obj->key_count; i++) {
+                    dict_set(obj, other.u.obj->keys[i], other.u.obj->vals[i]);
+                }
+                value_release(other); value_release(obj);
+                return make_none();
+            }
+            if (obj.kind == VAL_DICT && strcmp(m, "copy") == 0) {
+                SxlValue out = make_dict();
+                for (size_t i = 0; i < obj.u.obj->key_count; i++) {
+                    dict_set(out, obj.u.obj->keys[i], obj.u.obj->vals[i]);
+                }
+                value_release(obj); return out;
+            }
+            if (obj.kind == VAL_DICT && strcmp(m, "contains") == 0 && n_args == 1) {
+                SxlValue key = eval_node(args[0], env, ok);
+                if (!*ok) { value_release(obj); return make_none(); }
+                SxlValue tmp;
+                bool found = dict_get(obj, key, &tmp);
+                value_release(key); value_release(obj);
+                return make_bool(found);
             }
             if (obj.kind == VAL_STRING && strcmp(m, "upper") == 0) {
                 char *buf = malloc(obj.u.obj->str_len + 1);
@@ -1386,6 +1665,150 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
                 }
                 value_release(obj); value_release(a);
                 return make_bool(yes);
+            }
+            if (obj.kind == VAL_STRING && strcmp(m, "find") == 0 && n_args >= 1) {
+                SxlValue a = eval_node(args[0], env, ok); if (!*ok) { value_release(obj); return make_none(); }
+                sxl_i64 result = -1;
+                if (a.kind == VAL_STRING && a.u.obj->str_len <= obj.u.obj->str_len) {
+                    if (a.u.obj->str_len == 0) result = 0;
+                    else {
+                        void *p = memmem(obj.u.obj->str, obj.u.obj->str_len, a.u.obj->str, a.u.obj->str_len);
+                        if (p) result = (sxl_i64)((char*)p - obj.u.obj->str);
+                    }
+                }
+                value_release(obj); value_release(a);
+                return make_int(result);
+            }
+            if (obj.kind == VAL_STRING && strcmp(m, "rfind") == 0 && n_args >= 1) {
+                SxlValue a = eval_node(args[0], env, ok); if (!*ok) { value_release(obj); return make_none(); }
+                sxl_i64 result = -1;
+                if (a.kind == VAL_STRING && a.u.obj->str_len <= obj.u.obj->str_len) {
+                    if (a.u.obj->str_len == 0) result = (sxl_i64)obj.u.obj->str_len;
+                    else {
+                        for (sxl_i64 i = (sxl_i64)obj.u.obj->str_len - (sxl_i64)a.u.obj->str_len; i >= 0; i--) {
+                            if (memcmp(obj.u.obj->str + i, a.u.obj->str, a.u.obj->str_len) == 0) { result = i; break; }
+                        }
+                    }
+                }
+                value_release(obj); value_release(a);
+                return make_int(result);
+            }
+            if (obj.kind == VAL_STRING && strcmp(m, "count") == 0 && n_args == 1) {
+                SxlValue a = eval_node(args[0], env, ok); if (!*ok) { value_release(obj); return make_none(); }
+                sxl_i64 cnt = 0;
+                if (a.kind == VAL_STRING && a.u.obj->str_len <= obj.u.obj->str_len) {
+                    if (a.u.obj->str_len == 0) cnt = (sxl_i64)obj.u.obj->str_len + 1;
+                    else {
+                        size_t i = 0;
+                        while (i + a.u.obj->str_len <= obj.u.obj->str_len) {
+                            if (memcmp(obj.u.obj->str + i, a.u.obj->str, a.u.obj->str_len) == 0) { cnt++; i += a.u.obj->str_len; }
+                            else i++;
+                        }
+                    }
+                }
+                value_release(obj); value_release(a);
+                return make_int(cnt);
+            }
+            if (obj.kind == VAL_STRING && strcmp(m, "join") == 0 && n_args == 1) {
+                SxlValue lst = eval_node(args[0], env, ok); if (!*ok) { value_release(obj); return make_none(); }
+                if (lst.kind != VAL_LIST && lst.kind != VAL_TUPLE) {
+                    set_error(loc, "string.join expects a list");
+                    *ok = false; value_release(obj); value_release(lst); return make_none();
+                }
+                size_t cap = 16, len = 0; char *buf = malloc(cap);
+                for (size_t i = 0; i < lst.u.obj->list_count; i++) {
+                    if (i) {
+                        if (len + obj.u.obj->str_len + 1 >= cap) { while (len + obj.u.obj->str_len + 1 >= cap) cap *= 2; buf = realloc(buf, cap); }
+                        memcpy(buf + len, obj.u.obj->str, obj.u.obj->str_len); len += obj.u.obj->str_len;
+                    }
+                    SxlValue v = lst.u.obj->list[i];
+                    char *s2 = NULL; size_t l2 = 0, c2 = 0;
+                    sxl_value_str(v, &s2, &l2, &c2, false);
+                    if (len + l2 + 1 >= cap) { while (len + l2 + 1 >= cap) cap *= 2; buf = realloc(buf, cap); }
+                    memcpy(buf + len, s2, l2); len += l2;
+                    free(s2);
+                }
+                SxlValue out = make_string(buf, len);
+                free(buf); value_release(obj); value_release(lst);
+                return out;
+            }
+            if (obj.kind == VAL_STRING && strcmp(m, "lstrip") == 0) {
+                size_t a = 0, b = obj.u.obj->str_len;
+                while (a < b && isspace((unsigned char)obj.u.obj->str[a])) a++;
+                SxlValue out = make_string(obj.u.obj->str + a, b - a);
+                value_release(obj); return out;
+            }
+            if (obj.kind == VAL_STRING && strcmp(m, "rstrip") == 0) {
+                size_t a = 0, b = obj.u.obj->str_len;
+                while (b > a && isspace((unsigned char)obj.u.obj->str[b-1])) b--;
+                SxlValue out = make_string(obj.u.obj->str + a, b - a);
+                value_release(obj); return out;
+            }
+            if (obj.kind == VAL_STRING && strcmp(m, "repeat") == 0 && n_args == 1) {
+                SxlValue a = eval_node(args[0], env, ok); if (!*ok) { value_release(obj); return make_none(); }
+                if (a.kind != VAL_INT) { set_error(loc, "string.repeat expects int"); *ok = false; value_release(obj); value_release(a); return make_none(); }
+                sxl_i64 n = a.u.i < 0 ? 0 : a.u.i;
+                size_t total = obj.u.obj->str_len * (size_t)n;
+                char *buf = malloc(total + 1);
+                for (sxl_i64 i = 0; i < n; i++) memcpy(buf + i * obj.u.obj->str_len, obj.u.obj->str, obj.u.obj->str_len);
+                buf[total] = 0;
+                SxlValue out = make_string(buf, total);
+                free(buf); value_release(obj); value_release(a);
+                return out;
+            }
+            if (obj.kind == VAL_STRING && strcmp(m, "format") == 0) {
+                /* Simple {} {0} {name} substitution. Empty {} uses an
+                 * auto-incrementing positional index. {N} uses positional N.
+                 * {name} is not supported in v1.1 (roadmap). */
+                SxlValue *vals = n_args > 0 ? malloc(sizeof(SxlValue) * n_args) : NULL;
+                for (int i = 0; i < n_args; i++) vals[i] = eval_node(args[i], env, ok);
+                if (!*ok) { for (int i = 0; i < n_args; i++) value_release(vals[i]); free(vals); value_release(obj); return make_none(); }
+                size_t cap = 16, len = 0; char *buf = malloc(cap);
+                const char *s = obj.u.obj->str; size_t sl = obj.u.obj->str_len;
+                size_t i = 0;
+                int auto_idx = 0;
+                while (i < sl) {
+                    if (s[i] == '{' && i + 1 < sl && s[i+1] == '}') {
+                        /* empty positional {} */
+                        if (auto_idx < n_args) {
+                            char *s2 = NULL; size_t l2 = 0, c2 = 0;
+                            sxl_value_str(vals[auto_idx], &s2, &l2, &c2, false);
+                            if (len + l2 + 1 >= cap) { while (len + l2 + 1 >= cap) cap *= 2; buf = realloc(buf, cap); }
+                            memcpy(buf + len, s2, l2); len += l2;
+                            free(s2);
+                        }
+                        auto_idx++;
+                        i += 2;
+                        continue;
+                    }
+                    if (s[i] == '{') {
+                        /* find closing } */
+                        size_t j = i + 1;
+                        while (j < sl && s[j] != '}') j++;
+                        if (j < sl) {
+                            char spec[32]; size_t sp = j - i - 1;
+                            if (sp >= sizeof(spec)) sp = sizeof(spec)-1;
+                            memcpy(spec, s + i + 1, sp); spec[sp] = 0;
+                            char *end; long idx = strtol(spec, &end, 10);
+                            if (*end == 0 && idx >= 0 && idx < n_args) {
+                                char *s2 = NULL; size_t l2 = 0, c2 = 0;
+                                sxl_value_str(vals[idx], &s2, &l2, &c2, false);
+                                if (len + l2 + 1 >= cap) { while (len + l2 + 1 >= cap) cap *= 2; buf = realloc(buf, cap); }
+                                memcpy(buf + len, s2, l2); len += l2;
+                                free(s2);
+                            }
+                            i = j + 1;
+                            continue;
+                        }
+                    }
+                    if (len + 1 >= cap) { cap *= 2; buf = realloc(buf, cap); }
+                    buf[len++] = s[i++];
+                }
+                for (int k = 0; k < n_args; k++) value_release(vals[k]);
+                free(vals);
+                SxlValue out = make_string(buf, len);
+                free(buf); value_release(obj);
+                return out;
             }
             set_error(loc, "Value has no method '%s'", m);
             *ok = false; value_release(obj);

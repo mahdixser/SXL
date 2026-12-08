@@ -519,15 +519,58 @@ static AstNode *parse_atom(Parser *p) {
             AstNode *lst = ast_list(p->arena, t->loc);
             if (lst->u.list.capacity == 0) { lst->u.list.capacity = 8; lst->u.list.items = malloc(8*sizeof(AstNode*)); }
             if (!check(p, T_RBRACKET)) {
+                AstNode *e = parse_expr(p);
+                /* List comprehension: [expr for target in iter (if cond)*] */
+                if (check(p, T_FOR)) {
+                    advance(p);  /* consume 'for' */
+                    const SxlToken *vt = expect(p, T_NAME, "name");
+                    AstNode *target = ast_name(p->arena, vt->name, vt->name_len, vt->loc);
+                    /* support tuple unpacking: for a, b in ... */
+                    if (check(p, T_COMMA)) {
+                        AstNode *tlist = ast_list(p->arena, vt->loc);
+                        if (tlist->u.list.capacity == 0) { tlist->u.list.capacity = 4; tlist->u.list.items = malloc(4*sizeof(AstNode*)); }
+                        tlist->u.list.items[tlist->u.list.count++] = target;
+                        while (match(p, T_COMMA)) {
+                            const SxlToken *nt = expect(p, T_NAME, "name");
+                            AstNode *name = ast_name(p->arena, nt->name, nt->name_len, nt->loc);
+                            if (tlist->u.list.count >= tlist->u.list.capacity) {
+                                tlist->u.list.capacity *= 2;
+                                tlist->u.list.items = realloc(tlist->u.list.items, tlist->u.list.capacity*sizeof(AstNode*));
+                            }
+                            tlist->u.list.items[tlist->u.list.count++] = name;
+                        }
+                        target = tlist;
+                    }
+                    expect(p, T_IN, "'in'");
+                    AstNode *iter = parse_or(p);
+                    AstNode *cond = NULL;
+                    if (check(p, T_IF)) {
+                        advance(p);
+                        cond = parse_or(p);
+                    }
+                    expect(p, T_RBRACKET, "']'");
+                    AstNode *lc = ast_alloc(p->arena, AST_LISTCOMP, t->loc);
+                    lc->u.listcomp.expr = e;
+                    lc->u.listcomp.target = target;
+                    lc->u.listcomp.iter = iter;
+                    lc->u.listcomp.cond = cond;
+                    lc->u.listcomp.next = NULL;
+                    return lc;
+                }
+                if (lst->u.list.count >= lst->u.list.capacity) {
+                    lst->u.list.capacity *= 2;
+                    lst->u.list.items = realloc(lst->u.list.items, lst->u.list.capacity*sizeof(AstNode*));
+                }
+                lst->u.list.items[lst->u.list.count++] = e;
                 while (!p->had_error) {
-                    AstNode *e = parse_expr(p);
+                    if (!match(p, T_COMMA)) break;
+                    if (check(p, T_RBRACKET)) break;
+                    AstNode *e2 = parse_expr(p);
                     if (lst->u.list.count >= lst->u.list.capacity) {
                         lst->u.list.capacity *= 2;
                         lst->u.list.items = realloc(lst->u.list.items, lst->u.list.capacity*sizeof(AstNode*));
                     }
-                    lst->u.list.items[lst->u.list.count++] = e;
-                    if (!match(p, T_COMMA)) break;
-                    if (check(p, T_RBRACKET)) break;
+                    lst->u.list.items[lst->u.list.count++] = e2;
                 }
             }
             expect(p, T_RBRACKET, "']'");
@@ -820,6 +863,34 @@ static AstNode *parse_or(Parser *p) {
 }
 
 static AstNode *parse_test(Parser *p) {
+    /* lambda params: body  (no return keyword) */
+    if (check(p, T_NAME) && strncmp(peek(p)->name, "lambda", 6) == 0 && peek(p)->name_len == 6) {
+        SxlLoc loc = advance(p)->loc;  /* consume 'lambda' */
+        AstNode *n = ast_alloc(p->arena, AST_LAMBDA, loc);
+        n->u.lambda.param_cap = 4;
+        n->u.lambda.params = malloc(4 * sizeof(char *));
+        n->u.lambda.defaults = malloc(4 * sizeof(AstNode *));
+        /* parse parameter list (no parens) until ':' */
+        if (!check(p, T_COLON)) {
+            while (true) {
+                const SxlToken *t = expect(p, T_NAME, "parameter name");
+                AstNode *def = NULL;
+                if (match(p, T_ASSIGN)) def = parse_expr(p);
+                if (n->u.lambda.param_count >= n->u.lambda.param_cap) {
+                    n->u.lambda.param_cap *= 2;
+                    n->u.lambda.params = realloc(n->u.lambda.params, n->u.lambda.param_cap * sizeof(char *));
+                    n->u.lambda.defaults = realloc(n->u.lambda.defaults, n->u.lambda.param_cap * sizeof(AstNode *));
+                }
+                n->u.lambda.params[n->u.lambda.param_count] = ast_strdup(p->arena, t->name, t->name_len);
+                n->u.lambda.defaults[n->u.lambda.param_count] = def;
+                n->u.lambda.param_count++;
+                if (!match(p, T_COMMA)) break;
+            }
+        }
+        expect(p, T_COLON, "':'");
+        n->u.lambda.body = parse_test(p);
+        return n;
+    }
     AstNode *cond = parse_or(p);
     if (match(p, T_IF)) {
         AstNode *test = parse_or(p);

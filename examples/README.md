@@ -14,3 +14,4 @@ sxl examples/hello.sx
 | `loops.sx`        | if/elif/else, for, while, break, continue, tuple unpacking |
 | `classes.sx`      | Classes, methods, attributes, inheritance                 |
 | `stdlib.sx`       | A tour of the standard library modules                    |
+| `v1.1_features.sx`| Lambda functions, list comprehensions, new methods (v1.1) |

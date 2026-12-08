@@ -1,0 +1,89 @@
+# SX Lang v1.1.0 - Functional programming features
+#
+# Demonstrates lambda functions, list comprehensions and the new
+# collection methods introduced in v1.1.0.
+
+# Lambda functions.
+square = lambda x: x * x
+add = lambda x, y: x + y
+print("square(5) =", square(5))
+print("add(3, 4) =", add(3, 4))
+
+# Higher-order functions with lambdas.
+nums = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+
+# List comprehension: square each even number.
+squares = [n * n for n in nums if n % 2 == 0]
+print("even squares:", squares)
+
+# List comprehension with range.
+doubled = [x * 2 for x in range(5)]
+print("doubled range:", doubled)
+
+# List comprehension over a string.
+chars = [c for c in "hello"]
+print("chars:", chars)
+
+# Combining lambda with map-like comprehensions.
+apply_all = lambda fn, xs: [fn(x) for x in xs]
+print("apply_all:", apply_all(lambda x: x + 100, [1, 2, 3]))
+
+# New list methods.
+xs = [3, 1, 4, 1, 5, 9, 2, 6]
+xs.sort()
+print("sorted:", xs)
+xs.reverse()
+print("reversed:", xs)
+print("count of 1:", xs.count(1))
+print("index of 5:", xs.index(5))
+
+# Chained list operations.
+words = ["banana", "apple", "cherry"]
+words.sort()
+print("sorted words:", words)
+words2 = words.copy()
+words2.append("date")
+print("original:", words)
+print("copy:", words2)
+
+# Dict methods.
+person = {"name": "Alice", "age": 30}
+print("items:", person.items())
+person.update({"city": "NYC"})
+print("after update:", person)
+age = person.pop("age")
+print("popped age:", age)
+print("after pop:", person)
+
+# String methods.
+s = "  Hello, World!  "
+print("lstrip:", s.lstrip() + "|")
+print("rstrip:", "|" + s.rstrip())
+print("strip:", s.strip())
+print("find 'World':", s.find("World"))
+print("count 'l':", s.count("l"))
+print("join:", "-".join(["a", "b", "c"]))
+print("format:", "name={} age={}".format("Bob", 25))
+print("replace:", "hello world".replace("world", "SXL"))
+
+# Using new stdlib modules.
+import base64
+import hashlib
+import datetime
+
+# Base64.
+encoded = base64.encode("Hello, SXL!")
+print("base64 encode:", encoded)
+print("base64 decode:", base64.decode(encoded))
+
+# Multiple hash algorithms.
+print("md5:", hashlib.md5("hello"))
+print("sha1:", hashlib.sha1("hello"))
+print("sha256:", hashlib.sha256("hello"))
+print("sha512 (first 16):", hashlib.sha512("hello")[:16])
+
+# Datetime.
+now = datetime.now()
+print("today:", datetime.format("%Y-%m-%d"))
+print("time:", datetime.format("%H:%M:%S"))
+print("year:", now.year)

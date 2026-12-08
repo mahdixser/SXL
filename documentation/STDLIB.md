@@ -212,3 +212,51 @@ Defensive security utilities.
 `security` is designed for **defensive** use: file integrity verification,
 audit automation, and authorised inspection of systems you own or are
 explicitly authorised to test. It does not provide offensive capability.
+
+## `base64` (v1.1)
+
+Standard Base64 encoding and decoding.
+
+| Function              | Description                          |
+|-----------------------|--------------------------------------|
+| `base64.encode(s)`    | Encode a string to Base64            |
+| `base64.decode(s)`    | Decode a Base64 string               |
+
+## `hashlib` (v1.1)
+
+Hash functions. All implementations are self-contained (no external crypto
+dependency) and return hex digests.
+
+| Function            | Description                              |
+|---------------------|------------------------------------------|
+| `hashlib.md5(s)`    | MD5 digest (32 hex chars)                |
+| `hashlib.sha1(s)`   | SHA-1 digest (40 hex chars)              |
+| `hashlib.sha256(s)` | SHA-256 digest (64 hex chars)            |
+| `hashlib.sha512(s)` | SHA-512 digest (128 hex chars)           |
+
+## `subprocess` (v1.1)
+
+Run external commands and access the process environment.
+
+| Function                | Description                                          |
+|-------------------------|------------------------------------------------------|
+| `subprocess.run(cmd)`   | Run a shell command; returns `{"exit": int, "output": str}` |
+| `subprocess.getenv(name)`| Return the value of an environment variable, or None |
+
+## `datetime` (v1.1)
+
+Date and time utilities based on the local time zone.
+
+| Function                | Description                                          |
+|-------------------------|------------------------------------------------------|
+| `datetime.now()`        | Returns a dict with `year`, `month`, `day`, `hour`, `minute`, `second`, `weekday`, `timestamp` |
+| `datetime.format(spec)` | Format the current time. Specifiers: `%Y %m %d %H %M %S` |
+
+## `csv` (v1.1)
+
+CSV parsing and serialisation with RFC 4180-style quoting.
+
+| Function                | Description                                          |
+|-------------------------|------------------------------------------------------|
+| `csv.parse(s, delim=",")` | Parse a CSV string into a list of rows (each a list of strings) |
+| `csv.stringify(rows, delim=",")` | Serialise a list of rows to a CSV string     |

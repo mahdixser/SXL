@@ -234,6 +234,27 @@ Class(args)
 value = a if condition else b
 ```
 
+### Lambda (v1.1)
+
+Anonymous functions with a single expression body:
+
+```python
+square = lambda x: x * x
+add = lambda x, y: x + y
+apply_fn(lambda n: n * 10, 5)
+```
+
+Lambdas capture their defining environment like named functions.
+
+### List comprehensions (v1.1)
+
+```python
+[x * 2 for x in range(5)]                # [0, 2, 4, 6, 8]
+[n for n in range(10) if n % 2 == 0]     # even numbers
+[a + b for a, b in pairs]                # tuple unpacking
+[c for c in "hello"]                     # iterate a string
+```
+
 ### List, tuple, dict literals
 
 ```python

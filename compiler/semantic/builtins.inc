@@ -1286,6 +1286,494 @@ static SxlValue bi_open(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nk
     return args[0];
 }
 
+/* ---------- base64 module ---------- */
+
+static const char b64_enc[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static SxlValue base64_encode(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw; (void)ok;
+    if (n < 1 || args[0].kind != VAL_STRING) return make_string_c("");
+    const sxl_u8 *in = (const sxl_u8*)args[0].u.obj->str;
+    size_t ilen = args[0].u.obj->str_len;
+    size_t olen = ((ilen + 2) / 3) * 4;
+    char *out = malloc(olen + 1);
+    size_t i = 0, j = 0;
+    while (i + 3 <= ilen) {
+        sxl_u32 v = ((sxl_u32)in[i] << 16) | ((sxl_u32)in[i+1] << 8) | in[i+2];
+        out[j++] = b64_enc[(v >> 18) & 63];
+        out[j++] = b64_enc[(v >> 12) & 63];
+        out[j++] = b64_enc[(v >> 6) & 63];
+        out[j++] = b64_enc[v & 63];
+        i += 3;
+    }
+    if (i < ilen) {
+        sxl_u32 v = (sxl_u32)in[i] << 16;
+        if (i + 1 < ilen) v |= (sxl_u32)in[i+1] << 8;
+        out[j++] = b64_enc[(v >> 18) & 63];
+        out[j++] = b64_enc[(v >> 12) & 63];
+        out[j++] = (i + 1 < ilen) ? b64_enc[(v >> 6) & 63] : '=';
+        out[j++] = '=';
+    }
+    out[j] = 0;
+    SxlValue r = make_string(out, j);
+    free(out);
+    return r;
+}
+
+static int b64_dec_char(char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static SxlValue base64_decode(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw; (void)ok;
+    if (n < 1 || args[0].kind != VAL_STRING) return make_string_c("");
+    const char *in = args[0].u.obj->str;
+    size_t ilen = args[0].u.obj->str_len;
+    /* Strip padding for len calc. */
+    size_t real = ilen;
+    while (real > 0 && (in[real-1] == '=' || in[real-1] == '\n' || in[real-1] == '\r' || in[real-1] == ' ')) real--;
+    size_t olen = (real * 3) / 4;
+    char *out = malloc(olen + 1);
+    size_t i = 0, j = 0;
+    int buf = 0, bits = 0;
+    while (i < real) {
+        int v = b64_dec_char(in[i++]);
+        if (v < 0) continue;
+        buf = (buf << 6) | v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out[j++] = (char)((buf >> bits) & 0xff);
+        }
+    }
+    out[j] = 0;
+    SxlValue r = make_string(out, j);
+    free(out);
+    return r;
+}
+
+static SxlScope *make_base64_module(void) {
+    SxlScope *m = scope_new(NULL);
+    reg_builtin(m, "encode", base64_encode);
+    reg_builtin(m, "decode", base64_decode);
+    return m;
+}
+
+/* ---------- hashlib module: md5, sha1, sha256, sha512 ---------- */
+
+/* MD5 - reference implementation (RFC 1321). */
+typedef struct { sxl_u32 a,b,c,d; sxl_u32 bits_lo, bits_hi; sxl_u8 buf[64]; size_t len; } Md5Ctx;
+
+static void md5_init(Md5Ctx *c) {
+    c->a = 0x67452301; c->b = 0xefcdab89; c->c = 0x98badcfe; c->d = 0x10325476;
+    c->bits_lo = c->bits_hi = 0; c->len = 0;
+}
+static void md5_block(Md5Ctx *c, const sxl_u8 *p) {
+    sxl_u32 M[16];
+    for (int i = 0; i < 16; i++) M[i] = p[i*4] | (p[i*4+1]<<8) | (p[i*4+2]<<16) | (p[i*4+3]<<24);
+    sxl_u32 a=c->a,b=c->b,cc=c->c,d=c->d;
+    #define MD5_F(x,y,z) (((x)&(y))|((~x)&(z)))
+    #define MD5_G(x,y,z) (((x)&(z))|((y)&(~z)))
+    #define MD5_H(x,y,z) ((x)^(y)^(z))
+    #define MD5_I(x,y,z) ((y)^((x)|(~z)))
+    #define MD5_R(n) (((n)<<s)|(n)>>(32-s))
+    #define MD5_OP(f,a,b,c,d,x,s,ac) { a += f(b,c,d) + x + ac; a = ((a<<s)|(a>>(32-s))) + b; }
+    static const sxl_u32 S[64] = {
+        7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,
+        5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,
+        4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,
+        6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21
+    };
+    static const sxl_u32 K[64] = {
+        0xd76aa478,0xe8c7b756,0x242070db,0xc1bdceee,0xf57c0faf,0x4787c62a,0xa8304613,0xfd469501,
+        0x698098d8,0x8b44f7af,0xffff5bb1,0x895cd7be,0x6b901122,0xfd987193,0xa679438e,0x49b40821,
+        0xf61e2562,0xc040b340,0x265e5a51,0xe9b6c7aa,0xd62f105d,0x02441453,0xd8a1e681,0xe7d3fbc8,
+        0x21e1cde6,0xc33707d6,0xf4d50d87,0x455a14ed,0xa9e3e905,0xfcefa3f8,0x676f02d9,0x8d2a4c8a,
+        0xfffa3942,0x8771f681,0x6d9d6122,0xfde5380c,0xa4beea44,0x4bdecfa9,0xf6bb4b60,0xbebfbc70,
+        0x289b7ec6,0xeaa127fa,0xd4ef3085,0x04881d05,0xd9d4d039,0xe6db99e5,0x1fa27cf8,0xc4ac5665,
+        0xf4292244,0x432aff97,0xab9423a7,0xfc93a039,0x655b59c3,0x8f0ccc92,0xffeff47d,0x85845dd1,
+        0x6fa87e4f,0xfe2ce6e0,0xa3014314,0x4e0811a1,0xf7537e82,0xbd3af235,0x2ad7d2bb,0xeb86d391
+    };
+    for (int i = 0; i < 64; i++) {
+        sxl_u32 f; int g;
+        if (i < 16) { f = MD5_F(b,cc,d); g = i; }
+        else if (i < 32) { f = MD5_G(b,cc,d); g = (5*i+1)%16; }
+        else if (i < 48) { f = MD5_H(b,cc,d); g = (3*i+5)%16; }
+        else { f = MD5_I(b,cc,d); g = (7*i)%16; }
+        sxl_u32 t = d; d = cc; cc = b;
+        sxl_u32 x = a + f + K[i] + M[g];
+        b = b + ((x << S[i]) | (x >> (32 - S[i])));
+        a = t;
+    }
+    c->a += a; c->b += b; c->c += cc; c->d += d;
+}
+static void md5_update(Md5Ctx *c, const sxl_u8 *data, size_t len) {
+    c->bits_lo += (sxl_u32)(len * 8);
+    if (c->bits_lo < (sxl_u32)(len * 8)) c->bits_hi++;
+    c->bits_hi += (sxl_u32)(len >> 29);
+    while (len > 0) {
+        size_t take = 64 - c->len;
+        if (take > len) take = len;
+        memcpy(c->buf + c->len, data, take);
+        c->len += take; data += take; len -= take;
+        if (c->len == 64) { md5_block(c, c->buf); c->len = 0; }
+    }
+}
+static void md5_final(Md5Ctx *c, sxl_u8 out[16]) {
+    sxl_u8 pad[64]; memset(pad, 0, 64);
+    pad[0] = 0x80;
+    size_t padlen = (c->len < 56) ? (56 - c->len) : (120 - c->len);
+    md5_update(c, pad, padlen);
+    sxl_u8 bits[8];
+    bits[0] = c->bits_lo & 0xff; bits[1] = (c->bits_lo>>8)&0xff; bits[2] = (c->bits_lo>>16)&0xff; bits[3] = (c->bits_lo>>24)&0xff;
+    bits[4] = c->bits_hi & 0xff; bits[5] = (c->bits_hi>>8)&0xff; bits[6] = (c->bits_hi>>16)&0xff; bits[7] = (c->bits_hi>>24)&0xff;
+    md5_update(c, bits, 8);
+    out[0]=c->a&0xff; out[1]=(c->a>>8)&0xff; out[2]=(c->a>>16)&0xff; out[3]=(c->a>>24)&0xff;
+    out[4]=c->b&0xff; out[5]=(c->b>>8)&0xff; out[6]=(c->b>>16)&0xff; out[7]=(c->b>>24)&0xff;
+    out[8]=c->c&0xff; out[9]=(c->c>>8)&0xff; out[10]=(c->c>>16)&0xff; out[11]=(c->c>>24)&0xff;
+    out[12]=c->d&0xff; out[13]=(c->d>>8)&0xff; out[14]=(c->d>>16)&0xff; out[15]=(c->d>>24)&0xff;
+}
+
+static SxlValue hashlib_md5(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw; (void)ok;
+    if (n < 1 || args[0].kind != VAL_STRING) return make_string_c("");
+    Md5Ctx c; md5_init(&c);
+    md5_update(&c, (const sxl_u8*)args[0].u.obj->str, args[0].u.obj->str_len);
+    sxl_u8 out[16]; md5_final(&c, out);
+    char hex[33];
+    for (int i = 0; i < 16; i++) snprintf(hex+i*2, 3, "%02x", out[i]);
+    return make_string_c(hex);
+}
+
+/* SHA-1 - reference (FIPS 180-4). */
+static void sha1_compute(const sxl_u8 *msg, size_t len, sxl_u8 out[20]) {
+    sxl_u32 h[5] = {0x67452301,0xefcdab89,0x98badcfe,0x10325476,0xc3d2e1f0};
+    sxl_u64 bits = (sxl_u64)len * 8;
+    sxl_u64 padlen = ((len + 9 + 63) / 64) * 64;
+    sxl_u8 *buf = calloc(1, padlen);
+    memcpy(buf, msg, len);
+    buf[len] = 0x80;
+    for (int i = 0; i < 8; i++) buf[padlen-1-i] = (sxl_u8)(bits >> (i*8));
+    for (sxl_u64 off = 0; off < padlen; off += 64) {
+        sxl_u32 w[80];
+        for (int i = 0; i < 16; i++) w[i] = ((sxl_u32)buf[off+i*4]<<24)|((sxl_u32)buf[off+i*4+1]<<16)|((sxl_u32)buf[off+i*4+2]<<8)|buf[off+i*4+3];
+        for (int i = 16; i < 80; i++) {
+            sxl_u32 x = w[i-3] ^ w[i-8] ^ w[i-14] ^ w[i-16];
+            w[i] = (x << 1) | (x >> 31);
+        }
+        sxl_u32 a=h[0],b=h[1],c=h[2],d=h[3],e=h[4];
+        for (int i = 0; i < 80; i++) {
+            sxl_u32 f, k;
+            if (i < 20) { f = (b & c) | (~b & d); k = 0x5a827999; }
+            else if (i < 40) { f = b ^ c ^ d; k = 0x6ed9eba1; }
+            else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc; }
+            else { f = b ^ c ^ d; k = 0xca62c1d6; }
+            sxl_u32 t = ((a << 5) | (a >> 27)) + f + e + k + w[i];
+            e = d; d = c; c = (b << 30) | (b >> 2); b = a; a = t;
+        }
+        h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e;
+    }
+    free(buf);
+    for (int i = 0; i < 5; i++) { out[i*4]=(h[i]>>24)&0xff; out[i*4+1]=(h[i]>>16)&0xff; out[i*4+2]=(h[i]>>8)&0xff; out[i*4+3]=h[i]&0xff; }
+}
+
+static SxlValue hashlib_sha1(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw; (void)ok;
+    if (n < 1 || args[0].kind != VAL_STRING) return make_string_c("");
+    sxl_u8 out[20];
+    sha1_compute((const sxl_u8*)args[0].u.obj->str, args[0].u.obj->str_len, out);
+    char hex[41];
+    for (int i = 0; i < 20; i++) snprintf(hex+i*2, 3, "%02x", out[i]);
+    return make_string_c(hex);
+}
+
+/* SHA-512 - reference (FIPS 180-4). */
+static void sha512_compute(const sxl_u8 *msg, size_t len, sxl_u8 out[64]) {
+    static const sxl_u64 K[80] = {
+        0x428a2f98d728ae22ULL,0x7137449123ef65cdULL,0xb5c0fbcfec4d3b2fULL,0xe9b5dba58189dbbcULL,
+        0x3956c25bf348b538ULL,0x59f111f1b605d019ULL,0x923f82a4af194f9bULL,0xab1c5ed5da6d8118ULL,
+        0xd807aa98a3030242ULL,0x12835b0145706fbeULL,0x243185be4ee4b28cULL,0x550c7dc3d5ffb4e2ULL,
+        0x72be5d74f27b896fULL,0x80deb1fe3b1696b1ULL,0x9bdc06a725c71235ULL,0xc19bf174cf692694ULL,
+        0xe49b69c19ef14ad2ULL,0xefbe4786384f25e3ULL,0x0fc19dc68b8cd5b5ULL,0x240ca1cc77ac9c65ULL,
+        0x2de92c6f592b0275ULL,0x4a7484aa6ea6e483ULL,0x5cb0a9dcbd41fbd4ULL,0x76f988da831153b5ULL,
+        0x983e5152ee66dfabULL,0xa831c66d2db43210ULL,0xb00327c898fb213fULL,0xbf597fc7beef0ee4ULL,
+        0xc6e00bf33da88fc2ULL,0xd5a79147930aa725ULL,0x06ca6351e003826fULL,0x142929670a0e6e70ULL,
+        0x27b70a8546d22ffcULL,0x2e1b21385c26c926ULL,0x4d2c6dfc5ac42aedULL,0x53380d139d95b3dfULL,
+        0x650a73548baf63deULL,0x766a0abb3c77b2a8ULL,0x81c2c92e47edaee6ULL,0x92722c851482353bULL,
+        0xa2bfe8a14cf10364ULL,0xa81a664bbc423001ULL,0xc24b8b70d0f89791ULL,0xc76c51a30654be30ULL,
+        0xd192e819d6ef5218ULL,0xd69906245565a910ULL,0xf40e35855771202aULL,0x106aa07032bbd1b8ULL,
+        0x19a4c116b8d2d0c8ULL,0x1e376c085141ab53ULL,0x2748774cdf8eeb99ULL,0x34b0bcb5e19b48a8ULL,
+        0x391c0cb3c5c95a63ULL,0x4ed8aa4ae3418acbULL,0x5b9cca4f7763e373ULL,0x682e6ff3d6b2b8a3ULL,
+        0x748f82ee5defb2fcULL,0x78a5636f43172f60ULL,0x84c87814a1f0ab72ULL,0x8cc702081a6439ecULL,
+        0x90befffa23631e28ULL,0xa4506cebde82bde9ULL,0xbef9a3f7b2c67915ULL,0xc67178f2e372532bULL,
+        0xca273eceea26619cULL,0xd186b8c721c0c207ULL,0xeada7dd6cde0eb1eULL,0xf57d4f7fee6ed178ULL,
+        0x06f067aa72176fbaULL,0x0a637dc5a2c898a6ULL,0x113f9804bef90daeULL,0x1b710b35131c471bULL,
+        0x28db77f523047d84ULL,0x32caab7b40c72493ULL,0x3c9ebe0a15c9bebcULL,0x431d67c49c100d4cULL,
+        0x4cc5d4becb3e42b6ULL,0x597f299cfc657e2aULL,0x5fcb6fab3ad6faecULL,0x6c44198c4a475817ULL
+    };
+    sxl_u64 h[8] = {0x6a09e667f3bcc908ULL,0xbb67ae8584caa73bULL,0x3c6ef372fe94f82bULL,0xa54ff53a5f1d36f1ULL,
+                    0x510e527fade682d1ULL,0x9b05688c2b3e6c1fULL,0x1f83d9abfb41bd6bULL,0x5be0cd19137e2179ULL};
+    sxl_u64 bits = (sxl_u64)len * 8;
+    sxl_u64 padlen = ((len + 17 + 127) / 128) * 128;
+    sxl_u8 *buf = calloc(1, padlen);
+    memcpy(buf, msg, len);
+    buf[len] = 0x80;
+    /* length is 128-bit; we only use 64 bits (sufficient for any realistic input) */
+    for (int i = 0; i < 8; i++) buf[padlen-1-i] = (sxl_u8)(bits >> (i*8));
+    for (sxl_u64 off = 0; off < padlen; off += 128) {
+        sxl_u64 w[80];
+        for (int i = 0; i < 16; i++) {
+            w[i] = 0;
+            for (int j = 0; j < 8; j++) w[i] = (w[i] << 8) | buf[off+i*8+j];
+        }
+        for (int i = 16; i < 80; i++) {
+            sxl_u64 s0 = ((w[i-15] >> 1) | (w[i-15] << 63)) ^ ((w[i-15] >> 8) | (w[i-15] << 56)) ^ (w[i-15] >> 7);
+            sxl_u64 s1 = ((w[i-2] >> 19) | (w[i-2] << 45)) ^ ((w[i-2] >> 61) | (w[i-2] << 3)) ^ (w[i-2] >> 6);
+            w[i] = w[i-16] + s0 + w[i-7] + s1;
+        }
+        sxl_u64 a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];
+        for (int i = 0; i < 80; i++) {
+            sxl_u64 S1 = ((e >> 14) | (e << 50)) ^ ((e >> 18) | (e << 46)) ^ ((e >> 41) | (e << 23));
+            sxl_u64 ch = (e & f) ^ (~e & g);
+            sxl_u64 t1 = hh + S1 + ch + K[i] + w[i];
+            sxl_u64 S0 = ((a >> 28) | (a << 36)) ^ ((a >> 34) | (a << 30)) ^ ((a >> 39) | (a << 25));
+            sxl_u64 maj = (a & b) ^ (a & c) ^ (b & c);
+            sxl_u64 t2 = S0 + maj;
+            hh=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+        }
+        h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+    }
+    free(buf);
+    for (int i = 0; i < 8; i++)
+        for (int j = 0; j < 8; j++)
+            out[i*8+j] = (sxl_u8)(h[i] >> (56 - j*8));
+}
+
+static SxlValue hashlib_sha512(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw; (void)ok;
+    if (n < 1 || args[0].kind != VAL_STRING) return make_string_c("");
+    sxl_u8 out[64];
+    sha512_compute((const sxl_u8*)args[0].u.obj->str, args[0].u.obj->str_len, out);
+    char hex[129];
+    for (int i = 0; i < 64; i++) snprintf(hex+i*2, 3, "%02x", out[i]);
+    return make_string_c(hex);
+}
+
+/* Reuse the crypto_sha256 implementation for hashlib.sha256. */
+static SxlValue hashlib_sha256(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    return crypto_sha256(env, args, n, kw, nkw, ok);
+}
+
+static SxlScope *make_hashlib_module(void) {
+    SxlScope *m = scope_new(NULL);
+    reg_builtin(m, "md5", hashlib_md5);
+    reg_builtin(m, "sha1", hashlib_sha1);
+    reg_builtin(m, "sha256", hashlib_sha256);
+    reg_builtin(m, "sha512", hashlib_sha512);
+    return m;
+}
+
+/* ---------- subprocess module ---------- */
+
+static SxlValue subprocess_run(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw; (void)ok;
+    if (n < 1 || args[0].kind != VAL_STRING) return make_dict();
+    /* Run a shell command and capture stdout. */
+    FILE *p = popen(args[0].u.obj->str, "r");
+    if (!p) { SxlValue d = make_dict(); dict_set(d, make_string_c("exit"), make_int(-1)); dict_set(d, make_string_c("output"), make_string_c("")); return d; }
+    size_t cap = 4096, len = 0; char *buf = malloc(cap);
+    size_t r;
+    while ((r = fread(buf + len, 1, cap - len - 1, p)) > 0) {
+        len += r;
+        if (len + 1 >= cap) { cap *= 2; buf = realloc(buf, cap); }
+    }
+    buf[len] = 0;
+    int status = pclose(p);
+    SxlValue d = make_dict();
+    dict_set(d, make_string_c("exit"), make_int((sxl_i64)status));
+    dict_set(d, make_string_c("output"), make_string(buf, len));
+    free(buf);
+    return d;
+}
+
+static SxlValue subprocess_getenv(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw; (void)ok;
+    if (n < 1 || args[0].kind != VAL_STRING) return make_none();
+    const char *v = getenv(args[0].u.obj->str);
+    return v ? make_string_c(v) : make_none();
+}
+
+static SxlScope *make_subprocess_module(void) {
+    SxlScope *m = scope_new(NULL);
+    reg_builtin(m, "run", subprocess_run);
+    reg_builtin(m, "getenv", subprocess_getenv);
+    return m;
+}
+
+/* ---------- datetime module ---------- */
+
+static SxlValue datetime_now(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)args; (void)n; (void)kw; (void)nkw; (void)ok;
+    time_t t = time(NULL);
+    struct tm *lt = localtime(&t);
+    SxlValue d = make_dict();
+    dict_set(d, make_string_c("year"), make_int((sxl_i64)(lt->tm_year + 1900)));
+    dict_set(d, make_string_c("month"), make_int((sxl_i64)(lt->tm_mon + 1)));
+    dict_set(d, make_string_c("day"), make_int((sxl_i64)lt->tm_mday));
+    dict_set(d, make_string_c("hour"), make_int((sxl_i64)lt->tm_hour));
+    dict_set(d, make_string_c("minute"), make_int((sxl_i64)lt->tm_min));
+    dict_set(d, make_string_c("second"), make_int((sxl_i64)lt->tm_sec));
+    dict_set(d, make_string_c("weekday"), make_int((sxl_i64)lt->tm_wday));
+    dict_set(d, make_string_c("timestamp"), make_float((sxl_f64)t));
+    return d;
+}
+
+static SxlValue datetime_format(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw; (void)ok;
+    /* datetime.format(spec) - very simple: %Y %m %d %H %M %S */
+    time_t t = time(NULL);
+    struct tm *lt = localtime(&t);
+    if (n < 1 || args[0].kind != VAL_STRING) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d",
+                 lt->tm_year+1900, lt->tm_mon+1, lt->tm_mday, lt->tm_hour, lt->tm_min, lt->tm_sec);
+        return make_string_c(buf);
+    }
+    const char *spec = args[0].u.obj->str;
+    size_t slen = args[0].u.obj->str_len;
+    size_t cap = 32, len = 0; char *out = malloc(cap);
+    for (size_t i = 0; i < slen; i++) {
+        if (spec[i] == '%' && i + 1 < slen) {
+            char tmp[8]; int tn = 0;
+            switch (spec[++i]) {
+                case 'Y': tn = snprintf(tmp, sizeof(tmp), "%04d", lt->tm_year+1900); break;
+                case 'm': tn = snprintf(tmp, sizeof(tmp), "%02d", lt->tm_mon+1); break;
+                case 'd': tn = snprintf(tmp, sizeof(tmp), "%02d", lt->tm_mday); break;
+                case 'H': tn = snprintf(tmp, sizeof(tmp), "%02d", lt->tm_hour); break;
+                case 'M': tn = snprintf(tmp, sizeof(tmp), "%02d", lt->tm_min); break;
+                case 'S': tn = snprintf(tmp, sizeof(tmp), "%02d", lt->tm_sec); break;
+                default: tmp[0] = spec[i]; tmp[1] = 0; tn = 1; break;
+            }
+            if (len + tn + 1 >= cap) { while (len + tn + 1 >= cap) cap *= 2; out = realloc(out, cap); }
+            memcpy(out + len, tmp, tn); len += tn;
+        } else {
+            if (len + 1 >= cap) { cap *= 2; out = realloc(out, cap); }
+            out[len++] = spec[i];
+        }
+    }
+    SxlValue r = make_string(out, len);
+    free(out);
+    return r;
+}
+
+static SxlScope *make_datetime_module(void) {
+    SxlScope *m = scope_new(NULL);
+    reg_builtin(m, "now", datetime_now);
+    reg_builtin(m, "format", datetime_format);
+    return m;
+}
+
+/* ---------- csv module ---------- */
+
+static SxlValue csv_parse(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw; (void)ok;
+    if (n < 1 || args[0].kind != VAL_STRING) return make_list();
+    const char *s = args[0].u.obj->str;
+    size_t sl = args[0].u.obj->str_len;
+    char delim = (n >= 2 && args[1].kind == VAL_STRING && args[1].u.obj->str_len >= 1) ? args[1].u.obj->str[0] : ',';
+    SxlValue rows = make_list();
+    SxlValue row = make_list();
+    size_t cap = 16, len = 0; char *field = malloc(cap);
+    bool in_quotes = false;
+    for (size_t i = 0; i < sl; i++) {
+        char c = s[i];
+        if (in_quotes) {
+            if (c == '"') {
+                if (i + 1 < sl && s[i+1] == '"') { if (len+1>=cap){cap*=2;field=realloc(field,cap);} field[len++]='"'; i++; }
+                else in_quotes = false;
+            } else {
+                if (len + 1 >= cap) { cap *= 2; field = realloc(field, cap); }
+                field[len++] = c;
+            }
+        } else {
+            if (c == '"') in_quotes = true;
+            else if (c == delim) {
+                SxlValue f = make_string(field, len);
+                list_push(row, f);
+                value_release(f);
+                len = 0;
+            }
+            else if (c == '\n') {
+                SxlValue f = make_string(field, len);
+                list_push(row, f);
+                value_release(f);
+                len = 0;
+                list_push(rows, row);
+                value_release(row);
+                row = make_list();
+            }
+            else if (c == '\r') {}
+            else { if (len+1>=cap){cap*=2;field=realloc(field,cap);} field[len++] = c; }
+        }
+    }
+    if (len > 0 || row.u.obj->list_count > 0) {
+        SxlValue f = make_string(field, len);
+        list_push(row, f);
+        value_release(f);
+        list_push(rows, row);
+        value_release(row);
+    }
+    free(field);
+    return rows;
+}
+
+static SxlValue csv_stringify(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw; (void)ok;
+    if (n < 1 || args[0].kind != VAL_LIST) return make_string_c("");
+    char delim = (n >= 2 && args[1].kind == VAL_STRING && args[1].u.obj->str_len >= 1) ? args[1].u.obj->str[0] : ',';
+    size_t cap = 64, len = 0; char *out = malloc(cap);
+    for (size_t r = 0; r < args[0].u.obj->list_count; r++) {
+        SxlValue row = args[0].u.obj->list[r];
+        if (row.kind != VAL_LIST && row.kind != VAL_TUPLE) continue;
+        for (size_t c = 0; c < row.u.obj->list_count; c++) {
+            if (c) { if (len+1>=cap){cap*=2;out=realloc(out,cap);} out[len++]=delim; }
+            char *s2 = NULL; size_t l2 = 0, c2 = 0;
+            sxl_value_str(row.u.obj->list[c], &s2, &l2, &c2, false);
+            /* quote if contains delim, quote or newline */
+            bool need_quote = false;
+            for (size_t i = 0; i < l2; i++) if (s2[i]==delim || s2[i]=='"' || s2[i]=='\n') { need_quote = true; break; }
+            if (need_quote) {
+                if (len+1>=cap){cap*=2;out=realloc(out,cap);} out[len++]='"';
+                for (size_t i = 0; i < l2; i++) {
+                    if (s2[i]=='"') { if (len+2>=cap){cap*=2;out=realloc(out,cap);} out[len++]='"'; out[len++]='"'; }
+                    else { if (len+1>=cap){cap*=2;out=realloc(out,cap);} out[len++]=s2[i]; }
+                }
+                if (len+1>=cap){cap*=2;out=realloc(out,cap);} out[len++]='"';
+            } else {
+                if (len+l2+1>=cap){while(len+l2+1>=cap)cap*=2;out=realloc(out,cap);}
+                memcpy(out+len, s2, l2); len += l2;
+            }
+            free(s2);
+        }
+        if (len+1>=cap){cap*=2;out=realloc(out,cap);} out[len++]='\n';
+    }
+    SxlValue r = make_string(out, len);
+    free(out);
+    return r;
+}
+
+static SxlScope *make_csv_module(void) {
+    SxlScope *m = scope_new(NULL);
+    reg_builtin(m, "parse", csv_parse);
+    reg_builtin(m, "stringify", csv_stringify);
+    return m;
+}
+
 static void register_builtins(SxlScope *globals) {
     reg_builtin(globals, "print", bi_print);
     reg_builtin(globals, "input", bi_input);
@@ -1332,6 +1820,11 @@ static SxlValue import_module(const char *name, SxlEnv *env, bool *ok) {
     else if (strcmp(name, "system") == 0) m = make_system_module();
     else if (strcmp(name, "security") == 0) m = make_security_module();
     else if (strcmp(name, "network") == 0)  m = make_network_module();
+    else if (strcmp(name, "base64") == 0)   m = make_base64_module();
+    else if (strcmp(name, "hashlib") == 0)  m = make_hashlib_module();
+    else if (strcmp(name, "subprocess") == 0) m = make_subprocess_module();
+    else if (strcmp(name, "datetime") == 0) m = make_datetime_module();
+    else if (strcmp(name, "csv") == 0)      m = make_csv_module();
     else {
         set_error(g_err.loc, "No module named '%s'", name);
         *ok = false;

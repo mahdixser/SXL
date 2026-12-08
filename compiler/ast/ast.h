@@ -28,6 +28,7 @@ typedef enum {
     AST_BINOP, AST_UNARY, AST_LOGICAL, AST_COMPARE, AST_CALL,
     AST_INDEX, AST_ATTR, AST_SLICE, AST_ASSIGN, AST_AUGASSIGN,
     AST_TERNARY, AST_LAMBDA, AST_FSTRING,
+    AST_LISTCOMP,  /* list comprehension: [expr for target in iter (if cond)*] */
     /* Statements */
     AST_EXPR_STMT, AST_BLOCK, AST_IF, AST_FOR, AST_WHILE,
     AST_FUNC, AST_RETURN, AST_CLASS, AST_IMPORT, AST_PASS,
@@ -213,6 +214,25 @@ struct AstNode {
             char *name; size_t name_len;
             AstNode *annotation;  /* may be NULL */
         } annotated_name;
+
+        /* Lambda: a nameless function with parameters and a single
+         * expression body. Stored using the same layout as a full function
+         * (params/defaults/body) so the evaluator can reuse AST_FUNC. */
+        struct {
+            char **params; size_t param_count, param_cap;
+            AstNode **defaults;  /* NULL when no default */
+            AstNode *body;       /* single expression (not a block) */
+        } lambda;
+
+        /* List comprehension: [expr for target in iter (if cond)*]
+         * Multiple for-clauses chain via nested comprehension. */
+        struct {
+            AstNode *expr;       /* output expression */
+            AstNode *target;     /* AST_NAME or AST_LIST for unpacking */
+            AstNode *iter;       /* iterable for the first for-clause */
+            AstNode *cond;       /* optional if-condition, may be NULL */
+            AstNode *next;       /* nested comprehension for the next for, NULL if last */
+        } listcomp;
     } u;
 };
 

@@ -86,11 +86,21 @@ Dog("Rex").speak()
 import math
 import json
 import crypto
+import hashlib
+import datetime
 
 print("sqrt(25) =", math.sqrt(25))
 data = json.parse('{"greeting": "hello"}')
 print(data["greeting"])
-print("sha256('hi') =", crypto.sha256("hi"))
+print("sha512:", hashlib.sha512("hello")[:16], "...")
+
+# Lambda functions and list comprehensions (v1.1).
+square = lambda x: x * x
+evens = [n for n in range(10) if n % 2 == 0]
+print("squares of evens:", [square(n) for n in evens])
+
+# Datetime formatting.
+print("today:", datetime.format("%Y-%m-%d"))
 ```
 
 ## Command-line interface
