@@ -10,6 +10,7 @@
 #include "lexer.h"
 #include "parser.h"
 #include "eval.h"
+#include "install.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,6 +48,8 @@ static void print_help(void) {
 "    benchmark <file>               Measure execution time\n"
 "    repl                           Interactive read-eval-print loop\n"
 "    clean                          Remove build artifacts\n"
+"    install [options]              Install SXL onto this system's PATH\n"
+"    uninstall                      Remove the installed SXL from PATH\n"
 "    --version                      Print version and exit\n"
 "    --help                         Print this help and exit\n\n"
 "OPTIONS:\n"
@@ -287,6 +290,8 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "repl") == 0 || strcmp(cmd, "interactive") == 0)
         return cmd_repl(rest_argc, rest_argv);
     if (strcmp(cmd, "clean") == 0)      return cmd_clean(rest_argc, rest_argv);
+    if (strcmp(cmd, "install") == 0)    return sxl_cmd_install(rest_argc, rest_argv);
+    if (strcmp(cmd, "uninstall") == 0)  return sxl_cmd_uninstall(rest_argc, rest_argv);
     if (strcmp(cmd, "doctor") == 0) {
         print_version();
         printf("Diagnostics: OK. Compiler, runtime and standard library present.\n");
@@ -294,7 +299,13 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "system") == 0) {
         printf("SXL %s\n", SXL_VERSION_STRING);
-        printf("Platform: %s\n", "linux");
+        printf("Platform: %s\n",
+#ifdef _WIN32
+            "windows"
+#else
+            "linux"
+#endif
+        );
         printf("Architecture: %s\n",
 #if defined(__x86_64__) || defined(_M_X64)
             "x86_64"

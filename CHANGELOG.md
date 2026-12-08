@@ -4,6 +4,66 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.3.0] - 2026-12-08
+
+A release focused on making SXL feel installed like Python: the new
+self-installer puts the `sxl` command on the system PATH, detects existing
+installations and offers a version-aware update flow. Fully bilingual-platform
+- the same installer logic ships in the Windows `.exe` and the Linux binary.
+
+### Added
+
+- **`sxl install` - self-installer onto the system PATH.** Copies the running
+  binary to a PATH directory and makes `sxl` callable from any location, like
+  `python`. Target selection: `/usr/local/bin` when writable, otherwise
+  `~/.local/bin` on Linux; `%LOCALAPPDATA%\Programs\SXL` on Windows. Non-
+  interactive automation is covered by flags: `--status`, `--replace` /
+  `--update`, `--keep`, `--yes`, `--dir <path>`, `--help`.
+- **Existing-installation detection with version awareness.** Before touching
+  anything the installer searches the PATH and the target directory, probes
+  the found binary with `--version` and parses its `SXL x.y.z` version:
+  - No existing installation -> fresh install.
+  - Same version -> *Reinstall/replace* or *Keep* prompt.
+  - Older version installed -> **Update to SXL x.y.z (recommended)** or *Keep*
+    prompt.
+  - Newer version installed -> warns, offers *Keep the newer* or explicit
+    *downgrade*.
+  - A non-SXL file squatting on the name is detected and can be replaced.
+- **PATH integration per platform.** Linux: `~/.bashrc` and `~/.profile` get an
+  idempotent `export PATH` block when the target is not already on the PATH.
+  Windows: the user PATH value in `HKCU\Environment` is extended via
+  `advapi32.dll` and a `WM_SETTINGCHANGE` broadcast tells running processes to
+  reload the environment - no admin rights required anywhere.
+- **`sxl uninstall`.** Removes the installed binary (refuses to delete the
+  copy it is running from, prompts unless `--yes`) and strips the installer
+  directory from the Windows user PATH.
+- **CI parity gate.** The GitHub Actions workflow now builds and runs the full
+  test suite on `ubuntu-latest` and `windows-latest` (UCRT64 MinGW) on every
+  push to a release branch and every `v*` tag, and exercises the installer in
+  `--status` mode on both platforms.
+
+### Fixed
+
+- **CRLF sources are now lexed.** Checkouts with `core.autocrlf=true` (the
+  default on Windows runners and in most Windows editors) turned blank lines
+  into bare CR and were rejected with `Unexpected character`. Raw CR is now
+  skipped as whitespace everywhere (tokens, line starts, string and f-string
+  literals) and `\` line continuations accept a CR before the LF. `\r`
+  escape sequences still decode to a real carriage return. Verified: all 10
+  test targets pass on CRLF copies of the suite on both the Linux build and
+  the Windows build.
+- **`sxl system` printed `Platform: linux` on Windows** (hardcoded string);
+  it now reports the actual platform.
+- **Makefile platform detection.** The Linux branch lost its `BIN` when the
+  installer-target logic was introduced, producing `Error 127` recipes on
+  Linux; native Windows toolchains (MSYS2 `MSYS_NT`/`MINGW64_NT`/`UCRT64_NT`
+  and `OS=Windows_NT` for cmd.exe) were never matched so `-lws2_32` was not
+  linked. Both are fixed; `BIN` becomes `sxl.exe` on Windows.
+- **`vasprintf` collision.** The static fallback in `eval.c` conflicted with
+  the declaration MinGW-w64 emits under `_GNU_SOURCE` (ucrt). The prototype
+  plus a non-static definition now compiles under both llvm-mingw and
+  MSYS2/ucrt gcc.
+
 ## [1.2.0] - 2026-12-08
 
 A medium-sized release centred on data-model expressiveness (sets, tuple

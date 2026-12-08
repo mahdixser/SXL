@@ -39,6 +39,7 @@ SRC = \
     compiler/ast/ast.c \
     compiler/parser/parser.c \
     compiler/semantic/eval.c \
+    tools/sxl/install.c \
     tools/sxl/main.c
 
 OBJ = $(SRC:.c=.o)

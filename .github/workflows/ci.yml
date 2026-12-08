@@ -30,6 +30,11 @@ jobs:
       - name: Smoke (run mode)
         run: ./sxl run examples/hello.sx
 
+      - name: Installer smoke (status mode, no side effects)
+        run: |
+          ./sxl install --help
+          ./sxl install --status
+
       - name: Upload binary
         uses: actions/upload-artifact@v4
         with:
@@ -60,6 +65,11 @@ jobs:
 
       - name: Smoke (run mode)
         run: ./sxl.exe run examples/hello.sx
+
+      - name: Installer smoke (status mode, no side effects)
+        run: |
+          ./sxl.exe install --help
+          ./sxl.exe install --status
 
       - name: Upload binary
         uses: actions/upload-artifact@v4

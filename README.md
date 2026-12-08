@@ -43,6 +43,24 @@ Build the `sxl` binary with any C17 compiler:
 make
 ```
 
+Install it onto your system PATH (works from any directory afterwards, like
+`python`):
+
+```bash
+./sxl install
+```
+
+The installer detects an existing SXL first: same version offers
+reinstall/keep, an **older** version offers **update**, a newer one offers
+keep/downgrade. It never needs admin rights (`~/.local/bin` + shell rc files
+on Linux, `%LOCALAPPDATA%\Programs\SXL` + the user PATH registry entry on
+Windows). Check what is installed without changing anything:
+
+```bash
+./sxl install --status
+./sxl uninstall --yes
+```
+
 Run a program:
 
 ```bash
@@ -138,6 +156,10 @@ sxl test tests/test_v120.sx       # run the v1.2 test suite
 sxl benchmark main.sx             # time a program
 sxl repl                          # interactive read-eval-print loop
 sxl clean                         # remove build artifacts
+sxl install                       # install the sxl command onto the PATH
+sxl install --status              # show installed version, change nothing
+sxl install --replace             # non-interactive update/replace
+sxl uninstall                     # remove the installed sxl from PATH
 sxl --version
 sxl --help
 ```
