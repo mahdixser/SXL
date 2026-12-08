@@ -14,6 +14,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifdef _WIN32
+#include <direct.h>
+#endif
 #include <time.h>
 
 static void print_version(void) {
@@ -167,7 +170,11 @@ static int cmd_init(int argc, char **argv) {
     const char *name = (argc >= 1 && argv[0][0] != '-') ? argv[0] : "sxl_project";
     char path[1024];
     snprintf(path, sizeof(path), "%s", name);
+#ifdef _WIN32
+    _mkdir(path);
+#else
     mkdir(path, 0755);
+#endif
     char main_path[1024], readme_path[1024], cfg_path[1024];
     snprintf(main_path, sizeof(main_path), "%s/main.sx", path);
     snprintf(readme_path, sizeof(readme_path), "%s/README.md", path);

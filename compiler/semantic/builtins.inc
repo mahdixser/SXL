@@ -1,3 +1,29 @@
+#ifdef _WIN32
+/* MinGW runtimes call popen/pclose _popen/_pclose. */
+#define popen _popen
+#define pclose _pclose
+/* getline is POSIX; provide a small equivalent for Windows. */
+static ssize_t sxl_getline(char **lineptr, size_t *n, FILE *stream) {
+    if (!lineptr || !n || !stream) return -1;
+    size_t cap = *n ? *n : 128;
+    char *buf = *lineptr ? *lineptr : malloc(cap);
+    if (!buf) return -1;
+    size_t len = 0;
+    int c;
+    while ((c = fgetc(stream)) != EOF) {
+        if (len + 2 > cap) { cap *= 2; buf = realloc(buf, cap); if (!buf) return -1; }
+        buf[len++] = (char)c;
+        if (c == '\n') break;
+    }
+    if (len == 0 && c == EOF) { *lineptr = buf; *n = cap; return -1; }
+    buf[len] = 0;
+    *lineptr = buf;
+    *n = cap;
+    return (ssize_t)len;
+}
+#define getline sxl_getline
+#endif
+
 /*
  * SXL - Builtins and standard library modules.
  *
@@ -977,7 +1003,13 @@ static SxlValue os_platform(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, in
 }
 static SxlValue os_cpu_count(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
     (void)env; (void)args; (void)n; (void)kw; (void)nkw; (void)ok;
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    long nproc = (long)si.dwNumberOfProcessors;
+#else
     long nproc = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
     return make_int((sxl_i64)(nproc > 0 ? nproc : 1));
 }
 static SxlValue os_environment(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
@@ -1195,6 +1227,12 @@ static SxlScope *make_security_module(void) {
 
 /* ---------- network module (HTTP GET via libcurl when present) ---------- */
 
+#ifdef _WIN32
+#define sxl_sock_close(s) closesocket(s)
+#else
+#define sxl_sock_close(s) close(s)
+#endif
+
 static SxlValue network_get(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
     (void)env; (void)kw; (void)nkw; (void)ok;
     if (n < 1 || args[0].kind != VAL_STRING) { *ok = false; return make_none(); }
@@ -1221,6 +1259,14 @@ static SxlValue network_get(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, in
         strncpy(host, p, sizeof(host)-1); host[sizeof(host)-1] = 0;
     }
     /* Resolve and connect. */
+#ifdef _WIN32
+    static bool wsa_started = false;
+    if (!wsa_started) {
+        WSADATA wsa;
+        WSAStartup(MAKEWORD(2, 2), &wsa);
+        wsa_started = true;
+    }
+#endif
     struct hostent *he = gethostbyname(host);
     if (!he) {
         SxlValue out = make_dict();
@@ -1235,7 +1281,7 @@ static SxlValue network_get(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, in
     addr.sin_port = htons(80);
     memcpy(&addr.sin_addr, he->h_addr_list[0], (size_t)he->h_length);
     if (connect(sock, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
-        close(sock);
+        sxl_sock_close(sock);
         SxlValue out = make_dict(); dict_set(out, make_string_c("status"), make_int(0)); return out;
     }
     char req[1024];
@@ -1249,7 +1295,7 @@ static SxlValue network_get(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, in
         if (len + 1 >= cap) { cap *= 2; buf = realloc(buf, cap); }
     }
     buf[len] = 0;
-    close(sock);
+    sxl_sock_close(sock);
     /* parse status and body */
     int status = 0;
     if (len > 12 && strncmp(buf, "HTTP/", 5) == 0) status = atoi(buf + 9);

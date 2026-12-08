@@ -34,10 +34,17 @@
 #include <unistd.h>
 #include <time.h>
 #include <errno.h>
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <direct.h>
+#else
 #include <sys/socket.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#endif
 
 /* ---------- forward declarations ---------- */
 static SxlValue eval_node(AstNode *n, SxlEnv *env, bool *ok);
@@ -86,6 +93,38 @@ typedef struct {
 } EvalError;
 
 static EvalError g_err;
+
+#ifdef _WIN32
+/* memmem is a glibc extension; provide a portable equivalent. */
+static void *sxl_memmem(const void *haystack, size_t haystack_len,
+                        const void *needle, size_t needle_len) {
+    if (needle_len == 0) return (void *)haystack;
+    if (needle_len > haystack_len) return NULL;
+    const char *h = haystack;
+    const char *n = needle;
+    for (size_t i = 0; i + needle_len <= haystack_len; i++) {
+        if (h[i] == n[0] && memcmp(h + i, n, needle_len) == 0) {
+            return (void *)(h + i);
+        }
+    }
+    return NULL;
+}
+#define memmem sxl_memmem
+
+/* vasprintf is a glibc extension; MinGW runtimes do not ship it. */
+static int vasprintf(char **strp, const char *fmt, va_list ap) {
+    va_list ap2;
+    va_copy(ap2, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap2);
+    va_end(ap2);
+    if (n < 0) { *strp = NULL; return -1; }
+    char *buf = malloc((size_t)n + 1);
+    if (!buf) { *strp = NULL; return -1; }
+    vsnprintf(buf, (size_t)n + 1, fmt, ap);
+    *strp = buf;
+    return n;
+}
+#endif
 
 static void set_error(SxlLoc loc, const char *fmt, ...) {
     if (g_err.set) return;
