@@ -62,6 +62,13 @@ so `nonlocal` and Python-style late binding work as expected.
   `pvariance`, `pstdev`, `harmonic_mean` and `geometric_mean`.
 - **`v1.2_features.sx` example** and **`tests/test_v120.sx`** with 89
   assertions covering every item above.
+- **Windows build (x86-64).** The source now compiles for Windows with any
+  MinGW-w64 / LLVM-MinGW C17 toolchain: the `network` module runs on
+  winsock2 (with `WSAStartup`), and portable replacements replace the glibc
+  extensions (`memmem`, `vasprintf`, `getline`), `_popen`,
+  `GetSystemInfo` and `_mkdir` are shimmed under `_WIN32`. The release
+  ships `sxl-1.2.0-windows-x64.exe` built from this source (UCRT runtime,
+  no extra DLL dependencies). The Linux build and all tests are unchanged.
 
 ### Fixed
 
