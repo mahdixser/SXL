@@ -18,6 +18,7 @@ ifeq ($(OS),Windows_NT)
     BIN := sxl.exe
     LDLIBS += -lws2_32
 else ifeq ($(UNAME_S),Linux)
+    BIN := sxl
     LDLIBS += -lrt
 else ifneq (,$(findstring MINGW,$(UNAME_S)))
     BIN := sxl.exe
@@ -29,6 +30,9 @@ else ifneq (,$(findstring UCRT64,$(UNAME_S)))
     BIN := sxl.exe
     LDLIBS += -lws2_32
 endif
+
+# Any unrecognized Unix platform: plain C build, no extra libs.
+BIN ?= sxl
 
 SRC = \
     compiler/lexer/lexer.c \
