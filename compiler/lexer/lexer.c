@@ -109,6 +109,7 @@ static void lex_string(Lexer *lx) {
 
     while (true) {
         char c = peek(lx);
+        if (c == '\r') { advance(lx); continue; } /* normalize CRLF sources */
         if (c == '\0') { lex_error(lx, "Unterminated string literal"); free(buf); return; }
         if (!triple && c == '\n') { lex_error(lx, "Unterminated string literal"); free(buf); return; }
         if (c == quote) {
@@ -165,6 +166,7 @@ static void lex_string(Lexer *lx) {
                     continue;
                 }
                 case '\n': continue; /* line continuation */
+                case '\r': continue; /* CRLF line continuation */
                 default: dec = e; break;
             }
             if (len + 1 >= cap) { cap *= 2; buf = realloc(buf, cap); }
@@ -196,6 +198,7 @@ static void lex_fstring(Lexer *lx) {
     char *buf = malloc(cap);
     while (true) {
         char c = peek(lx);
+        if (c == '\r') { advance(lx); continue; } /* normalize CRLF sources */
         if (c == '\0' || c == '\n') {
             lex_error(lx, "Unterminated f-string literal");
             free(buf);
@@ -314,7 +317,7 @@ static bool handle_line_start(Lexer *lx) {
     }
     /* Blank line or comment-only line: skip without affecting indent state. */
     char c = peek(lx);
-    if (c == '\n' || c == '\0' || c == '#') {
+    if (c == '\n' || c == '\r' || c == '\0' || c == '#') {
         /* consume rest of line */
         while (peek(lx) && peek(lx) != '\n') advance(lx);
         return true;
@@ -374,8 +377,8 @@ SxlLexResult sxl_lex(const char *source, const char *file_name) {
 
         char c = peek(&lx);
 
-        /* Skip spaces and tabs between tokens (not as indentation). */
-        if (c == ' ' || c == '\t') { advance(&lx); continue; }
+        /* Skip spaces, tabs and CR between tokens (CR: CRLF sources). */
+        if (c == ' ' || c == '\t' || c == '\r') { advance(&lx); continue; }
         if (c == '#') {
             while (peek(&lx) && peek(&lx) != '\n') advance(&lx);
             continue;
