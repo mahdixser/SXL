@@ -266,6 +266,36 @@ static const char *find_c_compiler(void) {
     return NULL;
 }
 
+/* Cross-platform popen/pclose. On Windows MinGW the names are _popen/_pclose
+ * and they live in <stdio.h>; on POSIX they are popen/pclose in <stdio.h>
+ * via _POSIX_C_SOURCE / _GNU_SOURCE (which the Makefile sets). */
+#ifdef _WIN32
+  #define sxl_popen  _popen
+  #define sxl_pclose _pclose
+#else
+  #define sxl_popen  popen
+  #define sxl_pclose pclose
+#endif
+
+/* Build a path for the temp C file. Uses the platform temp dir (TMPDIR /
+ * TEMP / TMP), falling back to /tmp on POSIX or . on Windows. The path does
+ * not depend on getpid() (which is not portable across MinGW/MSVC), so we
+ * use a process-unique counter instead. */
+static void make_temp_c_path(char *out, size_t out_sz) {
+    static long counter = 0;
+    long id = __sync_add_and_fetch(&counter, 1);
+#ifdef _WIN32
+    const char *dir = getenv("TEMP");
+    if (!dir) dir = getenv("TMP");
+    if (!dir) dir = ".";
+    snprintf(out, out_sz, "%s\\sxl_%ld.c", dir, id);
+#else
+    const char *dir = getenv("TMPDIR");
+    if (!dir) dir = "/tmp";
+    snprintf(out, out_sz, "%s/sxl_%ld.c", dir, id);
+#endif
+}
+
 static int cmd_build(int argc, char **argv) {
     const char *file = NULL;
     const char *out_name = NULL;     /* -o <exe> */
@@ -304,7 +334,7 @@ static int cmd_build(int argc, char **argv) {
     if (emit_c_only) {
         c_out = stdout;
     } else {
-        snprintf(c_path, sizeof(c_path), "/tmp/sxl_%d.c", (int)getpid());
+        make_temp_c_path(c_path, sizeof(c_path));
         c_out = fopen(c_path, "w");
         if (!c_out) {
             fprintf(stderr, "SXL: cannot write temp C file %s\n", c_path);
@@ -318,7 +348,7 @@ static int cmd_build(int argc, char **argv) {
 
     if (nerrs > 0) {
         fprintf(stderr, "SXL: %d native codegen error(s) in %s\n", nerrs, file);
-        if (!emit_c_only && !keep_c) unlink(c_path);
+        if (!emit_c_only && !keep_c) remove(c_path);
         return SXL_EXIT_COMPILE;
     }
     if (emit_c_only) return SXL_EXIT_OK;
@@ -328,29 +358,38 @@ static int cmd_build(int argc, char **argv) {
     if (!cc) {
         fprintf(stderr, "SXL: no C compiler found (tried cc, gcc, clang, tcc)\n");
         fprintf(stderr, "     install one, or use `sxl build --emit-c %s` to get the C source\n", file);
-        if (!keep_c) unlink(c_path);
+        if (!keep_c) remove(c_path);
         return SXL_EXIT_COMPILE;
     }
-    /* Default output name: <inputstem> (no extension) in the current dir. */
+    /* Default output name: <inputstem> (no extension) in the current dir.
+     * Handle both / and \ as path separators for cross-platform correctness. */
     char default_out[1024];
     if (!out_name) {
         const char *base = strrchr(file, '/');
+#ifdef _WIN32
+        const char *bs = strrchr(file, '\\');
+        if (bs && (!base || bs > base)) base = bs;
+#endif
         base = base ? base + 1 : file;
         strncpy(default_out, base, sizeof(default_out) - 1);
         default_out[sizeof(default_out) - 1] = 0;
         char *dot = strrchr(default_out, '.');
         if (dot) *dot = 0;
+#ifdef _WIN32
+        /* On Windows the executable conventionally has an .exe suffix. */
+        strncat(default_out, ".exe", sizeof(default_out) - strlen(default_out) - 1);
+#endif
         out_name = default_out;
     }
     char cmd[4096];
-    snprintf(cmd, sizeof(cmd), "%s -O2 -Wall -Wextra -std=c17 %s -o %s -lm 2>&1",
+    snprintf(cmd, sizeof(cmd), "%s -O2 -Wall -Wextra -std=c17 \"%s\" -o \"%s\" -lm 2>&1",
              cc, c_path, out_name);
     if (verbose) fprintf(stderr, "[sxl] compiling: %s\n", cmd);
     /* Capture compiler output so we can surface real C errors to the user. */
-    FILE *pp = popen(cmd, "r");
+    FILE *pp = sxl_popen(cmd, "r");
     if (!pp) {
         fprintf(stderr, "SXL: cannot run '%s'\n", cc);
-        if (!keep_c) unlink(c_path);
+        if (!keep_c) remove(c_path);
         return SXL_EXIT_COMPILE;
     }
     char line[512];
@@ -359,13 +398,13 @@ static int cmd_build(int argc, char **argv) {
         if (!had_cc_output) { fprintf(stderr, "C compiler output:\n"); had_cc_output = true; }
         fputs(line, stderr);
     }
-    int rc = pclose(pp);
+    int rc = sxl_pclose(pp);
     if (rc != 0) {
         fprintf(stderr, "SXL: C compiler failed (exit %d)\n", rc);
-        if (!keep_c) unlink(c_path);
+        if (!keep_c) remove(c_path);
         return SXL_EXIT_COMPILE;
     }
-    if (!keep_c) unlink(c_path);
+    if (!keep_c) remove(c_path);
     printf("Built native executable: %s  (via %s -O2)\n", out_name, cc);
     return SXL_EXIT_OK;
 }
