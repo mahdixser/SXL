@@ -25,28 +25,35 @@
  *   - ternary expressions
  *   - variable declarations with annotation (`x: i32 = 100`)
  *   - plain and compound assignment (a += b, a -= b, ...)
- *   - if / elif / else, while, for-in over an integer range `range(a, b)`
- *     or over an annotated list (`for x in xs`)
+ *   - if / elif / else, while, for-in over an integer range `range(a, b)`,
+ *     an annotated list (`for x in xs`) or a dict (`for k in d`)
  *   - function definitions with typed params and return annotation
  *   - function calls (recursion supported)
  *   - return / break / continue / pass
- *   - print() for scalars (bool, integers, floats, strings)
+ *   - print() for scalars (bool, integers, floats, strings) and
+ *     list/dict elements
+ *   - membership tests: `x in xs`, `k in d`, and `not in` variants
  *
- * Compound types (Phase 2 of the roadmap): List[T] with a scalar T is
- * lowered to a growable C struct with bounds-checked access:
- *   - bindings from literals (`xs: List[i64] = [1, 2, 3]`), aliases
- *     (`ys = xs`, Python-style shared reference), or factory calls
- *   - element read/write with Python-style negative indexing; an out-of
- *     range index aborts with a clear message instead of corrupting
- *     memory - native SXL is memory-safe where the equivalent C is not
- *   - append/push, len(), for-in iteration, compound assignment on
- *     elements (`xs[i] += v`)
+ * Compound types (Phase 2 of the roadmap): List[T] and Dict[K, V] over
+ * lowered key/value types are lowered to C structs:
+ *   - List[T]: growable array with bounds-checked access; bindings from
+ *     literals (`xs: List[i64] = [1, 2, 3]`), aliases (`ys = xs`,
+ *     Python-style shared reference), or factory calls; element read/write
+ *     with Python-style negative indexing; append/push, len(), for-in,
+ *     compound assignment on elements (`xs[i] += v`). An out-of-range
+ *     index aborts with a clear message instead of corrupting memory -
+ *     native SXL is memory-safe where the equivalent C is not.
+ *   - Dict[K, V]: insertion-ordered hash table (CPython-style compact
+ *     layout - entries array + power-of-two index table), so `for k in d`
+ *     iterates exactly like Python. get() aborts on a missing key (the
+ *     native KeyError). d[k] = v inserts or updates; `d[k] += v` lowers
+ *     to get + op + put and requires the key to exist, like Python.
  *
  * Out of scope for this cut (falls back to a clear compile error, not silent
- * miscompilation): classes/instances, Dict/Tuple/Set values, string
- * operations beyond printing and len(), comprehensions, try/except,
- * imports, async. These run on the existing dynamic evaluator; native mode
- * is for the performance-critical numeric/control-flow kernel.
+ * miscompilation): classes/instances, Tuple/Set/Array values, string
+ * operations beyond printing, len() and list membership, comprehensions,
+ * try/except, imports, async. These run on the existing dynamic evaluator;
+ * native mode is for the performance-critical numeric/control-flow kernel.
  *
  * The emitted C is standalone and portable: it depends only on <stdio.h>,
  * <stdint.h>, <stdlib.h>, <string.h> and <math.h>, all available everywhere.

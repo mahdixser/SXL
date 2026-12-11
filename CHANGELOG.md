@@ -85,6 +85,32 @@ kernels, not just pure scalar arithmetic:
   exit (deliberately leaked, documented in the generated C). Keeps the
   lowering simple and semantics Python-like; refcounting is future work.
 
+### Phase 2b: Dict[K, V] lowered to native (added within this same release)
+
+The second compound type is native too - and this cut also fixed the
+language itself: dict literals `{k: v, ...}` and multi-parameter generic
+annotations `Dict[K, V]` were accepted by the evaluator but **not by the
+parser** (it rejected the comma inside the subscript). The subscript
+parser now groups comma-separated expressions as a tuple, which unlocks
+`Dict[K, V]` / `Array[T, N]` annotations (and multi-dim indexing later).
+
+- `compiler/codegen/c_emit.c` emits, per used (key, value) kind pair, a
+  CPython-style **insertion-ordered** hash table: entries are appended in
+  insertion order (so `for k in d` iterates exactly like Python), with a
+  power-of-two index table (open addressing, 0.7 load factor) mapping
+  hash slots to entry indices. Keys: all integer kinds, bool, f32/f64
+  (bit-pattern hash), and strings (FNV-1a + strcmp).
+
+- Lowered operations: bindings from dict literals (`d: Dict[i64, i64] =
+  {1: 10}`), aliases, factory calls; `d[k]` read (missing key aborts with
+  a clear message - the native KeyError, never uninitialized memory);
+  `d[k] = v` insert-or-update; `d[k] += v` (get + op + put, key must
+  exist, like Python); `k in d` / `k not in d` (hash probe); `len(d)`;
+  `for k in d` in insertion order; dicts as function params and returns.
+
+- Also new: `x in xs` / `x not in xs` membership for annotated lists
+  (linear scan; string elements compare by content).
+
 ### Benchmarks (this machine, cc -O2 vs the tree-walking interpreter)
 
   | benchmark            | interpreter | native  | speedup |
@@ -93,6 +119,7 @@ kernels, not just pure scalar arithmetic:
   | fib(40) recursive   |   ~100 s*   |  134 ms |   ~750x |
   | sum of squares 0..10M |     621 ms |    3 ms |   ~200x |
   | sieve of primes < 2M (List[bool]) |    757 ms |   21 ms |   ~36x |
+  | counter map, 2M updates (Dict[i64, i64]) |  2,565 ms |   19 ms |  ~135x |
 
   *interpreter time for fib(40) extrapolated; the interpreter cannot
   complete it in a useful timeframe.
@@ -102,8 +129,8 @@ not approximation.
 
 ### What this does NOT do yet (roadmap)
 
-  - Dict/Tuple/Set/Array values are not lowered yet; they run on the
-    dynamic interpreter. List[T] (scalar element) IS lowered - see above.
+  - Tuple/Set/Array values are not lowered yet; they run on the dynamic
+    interpreter. List[T] and Dict[K, V] ARE lowered - see above.
   - No string operations beyond printing literals.
   - No classes/instances, comprehensions, try/except, imports, async.
   - No borrow-checking/ownership yet (Phase 5).

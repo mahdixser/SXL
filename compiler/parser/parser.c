@@ -941,6 +941,29 @@ static AstNode *parse_postfix(Parser *p) {
             bool is_slice = false;
             if (!check(p, T_COLON)) {
                 idx = parse_expr(p);
+                /* Comma-separated subscripts: generic type parameters like
+                 * Dict[K, V] / Array[T, N] (and, later, multi-dim indexing).
+                 * Grouped as a tuple node; the type resolver unpacks it for
+                 * multi-parameter generics. */
+                if (check(p, T_COMMA)) {
+                    AstNode *tup = ast_list(p->arena, t->loc);
+                    tup->kind = AST_TUPLE;
+                    if (tup->u.list.capacity == 0) {
+                        tup->u.list.capacity = 4;
+                        tup->u.list.items = malloc(4*sizeof(AstNode*));
+                    }
+                    tup->u.list.items[tup->u.list.count++] = idx;
+                    while (match(p, T_COMMA) && !p->had_error) {
+                        AstNode *item = parse_expr(p);
+                        if (tup->u.list.count >= tup->u.list.capacity) {
+                            tup->u.list.capacity *= 2;
+                            tup->u.list.items = realloc(tup->u.list.items,
+                                tup->u.list.capacity*sizeof(AstNode*));
+                        }
+                        tup->u.list.items[tup->u.list.count++] = item;
+                    }
+                    idx = tup;
+                }
             }
             if (match(p, T_COLON)) {
                 is_slice = true;

@@ -57,12 +57,17 @@ typedef struct {
     size_t func_count, func_cap;
 
     /* Which list element kinds this program actually uses (indexed by
-     * SxlTypeKind; only scalar kinds are legal elements). Filled by a silent
-     * annotation scan before anything is emitted, so the matching C helper
-     * block lands in the file before its first use. */
+     * SxlTypeKind; scalar kinds and string are legal elements). Filled by a
+     * silent annotation scan before anything is emitted, so the matching C
+     * helper block lands in the file before its first use. */
     bool list_used[32];
 
-    /* Counter for unique C identifiers (list-iteration temporaries). */
+    /* Dict (key,value) kind pairs the program uses - the helper name encodes
+     * both kinds (sxl_dict_i64_f64_*), so we collect the distinct pairs. */
+    struct { SxlTypeKind k, v; } *dict_pairs;
+    size_t dict_count, dict_cap;
+
+    /* Counter for unique C identifiers (list/dict-iteration temporaries). */
     int uniq;
 } Emitter;
 
@@ -160,8 +165,10 @@ static const char *c_type_of(const SxlType *t) {
     }
 }
 
-/* Short suffix for a scalar SxlTypeKind, used to build list helper names:
- * List[i64] -> sxl_list_i64_*. Returns NULL for non-scalar kinds. */
+/* Short suffix for a lowered SxlTypeKind, used to build list/dict helper
+ * names: List[i64] -> sxl_list_i64_*, Dict[i64, f64] -> sxl_dict_i64_f64_*.
+ * Strings count as a lowered kind (literal-backed const char*). Returns NULL
+ * for kinds we cannot lower as list/dict elements. */
 static const char *kind_suffix(SxlTypeKind k) {
     switch (k) {
         case SXLT_I8:   return "i8";
@@ -175,15 +182,16 @@ static const char *kind_suffix(SxlTypeKind k) {
         case SXLT_F32:  return "f32";
         case SXLT_F64:  return "f64";
         case SXLT_BOOL: return "bool";
+        case SXLT_STRING: return "str";
         default: return NULL;
     }
 }
 
 static bool kind_is_scalar(SxlTypeKind k) { return kind_suffix(k) != NULL; }
 
-/* Like c_type_of, but handles List[T] (fills buf with e.g. "sxl_list_i64 *")
- * since those names are built dynamically. Scalar types are passed through
- * to c_type_of. */
+/* Like c_type_of, but handles List[T] and Dict[K,V] (fills buf with e.g.
+ * "sxl_list_i64 *" / "sxl_dict_i64_f64 *") since those names are built
+ * dynamically. Scalar/string types are passed through to c_type_of. */
 static const char *c_type_buf(const SxlType *t, char *buf, size_t sz) {
     if (t && t->kind == SXLT_LIST && t->u.list.elem) {
         const char *sfx = kind_suffix(t->u.list.elem->kind);
@@ -192,7 +200,29 @@ static const char *c_type_buf(const SxlType *t, char *buf, size_t sz) {
             return buf;
         }
     }
+    if (t && t->kind == SXLT_DICT && t->u.dict.key && t->u.dict.val) {
+        const char *ks = kind_suffix(t->u.dict.key->kind);
+        const char *vs = kind_suffix(t->u.dict.val->kind);
+        if (ks && vs) {
+            snprintf(buf, sz, "sxl_dict_%s_%s *", ks, vs);
+            return buf;
+        }
+    }
     return c_type_of(t);
+}
+
+/* Record a used Dict key/value kind pair (deduplicated), so the matching
+ * helper block can be emitted before first use. */
+static void dict_mark(Emitter *e, SxlTypeKind k, SxlTypeKind v) {
+    for (size_t i = 0; i < e->dict_count; i++)
+        if (e->dict_pairs[i].k == k && e->dict_pairs[i].v == v) return;
+    if (e->dict_count >= e->dict_cap) {
+        e->dict_cap = e->dict_cap ? e->dict_cap * 2 : 8;
+        e->dict_pairs = realloc(e->dict_pairs, e->dict_cap * sizeof(*e->dict_pairs));
+    }
+    e->dict_pairs[e->dict_count].k = k;
+    e->dict_pairs[e->dict_count].v = v;
+    e->dict_count++;
 }
 
 /* Resolve an annotation AST node to a SxlType (or report an error and return
@@ -213,19 +243,32 @@ static SxlType *resolve_type(Emitter *e, const AstNode *ann) {
         case SXLT_STRING:
             return t;
         case SXLT_LIST:
-            /* List[T] with a scalar T is lowered to a growable C struct. */
+            /* List[T] with a lowered T is a growable C struct. */
             if (t->u.list.elem && kind_is_scalar(t->u.list.elem->kind)) {
                 e->list_used[t->u.list.elem->kind] = true;
                 return t;
             }
             emit_errorf(e, ann->loc,
-                "native mode: List elements must be a scalar type "
+                "native mode: List elements must be a lowered type "
                 "(List[List[...]] / List[Dict[...]] not lowered yet)");
+            return NULL;
+        case SXLT_DICT:
+            /* Dict[K, V] with lowered K and V becomes an insertion-ordered
+             * hash table (CPython-style compact layout). */
+            if (t->u.dict.key && t->u.dict.val &&
+                kind_is_scalar(t->u.dict.key->kind) &&
+                kind_is_scalar(t->u.dict.val->kind)) {
+                dict_mark(e, t->u.dict.key->kind, t->u.dict.val->kind);
+                return t;
+            }
+            emit_errorf(e, ann->loc,
+                "native mode: Dict key and value must be lowered types "
+                "(Dict[List[...], ...] not lowered yet)");
             return NULL;
         default:
             emit_errorf(e, ann->loc,
                 "native mode: this type is not lowered yet "
-                "(scalars and List[scalar] are supported)");
+                "(scalars, List[scalar] and Dict[K, V] are supported)");
             return NULL;
     }
 }
@@ -247,9 +290,14 @@ static void scan_ann(Emitter *e, const AstNode *ann) {
     bool ok = false; char *err = NULL;
     SxlType *t = sxl_type_from_ast(&e->arena, ann, &ok, &err);
     free(err);
-    if (ok && t && t->kind == SXLT_LIST && t->u.list.elem &&
+    if (!ok || !t) return;
+    if (t->kind == SXLT_LIST && t->u.list.elem &&
         kind_is_scalar(t->u.list.elem->kind))
         e->list_used[t->u.list.elem->kind] = true;
+    if (t->kind == SXLT_DICT && t->u.dict.key && t->u.dict.val &&
+        kind_is_scalar(t->u.dict.key->kind) &&
+        kind_is_scalar(t->u.dict.val->kind))
+        dict_mark(e, t->u.dict.key->kind, t->u.dict.val->kind);
 }
 
 static void scan_stmt(Emitter *e, const AstNode *s) {
@@ -323,19 +371,13 @@ static void emit_list_helpers(Emitter *e, SxlTypeKind k) {
         " * rest and the linker never sees them. */\n"
         "typedef struct { %s *data; sxl_i64 len; sxl_i64 cap; } sxl_list_%s;\n"
         "\n"
-        "#if defined(__GNUC__) || defined(__clang__)\n"
-        "#define SXL_LIST_MAYBE_UNUSED __attribute__((unused))\n"
-        "#else\n"
-        "#define SXL_LIST_MAYBE_UNUSED\n"
-        "#endif\n"
-        "\n"
-        "static SXL_LIST_MAYBE_UNUSED sxl_list_%s *sxl_list_%s_new(void) {\n"
+        "static SXL_MAYBE_UNUSED sxl_list_%s *sxl_list_%s_new(void) {\n"
         "    sxl_list_%s *l = (sxl_list_%s *)malloc(sizeof(sxl_list_%s));\n"
         "    if (!l) { fprintf(stderr, \"SXL runtime: out of memory\\n\"); abort(); }\n"
         "    l->data = NULL; l->len = 0; l->cap = 0;\n"
         "    return l;\n"
         "}\n"
-        "static SXL_LIST_MAYBE_UNUSED void sxl_list_%s_push(sxl_list_%s *l, %s v) {\n"
+        "static SXL_MAYBE_UNUSED void sxl_list_%s_push(sxl_list_%s *l, %s v) {\n"
         "    if (l->len >= l->cap) {\n"
         "        sxl_i64 nc = l->cap ? l->cap * 2 : 8;\n"
         "        %s *nd = (%s *)realloc(l->data, (size_t)nc * sizeof(%s));\n"
@@ -344,24 +386,24 @@ static void emit_list_helpers(Emitter *e, SxlTypeKind k) {
         "    }\n"
         "    l->data[l->len++] = v;\n"
         "}\n"
-        "static SXL_LIST_MAYBE_UNUSED void sxl_list_%s_bounds(const sxl_list_%s *l, sxl_i64 i) {\n"
+        "static SXL_MAYBE_UNUSED void sxl_list_%s_bounds(const sxl_list_%s *l, sxl_i64 i) {\n"
         "    if (i < 0 || i >= l->len) {\n"
         "        fprintf(stderr, \"SXL runtime: list index %%lld out of bounds (length %%lld)\\n\",\n"
         "                (long long)i, (long long)l->len);\n"
         "        abort();\n"
         "    }\n"
         "}\n"
-        "static SXL_LIST_MAYBE_UNUSED %s sxl_list_%s_get(const sxl_list_%s *l, sxl_i64 i) {\n"
+        "static SXL_MAYBE_UNUSED %s sxl_list_%s_get(const sxl_list_%s *l, sxl_i64 i) {\n"
         "    if (i < 0) i += l->len;  /* Python-style negative index */\n"
         "    sxl_list_%s_bounds(l, i);\n"
         "    return l->data[i];\n"
         "}\n"
-        "static SXL_LIST_MAYBE_UNUSED void sxl_list_%s_set(sxl_list_%s *l, sxl_i64 i, %s v) {\n"
+        "static SXL_MAYBE_UNUSED void sxl_list_%s_set(sxl_list_%s *l, sxl_i64 i, %s v) {\n"
         "    if (i < 0) i += l->len;\n"
         "    sxl_list_%s_bounds(l, i);\n"
         "    l->data[i] = v;\n"
         "}\n"
-        "static SXL_LIST_MAYBE_UNUSED sxl_i64 sxl_list_%s_len(const sxl_list_%s *l) { return l->len; }\n"
+        "static SXL_MAYBE_UNUSED sxl_i64 sxl_list_%s_len(const sxl_list_%s *l) { return l->len; }\n"
         "\n",
         sfx, ct, sfx,
         sfx, sfx, sfx, sfx, sfx,
@@ -371,6 +413,156 @@ static void emit_list_helpers(Emitter *e, SxlTypeKind k) {
         ct, sfx, sfx, sfx,
         sfx, sfx, ct, sfx,
         sfx, sfx);
+    /* Containment helper for `x in xs` (linear scan; strings compare by
+     * content, everything else by value). */
+    const char *cmp = (k == SXLT_STRING) ? "strcmp(l->data[i], v) == 0"
+                                         : "l->data[i] == v";
+    fprintf(e->out,
+        "static SXL_MAYBE_UNUSED sxl_bool sxl_list_%s_contains(const sxl_list_%s *l, %s v) {\n"
+        "    for (sxl_i64 i = 0; i < l->len; i++)\n"
+        "        if (%s) return 1;\n"
+        "    return 0;\n"
+        "}\n"
+        "\n", sfx, sfx, ct, cmp);
+}
+
+/* ---- C helper block for one Dict key/value kind pair ----
+ *
+ * CPython-style compact dict, restricted to lowered keys/values: entries
+ * are appended in insertion order (so `for k in d` matches Python), and a
+ * separate power-of-two index table maps hash slots to entry indices
+ * (0 = empty, otherwise entry index + 1). Deletion is not lowered in this
+ * cut, which keeps the layout append-only and the iteration order stable.
+ * get() aborts on a missing key - the native equivalent of KeyError - so
+ * native SXL never silently reads uninitialized memory. */
+
+/* Body that computes `sxl_u64 h` from a key named `k`. Integers/bool use a
+ * Murmur-style 64-bit finalizer; floats hash their bit pattern; strings use
+ * FNV-1a over the bytes. */
+static void dict_key_hash_body(SxlTypeKind k, FILE *out) {
+    switch (k) {
+        case SXLT_STRING:
+            fputs(
+            "    sxl_u64 h = 1469598103934665603ULL;  /* FNV-1a */\n"
+            "    for (const char *p = k; *p; p++) {\n"
+            "        h ^= (sxl_u64)(sxl_u8)*p;\n"
+            "        h *= 1099511628211ULL;\n"
+            "    }\n", out);
+            return;
+        case SXLT_F32: case SXLT_F64:
+            fputs(
+            "    sxl_f64 b = (sxl_f64)k;\n"
+            "    sxl_u64 h; memcpy(&h, &b, sizeof h);\n"
+            "    h ^= h >> 33; h *= 0xff51afd7ed558ccdULL;\n"
+            "    h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53ULL; h ^= h >> 33;\n", out);
+            return;
+        default:  /* integers and bool */
+            fputs(
+            "    sxl_u64 h = (sxl_u64)(sxl_i64)k;\n"
+            "    h ^= h >> 33; h *= 0xff51afd7ed558ccdULL;\n"
+            "    h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53ULL; h ^= h >> 33;\n", out);
+            return;
+    }
+}
+
+static void emit_dict_helpers(Emitter *e, SxlTypeKind kk, SxlTypeKind vk) {
+    const char *ks = kind_suffix(kk), *vs = kind_suffix(vk);
+    if (!ks || !vs) return;
+    SxlType kt; memset(&kt, 0, sizeof(kt)); kt.kind = kk;
+    SxlType vt; memset(&vt, 0, sizeof(vt)); vt.kind = vk;
+    const char *ktc = c_type_of(&kt), *vtc = c_type_of(&vt);
+    char dn[64];
+    snprintf(dn, sizeof(dn), "sxl_dict_%s_%s", ks, vs);
+    char en[64];
+    snprintf(en, sizeof(en), "sxl_dent_%s_%s", ks, vs);
+    FILE *o = e->out;
+
+    fprintf(o, "/* ---- Dict[%s, %s] support: insertion-ordered hash table ---- */\n"
+               "/* CPython-style compact layout: entries appended in insertion order\n"
+               " * (so `for k in d` iterates like Python); a power-of-two index table\n"
+               " * maps hash slots to entry indices (0 = empty, else entry index + 1).\n"
+               " * get() aborts on a missing key - the native equivalent of KeyError. */\n"
+               "typedef struct { %s key; %s val; } %s;\n"
+               "typedef struct {\n"
+               "    %s *ents;     /* entries in insertion order */\n"
+               "    sxl_i64 *idx; /* slot -> entry index + 1; 0 = empty */\n"
+               "    sxl_i64 len; sxl_i64 ec; sxl_i64 ic;\n"
+               "} %s;\n"
+               "\n", ks, vs, ktc, vtc, en, en, dn);
+    fprintf(o, "static SXL_MAYBE_UNUSED sxl_u64 %s_hkey(%s k) {\n", dn, ktc);
+    dict_key_hash_body(kk, o);
+    fputs("    return h;\n}\n", o);
+    fprintf(o, "static SXL_MAYBE_UNUSED sxl_bool %s_keq(%s a, %s b) {\n",
+            dn, ktc, ktc);
+    fputs(kk == SXLT_STRING ? "    return strcmp(a, b) == 0;\n}\n"
+                            : "    return a == b;\n}\n", o);
+    fprintf(o,
+        "static SXL_MAYBE_UNUSED void %s_reindex(%s *d) {\n"
+        "    sxl_i64 nic = d->ic ? d->ic * 2 : 16;\n"
+        "    while ((d->len + 1) * 10 >= nic * 7) nic *= 2;\n"
+        "    free(d->idx);\n"
+        "    d->idx = (sxl_i64 *)calloc((size_t)nic, sizeof(sxl_i64));\n"
+        "    if (!d->idx) { fprintf(stderr, \"SXL runtime: out of memory\\n\"); abort(); }\n"
+        "    d->ic = nic;\n"
+        "    for (sxl_i64 i = 0; i < d->len; i++) {\n"
+        "        sxl_i64 slot = (sxl_i64)(%s_hkey(d->ents[i].key) & (sxl_u64)(nic - 1));\n"
+        "        while (d->idx[slot]) slot = (slot + 1) & (nic - 1);\n"
+        "        d->idx[slot] = i + 1;\n"
+        "    }\n"
+        "}\n", dn, dn, dn);
+    fprintf(o,
+        "static SXL_MAYBE_UNUSED %s *%s_new(void) {\n"
+        "    %s *d = (%s *)malloc(sizeof(%s));\n"
+        "    if (!d) { fprintf(stderr, \"SXL runtime: out of memory\\n\"); abort(); }\n"
+        "    d->ents = NULL; d->idx = NULL; d->len = 0; d->ec = 0; d->ic = 0;\n"
+        "    return d;\n"
+        "}\n", dn, dn, dn, dn, dn);
+    fprintf(o,
+        "static SXL_MAYBE_UNUSED void %s_put(%s *d, %s k, %s v) {\n"
+        "    if (d->ic == 0 || (d->len + 1) * 10 >= d->ic * 7)\n"
+        "        %s_reindex(d);\n"
+        "    sxl_i64 slot = (sxl_i64)(%s_hkey(k) & (sxl_u64)(d->ic - 1));\n"
+        "    while (d->idx[slot]) {\n"
+        "        sxl_i64 ei = d->idx[slot] - 1;\n"
+        "        if (%s_keq(d->ents[ei].key, k)) { d->ents[ei].val = v; return; }\n"
+        "        slot = (slot + 1) & (d->ic - 1);\n"
+        "    }\n"
+        "    if (d->len >= d->ec) {\n"
+        "        d->ec = d->ec ? d->ec * 2 : 8;\n"
+        "        d->ents = (%s *)realloc(d->ents, (size_t)d->ec * sizeof(%s));\n"
+        "        if (!d->ents) { fprintf(stderr, \"SXL runtime: out of memory\\n\"); abort(); }\n"
+        "    }\n"
+        "    d->ents[d->len].key = k;\n"
+        "    d->ents[d->len].val = v;\n"
+        "    d->idx[slot] = d->len + 1;\n"
+        "    d->len++;\n"
+        "}\n", dn, dn, ktc, vtc, dn, dn, dn, en, en);
+    fprintf(o,
+        "static SXL_MAYBE_UNUSED %s %s_get(const %s *d, %s k) {\n"
+        "    if (d->ic) {\n"
+        "        sxl_i64 slot = (sxl_i64)(%s_hkey(k) & (sxl_u64)(d->ic - 1));\n"
+        "        while (d->idx[slot]) {\n"
+        "            sxl_i64 ei = d->idx[slot] - 1;\n"
+        "            if (%s_keq(d->ents[ei].key, k)) return d->ents[ei].val;\n"
+        "            slot = (slot + 1) & (d->ic - 1);\n"
+        "        }\n"
+        "    }\n"
+        "    fprintf(stderr, \"SXL runtime: dict key not found\\n\");\n"
+        "    abort();\n"
+        "}\n", vtc, dn, dn, ktc, dn, dn);
+    fprintf(o,
+        "static SXL_MAYBE_UNUSED sxl_bool %s_contains(const %s *d, %s k) {\n"
+        "    if (!d->ic) return 0;\n"
+        "    sxl_i64 slot = (sxl_i64)(%s_hkey(k) & (sxl_u64)(d->ic - 1));\n"
+        "    while (d->idx[slot]) {\n"
+        "        sxl_i64 ei = d->idx[slot] - 1;\n"
+        "        if (%s_keq(d->ents[ei].key, k)) return 1;\n"
+        "        slot = (slot + 1) & (d->ic - 1);\n"
+        "    }\n"
+        "    return 0;\n"
+        "}\n", dn, dn, ktc, dn, dn);
+    fprintf(o, "static SXL_MAYBE_UNUSED sxl_i64 %s_len(const %s *d) { return d->len; }\n\n",
+            dn, dn);
 }
 
 /* ---- forward decls for the recursive emitters ---- */
@@ -413,6 +605,14 @@ static void emit_binop(Emitter *e, const AstNode *n) {
     fputc(')', e->out);
 }
 
+static void emit_compare(Emitter *e, const AstNode *n);
+
+/* Lookups used by the formatting helpers and containment lowering; defined
+ * after the symbol-table helpers below. */
+static const SxlType *sym_list_of(Emitter *e, const AstNode *n);
+static const SxlType *sym_dict_of(Emitter *e, const AstNode *n);
+static const SxlType *container_elem_type(const SxlType *t);
+
 static void emit_compare(Emitter *e, const AstNode *n) {
     const char *op = NULL;
     switch (n->u.compare.op) {
@@ -422,8 +622,37 @@ static void emit_compare(Emitter *e, const AstNode *n) {
         case CMP_GT: op = ">"; break;
         case CMP_LE: op = "<="; break;
         case CMP_GE: op = ">="; break;
-        case CMP_IN: case CMP_NOTIN: case CMP_IS: case CMP_ISNOT:
-            emit_error(e, n->loc, "native mode: 'in' / 'is' not supported yet");
+        case CMP_IN: case CMP_NOTIN: {
+            /* Containment: `x in xs` (annotated list, linear scan) and
+             * `k in d` (annotated dict, hash probe). `not in` negates. */
+            const SxlType *lt = sym_list_of(e, n->u.compare.rhs);
+            const SxlType *dt = lt ? NULL : sym_dict_of(e, n->u.compare.rhs);
+            if (!lt && !dt) {
+                emit_error(e, n->loc,
+                    "native mode: 'in' works on annotated lists and dicts");
+                fputs("/*in?*/0", e->out);
+                return;
+            }
+            const SxlType *kt = lt ? lt->u.list.elem : dt->u.dict.key;
+            if (n->u.compare.op == CMP_NOTIN) fputs("(!", e->out);
+            if (lt)
+                fprintf(e->out, "sxl_list_%s_contains(",
+                        kind_suffix(lt->u.list.elem->kind));
+            else
+                fprintf(e->out, "sxl_dict_%s_%s_contains(",
+                        kind_suffix(dt->u.dict.key->kind),
+                        kind_suffix(dt->u.dict.val->kind));
+            emit_expr(e, n->u.compare.rhs);
+            fputs(", (", e->out);
+            fputs(c_type_of(kt), e->out);
+            fputs(")(", e->out);
+            emit_expr(e, n->u.compare.lhs);
+            fputs("))", e->out);
+            if (n->u.compare.op == CMP_NOTIN) fputc(')', e->out);
+            return;
+        }
+        case CMP_IS: case CMP_ISNOT:
+            emit_error(e, n->loc, "native mode: 'is' not supported yet");
             fputs("/*unsupported*/0", e->out);
             return;
     }
@@ -460,6 +689,8 @@ static void emit_unary(Emitter *e, const AstNode *n) {
 /* If n is a plain name bound to a List[scalar], return its type; else NULL.
  * Defined here (before the formatting helpers) since they consult it. */
 static const SxlType *sym_list_of(Emitter *e, const AstNode *n);
+static const SxlType *sym_dict_of(Emitter *e, const AstNode *n);
+static const SxlType *container_elem_type(const SxlType *t);
 
 /* Best-effort: does this expression produce a float value? Used to pick the
  * printf format for print(). A full type inference pass would be more
@@ -496,9 +727,10 @@ static bool expr_is_float_typed(Emitter *e, const AstNode *n) {
         return t && (t->kind == SXLT_F32 || t->kind == SXLT_F64);
     }
     if (n->kind == AST_INDEX) {
-        const SxlType *lt = sym_list_of(e, n->u.index.obj);
-        return lt && (lt->u.list.elem->kind == SXLT_F32 ||
-                      lt->u.list.elem->kind == SXLT_F64);
+        const SxlType *ct = sym_list_of(e, n->u.index.obj);
+        if (!ct) ct = sym_dict_of(e, n->u.index.obj);
+        const SxlType *el = ct ? container_elem_type(ct) : NULL;
+        return el && (el->kind == SXLT_F32 || el->kind == SXLT_F64);
     }
     if (n->kind == AST_BINOP) {
         if (n->u.binop.op == BIN_POW) return true;
@@ -522,12 +754,33 @@ static bool expr_is_bool_typed(Emitter *e, const AstNode *n) {
         return t && t->kind == SXLT_BOOL;
     }
     if (n->kind == AST_INDEX) {
-        const SxlType *lt = sym_list_of(e, n->u.index.obj);
-        return lt && lt->u.list.elem->kind == SXLT_BOOL;
+        const SxlType *ct = sym_list_of(e, n->u.index.obj);
+        if (!ct) ct = sym_dict_of(e, n->u.index.obj);
+        const SxlType *el = ct ? container_elem_type(ct) : NULL;
+        return el && el->kind == SXLT_BOOL;
     }
     /* Comparisons and logical ops produce bool. */
     if (n->kind == AST_COMPARE || n->kind == AST_LOGICAL) return true;
     if (n->kind == AST_UNARY && n->u.unary.op == UN_NOT) return true;
+    return false;
+}
+
+/* Does this expression produce a string value? Used by print() to pass the
+ * argument raw to %s. Strings come from literals, string-typed names, or
+ * list/dict elements whose element type is string. */
+static bool expr_is_string_typed(Emitter *e, const AstNode *n) {
+    if (!n) return false;
+    if (n->kind == AST_STRING) return true;
+    if (n->kind == AST_NAME) {
+        const SxlType *t = sym_lookup(e, n->u.name.name, n->u.name.len);
+        return t && t->kind == SXLT_STRING;
+    }
+    if (n->kind == AST_INDEX) {
+        const SxlType *ct = sym_list_of(e, n->u.index.obj);
+        if (!ct) ct = sym_dict_of(e, n->u.index.obj);
+        const SxlType *el = ct ? container_elem_type(ct) : NULL;
+        return el && el->kind == SXLT_STRING;
+    }
     return false;
 }
 
@@ -537,6 +790,24 @@ static const SxlType *sym_list_of(Emitter *e, const AstNode *n) {
     const SxlType *t = sym_lookup(e, n->u.name.name, n->u.name.len);
     return (t && t->kind == SXLT_LIST && t->u.list.elem &&
             kind_is_scalar(t->u.list.elem->kind)) ? t : NULL;
+}
+
+/* If n is a plain name bound to a Dict[K,V] with lowered K/V, return its
+ * type; else NULL. */
+static const SxlType *sym_dict_of(Emitter *e, const AstNode *n) {
+    if (!n || n->kind != AST_NAME) return NULL;
+    const SxlType *t = sym_lookup(e, n->u.name.name, n->u.name.len);
+    return (t && t->kind == SXLT_DICT && t->u.dict.key && t->u.dict.val &&
+            kind_is_scalar(t->u.dict.key->kind) &&
+            kind_is_scalar(t->u.dict.val->kind)) ? t : NULL;
+}
+
+/* Element/value C type of a list-or-dict container type (dicts contribute
+ * their value type). Used for casts and print() formatting. */
+static const SxlType *container_elem_type(const SxlType *t) {
+    if (t->kind == SXLT_LIST) return t->u.list.elem;
+    if (t->kind == SXLT_DICT) return t->u.dict.val;
+    return NULL;
 }
 
 static void emit_call(Emitter *e, const AstNode *n) {
@@ -555,6 +826,15 @@ static void emit_call(Emitter *e, const AstNode *n) {
                 fputs(")", e->out);
                 return;
             }
+            const SxlType *dt = sym_dict_of(e, a);
+            if (dt) {
+                fprintf(e->out, "sxl_dict_%s_%s_len(",
+                        kind_suffix(dt->u.dict.key->kind),
+                        kind_suffix(dt->u.dict.val->kind));
+                emit_expr(e, a);
+                fputs(")", e->out);
+                return;
+            }
             if (a && a->kind == AST_NAME) {
                 const SxlType *st = sym_lookup(e, a->u.name.name, a->u.name.len);
                 if (st && st->kind == SXLT_STRING) {
@@ -565,17 +845,22 @@ static void emit_call(Emitter *e, const AstNode *n) {
                 }
             }
             emit_error(e, n->loc,
-                "native mode: len() needs an annotated list or string");
+                "native mode: len() needs an annotated list, dict or string");
             fputs("/*len?*/0", e->out);
             return;
         }
         if (nl == 5 && memcmp(nm, "print", 5) == 0) {
-            /* Printing a whole list needs a to-string; refuse clearly. */
+            /* Printing a whole list or dict needs a to-string; refuse clearly. */
             for (size_t i = 0; i < n->u.call.arg_count; i++) {
                 if (sym_list_of(e, n->u.call.args[i])) {
                     emit_error(e, n->loc,
                         "native mode: printing a whole list is not supported yet; "
                         "print elements individually");
+                }
+                if (sym_dict_of(e, n->u.call.args[i])) {
+                    emit_error(e, n->loc,
+                        "native mode: printing a whole dict is not supported yet; "
+                        "print keys or values individually");
                 }
             }
             /* Emit a printf with a format chosen per argument. We support one
@@ -584,7 +869,7 @@ static void emit_call(Emitter *e, const AstNode *n) {
             for (size_t i = 0; i < n->u.call.arg_count; i++) {
                 if (i) fputs(" ", e->out);
                 const AstNode *a = n->u.call.args[i];
-                if (a->kind == AST_STRING) fputs("%s", e->out);
+                if (expr_is_string_typed(e, a)) fputs("%s", e->out);
                 else if (expr_is_bool_typed(e, a)) fputs("%s", e->out);
                 else if (expr_is_float_typed(e, a)) fputs("%g", e->out);
                 else fputs("%lld", e->out);
@@ -593,7 +878,9 @@ static void emit_call(Emitter *e, const AstNode *n) {
             for (size_t i = 0; i < n->u.call.arg_count; i++) {
                 const AstNode *a = n->u.call.args[i];
                 fputs(", ", e->out);
-                if (expr_is_bool_typed(e, a)) {
+                if (expr_is_string_typed(e, a)) {
+                    emit_expr(e, a);
+                } else if (expr_is_bool_typed(e, a)) {
                     fputs("((", e->out);
                     emit_expr(e, a);
                     fputs(") ? \"True\" : \"False\")", e->out);
@@ -602,8 +889,6 @@ static void emit_call(Emitter *e, const AstNode *n) {
                     fputs("(double)(", e->out);
                     emit_expr(e, a);
                     fputs(")", e->out);
-                } else if (a->kind == AST_STRING) {
-                    emit_expr(e, a);
                 } else {
                     /* Integer: cast to long long so the %lld format is correct
                      * regardless of whether sxl_i64 is `long` or `long long`
@@ -709,9 +994,10 @@ static void emit_expr(Emitter *e, const AstNode *n) {
             fputc(')', e->out);
             return;
         case AST_INDEX: {
-            /* Indexing is lowered only for annotated lists (bounds-checked
-             * get with Python-style negative indexing). The helper already
-             * returns the element type, so no cast is needed here. */
+            /* Indexing is lowered for annotated lists (bounds-checked get
+             * with Python-style negative indexing) and dicts (hash lookup;
+             * a missing key aborts - the native KeyError). The helpers
+             * already return the element/value type. */
             const SxlType *lt = sym_list_of(e, n->u.index.obj);
             if (lt) {
                 fprintf(e->out, "sxl_list_%s_get(",
@@ -722,8 +1008,21 @@ static void emit_expr(Emitter *e, const AstNode *n) {
                 fputs(")", e->out);
                 return;
             }
+            const SxlType *dt = sym_dict_of(e, n->u.index.obj);
+            if (dt) {
+                fprintf(e->out, "sxl_dict_%s_%s_get(",
+                        kind_suffix(dt->u.dict.key->kind),
+                        kind_suffix(dt->u.dict.val->kind));
+                emit_expr(e, n->u.index.obj);
+                fputs(", (", e->out);
+                fputs(c_type_of(dt->u.dict.key), e->out);
+                fputs(")(", e->out);
+                emit_expr(e, n->u.index.index);
+                fputs("))", e->out);
+                return;
+            }
             emit_error(e, n->loc,
-                "native mode: indexing needs an annotated List[scalar]");
+                "native mode: indexing needs an annotated List[scalar] or Dict[K, V]");
             fputs("/*index?*/0", e->out);
             return;
         }
@@ -799,6 +1098,65 @@ static void emit_assign(Emitter *e, const AstNode *s) {
             nl(e);
             return;
         }
+        if (t->kind == SXLT_DICT) {
+            /* Dict bindings: create from a dict literal, alias another dict,
+             * or take the result of a function returning Dict[K, V]. */
+            char tb[64];
+            fputs(c_type_buf(t, tb, sizeof tb), e->out);
+            fprintf(e->out, " %.*s = ", (int)target->u.name.len, target->u.name.name);
+            if (value && value->kind == AST_DICT) {
+                fprintf(e->out, "sxl_dict_%s_%s_new();",
+                        kind_suffix(t->u.dict.key->kind),
+                        kind_suffix(t->u.dict.val->kind));
+                nl(e);
+                for (size_t i = 0; i < value->u.dict.key_count; i++) {
+                    putind(e);
+                    fprintf(e->out, "sxl_dict_%s_%s_put(%.*s, (%s)(",
+                            kind_suffix(t->u.dict.key->kind),
+                            kind_suffix(t->u.dict.val->kind),
+                            (int)target->u.name.len, target->u.name.name,
+                            c_type_of(t->u.dict.key));
+                    emit_expr(e, value->u.dict.keys[i]);
+                    fputs("), (", e->out);
+                    fputs(c_type_of(t->u.dict.val), e->out);
+                    fputs(")(", e->out);
+                    emit_expr(e, value->u.dict.vals[i]);
+                    fputs("));", e->out);
+                    nl(e);
+                }
+                return;
+            }
+            if (value && value->kind == AST_NAME) {
+                /* Alias: both names refer to the same dict (Python
+                 * semantics - mutations through either are visible). */
+                emit_expr(e, value);
+                fputs(";", e->out);
+                nl(e);
+                return;
+            }
+            if (value && value->kind == AST_CALL &&
+                value->u.call.callee && value->u.call.callee->kind == AST_NAME) {
+                const SxlType *rt = func_ret_lookup(e,
+                    value->u.call.callee->u.name.name,
+                    value->u.call.callee->u.name.len);
+                if (rt && rt->kind == SXLT_DICT && rt->u.dict.key &&
+                    rt->u.dict.val && t->u.dict.key && t->u.dict.val &&
+                    rt->u.dict.key->kind == t->u.dict.key->kind &&
+                    rt->u.dict.val->kind == t->u.dict.val->kind) {
+                    emit_call(e, value);
+                    fputs(";", e->out);
+                    nl(e);
+                    return;
+                }
+            }
+            emit_error(e, s->loc,
+                "native mode: a Dict binding needs a dict literal, another "
+                "dict variable, or a call to a function returning Dict[K, V]");
+            fputs("/*dict?*/", e->out);
+            fputs("0;", e->out);
+            nl(e);
+            return;
+        }
         fputs(c_type_of(t), e->out);
         fprintf(e->out, " %.*s = ", (int)target->u.name.len, target->u.name.name);
         emit_expr(e, value);
@@ -808,7 +1166,8 @@ static void emit_assign(Emitter *e, const AstNode *s) {
     }
 
     /* Element assignment: xs[i] = v on an annotated list (bounds-checked
-     * set with Python-style negative indexing). */
+     * set with Python-style negative indexing) or d[k] = v on an annotated
+     * dict (hash put - inserts or updates, matching Python). */
     if (target && target->kind == AST_INDEX) {
         const SxlType *lt = sym_list_of(e, target->u.index.obj);
         if (lt) {
@@ -825,8 +1184,28 @@ static void emit_assign(Emitter *e, const AstNode *s) {
             nl(e);
             return;
         }
+        const SxlType *dt = sym_dict_of(e, target->u.index.obj);
+        if (dt) {
+            putind(e);
+            fprintf(e->out, "sxl_dict_%s_%s_put(",
+                    kind_suffix(dt->u.dict.key->kind),
+                    kind_suffix(dt->u.dict.val->kind));
+            emit_expr(e, target->u.index.obj);
+            fputs(", (", e->out);
+            fputs(c_type_of(dt->u.dict.key), e->out);
+            fputs(")(", e->out);
+            emit_expr(e, target->u.index.index);
+            fputs("), (", e->out);
+            fputs(c_type_of(dt->u.dict.val), e->out);
+            fputs(")(", e->out);
+            emit_expr(e, value);
+            fputs("));", e->out);
+            nl(e);
+            return;
+        }
         emit_error(e, s->loc,
-            "native mode: indexed assignment needs an annotated List[scalar]");
+            "native mode: indexed assignment needs an annotated List[scalar] "
+            "or Dict[K, V]");
         return;
     }
 
@@ -887,8 +1266,60 @@ static void emit_augassign(Emitter *e, const AstNode *s) {
             nl(e);
             return;
         }
+        /* Compound assign on a dict value: d[k] += v lowers to get + op +
+         * put. Like Python, a missing key raises (here: aborts with a
+         * clear message) rather than silently creating one. */
+        const SxlType *dt = sym_dict_of(e, target->u.index.obj);
+        if (dt) {
+            const char *binop = NULL;
+            switch (s->u.augassign.op) {
+                case BIN_ADD: binop = "+"; break;
+                case BIN_SUB: binop = "-"; break;
+                case BIN_MUL: binop = "*"; break;
+                case BIN_DIV: binop = "/"; break;
+                case BIN_MOD: binop = "%"; break;
+                case BIN_AND: binop = "&"; break;
+                case BIN_OR:  binop = "|"; break;
+                case BIN_XOR: binop = "^"; break;
+                case BIN_SHL: binop = "<<"; break;
+                case BIN_SHR: binop = ">>"; break;
+                default:
+                    emit_error(e, s->loc,
+                        "native mode: unsupported compound-assign operator on dict value");
+                    return;
+            }
+            putind(e);
+            fprintf(e->out, "sxl_dict_%s_%s_put(",
+                    kind_suffix(dt->u.dict.key->kind),
+                    kind_suffix(dt->u.dict.val->kind));
+            emit_expr(e, target->u.index.obj);
+            fputs(", (", e->out);
+            fputs(c_type_of(dt->u.dict.key), e->out);
+            fputs(")(", e->out);
+            emit_expr(e, target->u.index.index);
+            fputs("), (", e->out);
+            fputs(c_type_of(dt->u.dict.val), e->out);
+            fputs(")(", e->out);
+            fprintf(e->out, "sxl_dict_%s_%s_get(",
+                    kind_suffix(dt->u.dict.key->kind),
+                    kind_suffix(dt->u.dict.val->kind));
+            emit_expr(e, target->u.index.obj);
+            fputs(", (", e->out);
+            fputs(c_type_of(dt->u.dict.key), e->out);
+            fputs(")(", e->out);
+            emit_expr(e, target->u.index.index);
+            fputs("))", e->out);
+            fprintf(e->out, " %s ", binop);
+            fputs("(", e->out);
+            emit_expr(e, s->u.augassign.value);
+            fputs(")", e->out);
+            fputs("));", e->out);
+            nl(e);
+            return;
+        }
         emit_error(e, s->loc,
-            "native mode: compound assign on an index needs an annotated List[scalar]");
+            "native mode: compound assign on an index needs an annotated "
+            "List[scalar] or Dict[K, V]");
         return;
     }
 
@@ -961,9 +1392,10 @@ static void emit_while(Emitter *e, const AstNode *s) {
 }
 
 /* `for x in range(a, b)` lowers to a C counting loop; `for x in xs` over an
- * annotated list lowers to an index loop with a per-iteration element copy.
- * Like Python, the loop sees appends made by its own body (the bound
- * `(name)->len` is re-read every iteration). */
+ * annotated list lowers to an index loop with a per-iteration element copy
+ * (like Python, the loop sees appends made by its own body); `for k in d`
+ * over an annotated dict walks the entries array, which preserves insertion
+ * order - exactly Python's dict iteration contract. */
 static void emit_for(Emitter *e, const AstNode *s) {
     const AstNode *iter = s->u.for_stmt.iterable;
     const AstNode *tgt = s->u.for_stmt.target;
@@ -978,11 +1410,42 @@ static void emit_for(Emitter *e, const AstNode *s) {
         iter->u.call.arg_count == 2;
 
     if (!is_range) {
+        const SxlType *dt = sym_dict_of(e, iter);
+        if (dt) {
+            /* Dict iteration over keys, in insertion order. */
+            const char *ktc = c_type_of(dt->u.dict.key);
+            char it[32];
+            snprintf(it, sizeof(it), "sxl_it_%d", e->uniq++);
+            putind(e);
+            fprintf(e->out, "for (sxl_i64 %s = 0; %s < (", it, it);
+            emit_expr(e, iter);
+            fputs(")->len; ", e->out);
+            fputs(it, e->out);
+            fputs("++) {", e->out);
+            nl(e);
+            indent(e);
+            putind(e);
+            fputs(ktc, e->out);
+            fputc(' ', e->out);
+            fwrite(tgt->u.name.name, 1, tgt->u.name.len, e->out);
+            fputs(" = (", e->out);
+            fputs(ktc, e->out);
+            fputs(")(", e->out);
+            emit_expr(e, iter);
+            fprintf(e->out, ")->ents[%s].key;", it);
+            nl(e);
+            emit_block(e, s->u.for_stmt.body);
+            dedent(e);
+            putind(e);
+            fputs("}", e->out);
+            nl(e);
+            return;
+        }
         const SxlType *lt = sym_list_of(e, iter);
         if (!lt) {
             emit_error(e, s->loc,
-                "native mode: for-loops must iterate over range(start, stop) "
-                "or an annotated List[scalar] in this release");
+                "native mode: for-loops must iterate over range(start, stop), "
+                "an annotated List[scalar] or a Dict[K, V] in this release");
             return;
         }
         /* List iteration: unique index temp, element copied to the target. */
@@ -1193,6 +1656,15 @@ static void emit_preamble(Emitter *e, const char *src_file) {
         "typedef double   sxl_f64;\n"
         "typedef int      sxl_bool;\n"
         "\n"
+        "/* Container helpers (lists/dicts) are marked unused so a program that\n"
+        " * uses only some of them still compiles warning-free; the compiler\n"
+        " * drops the rest and the linker never sees them. */\n"
+        "#if defined(__GNUC__) || defined(__clang__)\n"
+        "#define SXL_MAYBE_UNUSED __attribute__((unused))\n"
+        "#else\n"
+        "#define SXL_MAYBE_UNUSED\n"
+        "#endif\n"
+        "\n"
         "/* Power helper for the ** operator. Works for both integer and float\n"
         " * operands; the result type follows C's usual arithmetic conversion.\n"
         " * Marked unused so the function does not warn when the program never\n"
@@ -1228,14 +1700,17 @@ int sxl_c_emit_program(const AstBlock *program, const char *file,
     e.func_count = 0;
     e.func_cap = 0;
     memset(e.list_used, 0, sizeof(e.list_used));
+    e.dict_pairs = NULL;
+    e.dict_count = 0;
+    e.dict_cap = 0;
     e.uniq = 0;
     sxl_type_arena_init(&e.arena);
 
     emit_preamble(&e, file);
 
-    /* Pass 0: silent scan for the List[scalar] element kinds this program
-     * uses, then emit the matching C helper blocks. These must precede the
-     * forward declarations, which mention the struct types. */
+    /* Pass 0: silent scan for the List[scalar] element kinds and Dict[K,V]
+     * pairs this program uses, then emit the matching C helper blocks. These
+     * must precede the forward declarations, which mention the struct types. */
     scan_block(&e, program);
     bool any_lists = false;
     for (int k = 0; k < 32; k++) {
@@ -1246,6 +1721,11 @@ int sxl_c_emit_program(const AstBlock *program, const char *file,
             }
             emit_list_helpers(&e, (SxlTypeKind)k);
         }
+    }
+    if (e.dict_count > 0) {
+        fputs("/* ---- dict runtime support (auto-generated per used kind pair) ---- */\n\n", out);
+        for (size_t i = 0; i < e.dict_count; i++)
+            emit_dict_helpers(&e, e.dict_pairs[i].k, e.dict_pairs[i].v);
     }
 
     /* Pass 1: forward declarations for every top-level function. This makes
@@ -1298,5 +1778,6 @@ int sxl_c_emit_program(const AstBlock *program, const char *file,
     sxl_type_arena_free(&e.arena);
     free(e.syms);
     free(e.funcs);
+    free(e.dict_pairs);
     return e.error_count;
 }
