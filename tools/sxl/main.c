@@ -17,6 +17,10 @@
 #include <sys/stat.h>
 #ifdef _WIN32
 #include <direct.h>
+#include <windows.h>
+#include <io.h>
+#else
+#include <unistd.h>
 #endif
 #include <time.h>
 
@@ -272,8 +276,143 @@ static bool looks_like_source(const char *s) {
            (n > 2 && strcmp(s + n - 2, ".x") == 0);
 }
 
+/*
+ * Is stdin an interactive terminal? On Windows we also treat the case where
+ * stdin is not redirected (a freshly opened console window from a double
+ * click) as interactive, because GetConsoleMode succeeds there even though
+ * isatty() is sometimes reported as false for the new console host.
+ */
+static bool stdin_is_tty(void) {
+#ifdef _WIN32
+    HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+    if (h && h != INVALID_HANDLE_VALUE) {
+        DWORD mode = 0;
+        if (GetConsoleMode(h, &mode)) return true;
+    }
+    return false;
+#else
+    return isatty(0);
+#endif
+}
+
+/*
+ * Keep the console window open after running an action, so the user (who
+ * launched sxl.exe by double-clicking) can read the result. We pause for
+ * input on Windows when the console will close with us; on Linux we leave
+ * the terminal alone because the user opened it themselves.
+ */
+static void keep_window_open_if_needed(void) {
+#ifdef _WIN32
+    /* If launched from Explorer (double click), the console window is owned
+     * by this process and will close the moment we exit. Detect that by
+     * checking whether the console was just created for us. */
+    HWND con = GetConsoleWindow();
+    if (con) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(con, &pid);
+        if (pid == GetCurrentProcessId()) {
+            printf("\nPress Enter to close this window...");
+            fflush(stdout);
+            int c;
+            while ((c = getchar()) != EOF && c != '\n') { /* drain */ }
+        }
+    }
+#else
+    (void)0;
+#endif
+}
+
+/*
+ * Interactive welcome menu, shown when sxl.exe is launched with no arguments
+ * from an interactive console (typically: double-clicked in Explorer).
+ *
+ * Lets a brand-new user install SXL onto the PATH, see what is installed,
+ * open a REPL or get help - without having to know the CLI. Each action runs
+ * and then the window stays open so the user can read the output.
+ */
+static int cmd_welcome(void) {
+    for (;;) {
+        printf("\n");
+        printf("=========================================================\n");
+        printf("  SXL %s - SX Lang compiler and runtime\n", SXL_VERSION_STRING);
+        printf("  Built with C17 on %s\n",
+#ifdef _WIN32
+            "Windows"
+#else
+            "Linux"
+#endif
+        );
+        printf("=========================================================\n");
+        printf("  Python-inspired syntax. Native execution.\n");
+        printf("\n");
+        printf("  1) Install SXL onto this system (add to PATH)\n");
+        printf("  2) Check what is currently installed\n");
+        printf("  3) Open an interactive REPL\n");
+        printf("  4) Create a new SXL project in this folder\n");
+        printf("  5) Show version and system info\n");
+        printf("  6) Show full help (all commands)\n");
+        printf("  7) Exit\n");
+        printf("\n");
+        printf("Enter your choice [1-7]: ");
+        fflush(stdout);
+
+        char line[64];
+        if (!fgets(line, sizeof(line), stdin)) {
+            printf("\n");
+            return SXL_EXIT_OK;
+        }
+        int choice = 0;
+        if (sscanf(line, "%d", &choice) != 1 || choice < 1 || choice > 7) {
+            printf("Please enter a number between 1 and 7.\n");
+            continue;
+        }
+
+        printf("\n");
+        char *args[2];
+        switch (choice) {
+            case 1:
+                args[0] = (char *)"--yes"; /* auto-confirm fresh install / update */
+                sxl_cmd_install(1, args);
+                break;
+            case 2:
+                args[0] = (char *)"--status";
+                sxl_cmd_install(1, args);
+                break;
+            case 3:
+                cmd_repl(0, NULL);
+                break;
+            case 4:
+                cmd_init(0, NULL);
+                break;
+            case 5:
+                print_version();
+                break;
+            case 6:
+                print_help();
+                break;
+            case 7:
+                printf("Goodbye.\n");
+                return SXL_EXIT_OK;
+        }
+        printf("\n---------------------------------------------------------\n");
+    }
+}
+
 int main(int argc, char **argv) {
-    if (argc < 2) { print_help(); return SXL_EXIT_USAGE; }
+    if (argc < 2) {
+        /* No arguments. If launched interactively (e.g. by double-clicking
+         * sxl.exe on Windows), show a friendly menu instead of printing help
+         * and closing the window before the user can read it. Script users and
+         * CI (no TTY) still get the classic help text and the usage exit
+         * code, so automation is unaffected. */
+        if (stdin_is_tty()) {
+            int rc = cmd_welcome();
+            keep_window_open_if_needed();
+            return rc;
+        }
+        print_help();
+        return SXL_EXIT_USAGE;
+    }
     const char *cmd = argv[1];
     int rest_argc = argc - 2;
     char **rest_argv = argv + 2;

@@ -4,6 +4,45 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.3.1] - 2026-12-11
+
+A usability fix for Windows users who download `sxl.exe` and run it by
+double-clicking.
+
+### Added
+
+- **Interactive welcome menu when launched with no arguments.** Double-
+  clicking `sxl.exe` in Explorer opens a console, runs the program with no
+  arguments, and - until now - the program printed its help text and exited,
+  so the window closed before the user could read anything. SXL now detects
+  that it was launched interactively (an interactive console / TTY on stdin)
+  and shows a friendly numbered menu instead:
+  ```
+  1) Install SXL onto this system (add to PATH)
+  2) Check what is currently installed
+  3) Open an interactive REPL
+  4) Create a new SXL project in this folder
+  5) Show version and system info
+  6) Show full help (all commands)
+  7) Exit
+  ```
+  After each action the menu reappears, so the window stays open and the user
+  can read the result and pick another option. Option 1 runs the installer
+  with `--yes` (auto-confirm a fresh install or update), which is what a
+  first-time Windows user almost always wants.
+- **Console-window keep-open on Windows.** When SXL itself owns the console
+  window (the double-click case), it now waits for Enter before closing, so
+  output is never lost. Console windows the user opened themselves (cmd,
+  PowerShell, Windows Terminal) are left alone.
+
+### Fixed
+
+- **No behaviour change for scripts and CI.** The menu is shown only when
+  stdin is an interactive terminal; when stdin is piped or redirected
+  (`sxl < input`, `echo ... | sxl`, `sxl > log.txt`) the classic help text and
+  usage exit code are preserved, so automation keeps working exactly as
+  before.
+
 ## [1.3.0] - 2026-12-08
 
 A release focused on making SXL feel installed like Python: the new
