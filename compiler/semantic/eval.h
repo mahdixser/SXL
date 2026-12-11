@@ -68,6 +68,9 @@ typedef struct SxlValue SxlValue;
  * instances/modules all live behind one of these. */
 struct SxlObject {
     int refcount;
+    /* IR fast path (Phase 1): when this function's body lowered to typed
+     * register IR, calls come through the VM instead of the tree-walker. */
+    void *ir_func;
     /* Only one of these is active depending on what the object holds. */
     char  *str; size_t str_len;
     SxlValue *list; size_t list_count, list_cap;

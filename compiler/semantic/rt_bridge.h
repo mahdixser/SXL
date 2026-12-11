@@ -1,0 +1,49 @@
+/*
+ * SXL - runtime bridge between the IR VM and the tree-walking evaluator.
+ *
+ * The VM reuses the evaluator's value constructors, refcounting, scope
+ * machinery and dynamic-call machinery instead of duplicating them. These
+ * functions are implemented in eval.c (where the statics live) and declared
+ * here for ir/vm.c and ir/ir_build.c.
+ */
+#ifndef SXL_RT_BRIDGE_H
+#define SXL_RT_BRIDGE_H
+
+#include "eval.h"
+
+/* Builtin calling convention (shared with compiler/ir/ir.h). */
+typedef SxlValue (*SxlBuiltinFn)(SxlEnv *env, SxlValue *args, int n_args,
+                                 SxlValue *kwargs, int n_kwargs, bool *ok);
+
+/* value constructors (owned results) */
+SxlValue sxl_rt_make_string(const char *s, size_t n);
+SxlValue sxl_rt_make_list(void);
+SxlValue sxl_rt_make_dict(void);
+
+/* refcounting */
+SxlValue sxl_rt_retain(SxlValue v);
+void     sxl_rt_release(SxlValue v);
+
+/* lists */
+void sxl_rt_list_push(SxlValue list, SxlValue item);          /* retains */
+void sxl_rt_list_set(SxlValue list, sxl_i64 idx, SxlValue v); /* bounds-checked; retains, releases old */
+
+/* globals */
+bool sxl_rt_global_get(SxlScope *globals, const char *name, SxlValue *out); /* borrowed */
+void sxl_rt_global_set(SxlScope *globals, const char *name, SxlValue v);    /* retains */
+
+/* dynamic semantics, shared with the evaluator */
+SxlValue sxl_rt_arith(int op, SxlValue a, SxlValue b, SxlLoc loc, bool *ok);
+bool     sxl_rt_equals(SxlValue a, SxlValue b);
+int      sxl_rt_cmp(SxlValue a, SxlValue b, bool *ok);  /* -1/0/1; CmpOpKind applied by caller */
+SxlValue sxl_rt_index(SxlValue obj, SxlValue idx, SxlLoc loc, bool *ok);
+void     sxl_rt_set_index(SxlValue obj, SxlValue idx, SxlValue v, SxlLoc loc, bool *ok);
+SxlValue sxl_rt_call_value(SxlScope *globals, SxlValue callee,
+                           SxlValue *args, int n_args, SxlLoc loc, bool *ok);
+SxlValue sxl_rt_len(SxlValue v, SxlLoc loc, bool *ok);
+SxlValue sxl_rt_unary(int op, SxlValue v, SxlLoc loc, bool *ok);
+bool     sxl_rt_truthy(SxlValue v);
+SxlBuiltinFn sxl_rt_builtin_lookup(const char *name);   /* NULL when not a builtin */
+void     sxl_rt_error(SxlLoc loc, const char *fmt, ...);
+
+#endif /* SXL_RT_BRIDGE_H */

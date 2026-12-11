@@ -1,0 +1,47 @@
+# Tokenize benchmark - worker functions are IR-compiled (typed slots);
+# the thin main() stays on the dynamic path for the one .join() call.
+def build_parts(count: i64):
+    words = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta",
+             "theta", "iota", "kappa", "lambda", "mu", "nu", "xi",
+             "omicron", "pi", "rho", "sigma", "tau", "upsilon"]
+    parts = []
+    state: i64 = 123456789
+    for i in range(0, count):
+        state = (state * 1103515245 + 12345) % 2147483648
+        parts.append(words[state % 20])
+    return parts
+
+def scan_text(text):
+    n_tokens: i64 = 0
+    total_chars: i64 = 0
+    longest: i64 = 0
+    cur: i64 = 0
+    m = len(text)
+    for i in range(0, m):
+        ch = text[i]
+        if ch == " ":
+            if cur > 0:
+                n_tokens = n_tokens + 1
+                total_chars = total_chars + cur
+                if cur > longest:
+                    longest = cur
+                cur = 0
+        else:
+            cur = cur + 1
+    if cur > 0:
+        n_tokens = n_tokens + 1
+        total_chars = total_chars + cur
+        if cur > longest:
+            longest = cur
+    res = [n_tokens, total_chars, longest]
+    return res
+
+def main():
+    parts = build_parts(300000)
+    text = " ".join(parts)
+    res = scan_text(text)
+    print(res[0])
+    print(res[1])
+    print(res[2])
+
+main()

@@ -13,6 +13,7 @@
 #include "install.h"
 #include "typecheck.h"
 #include "c_emit.h"
+#include "ir.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -160,6 +161,9 @@ static int cmd_run(int argc, char **argv) {
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--verbose") == 0) verbose = true;
         else if (strcmp(argv[i], "--strict-types") == 0) strict_types = true;
+        else if (strcmp(argv[i], "--no-vm") == 0) sxl_vm_enabled = 0;
+        else if (strcmp(argv[i], "--ir-stats") == 0) sxl_ir_stats = 1;
+        else if (strcmp(argv[i], "--ir-dump") == 0) sxl_ir_dump_flag = 1;
         else if (argv[i][0] == '-' && argv[i][1] == '-') {}
         else if (!file) file = argv[i];
     }

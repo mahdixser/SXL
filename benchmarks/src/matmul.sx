@@ -1,0 +1,35 @@
+# 512x512 int64 matrix multiply. Rows are typed List[i64] slots so the
+# inner loops run on unboxed registers in the VM.
+def main():
+    n: i64 = 512
+    a = []
+    b = []
+    for i in range(0, n):
+        ra: List[i64] = []
+        rb: List[i64] = []
+        for j in range(0, n):
+            ra.append((i * 7 + j * 13) % 1000 - 500)
+            rb.append((i * 11 + j * 3) % 1000 - 500)
+        a.append(ra)
+        b.append(rb)
+    c = []
+    for i in range(0, n):
+        ai: List[i64] = a[i]
+        rc: List[i64] = []
+        for j in range(0, n):
+            s: i64 = 0
+            for k in range(0, n):
+                bk: List[i64] = b[k]
+                s = s + ai[k] * bk[j]
+            rc.append(s)
+        c.append(rc)
+    total: i64 = 0
+    for i in range(0, n):
+        ci: List[i64] = c[i]
+        for j in range(0, n):
+            total = total + ci[j]
+    c0r: List[i64] = c[0]
+    print(c0r[0])
+    print(total)
+
+main()

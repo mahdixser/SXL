@@ -22,6 +22,10 @@
  */
 #include "eval.h"
 #include "lexer.h"
+#include "rt_bridge.h"
+
+static SxlScope *g_rt_globals = NULL;
+#include "../ir/ir.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1313,7 +1317,7 @@ static SxlValue eval_node(AstNode *n, SxlEnv *env, bool *ok) {
                     if (i < 0 || (size_t)i >= obj.u.obj->list_count) {
                         set_error(n->loc, "List index out of range: %lld", (long long)idx.u.i);
                         *ok = false;
-                    } else out = obj.u.obj->list[i];
+                    } else out = value_retain(obj.u.obj->list[i]);  /* borrowed from the list; caller owns the result */
                 }
             } else if (obj.kind == VAL_STRING) {
                 if (idx.kind != VAL_INT) { set_error(n->loc, "String index must be int"); *ok = false; }
@@ -1331,6 +1335,8 @@ static SxlValue eval_node(AstNode *n, SxlEnv *env, bool *ok) {
                 if (!dict_get(obj, idx, &out)) {
                     set_error(n->loc, "Key not found in dict");
                     *ok = false;
+                } else {
+                    out = value_retain(out);  /* borrowed from dict; caller owns the result */
                 }
             } else {
                 set_error(n->loc, "Cannot index this value");
@@ -2402,6 +2408,16 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
         result = fn.u.obj->builtin(env, argvals ? argvals : NULL, n_args, NULL, 0, &bok);
         if (!bok) { *ok = false; }
     } else if (fn.kind == VAL_FUNC) {
+        /* Phase 1 fast path: IR-compiled functions run on the register VM.
+         * Bound methods, kwargs and default parameters keep the dynamic
+         * path - the IR only lowers plain positional calls. */
+        if (fn.u.obj->ir_func && !has_self && n_kwargs == 0) {
+            bool vok = true;
+            SxlValue vr = sxl_vm_call(fn.u.obj->ir_func, argvals, n_args,
+                                      env->globals, loc, &vok);
+            if (!vok) *ok = false;
+            return vr;
+        }
         AstNode *fnode = fn.u.obj->func_node;
         SxlEnv *callenv = env_new(env->globals);
         callenv->locals = scope_new(fn.u.obj->closure ? fn.u.obj->closure->locals : NULL);
@@ -2631,6 +2647,9 @@ static Flow eval_block(AstBlock *b, SxlEnv *env, bool *ok) {
                 fv.kind = VAL_FUNC;
                 SxlObject *o = obj_new(VAL_FUNC);
                 o->func_node = s;
+                /* Phase 1: try to lower this function to typed register IR.
+                 * NULL means the body needs the full dynamic evaluator. */
+                o->ir_func = sxl_ir_build_func(s);
                 /* Capture the defining scope chain by sharing it. Scopes
                  * are reference-counted, so the chain stays alive even when
                  * the defining call frame has returned. This gives closures
@@ -2821,6 +2840,10 @@ int sxl_eval_program(AstBlock *program, const char *file, SxlEvalResult *err) {
 
     SxlScope *globals = scope_new(NULL);
     register_builtins(globals);
+    g_rt_globals = globals;
+    sxl_vm_registry_reset();
+    sxl_vm_stats_reset();
+    sxl_ir_program_scan(program);   /* record annotated return kinds */
     SxlEnv *env = env_new(globals);
     env->locals = globals;
 
@@ -2842,7 +2865,264 @@ int sxl_eval_program(AstBlock *program, const char *file, SxlEvalResult *err) {
 
     env_free(env);
     /* globals freed by env_free because env->locals == globals */
+    if (sxl_ir_stats) sxl_vm_stats_report();
     free(g_err.msg);
     g_err.msg = NULL;
     return exit_code;
+}
+
+/* ============================================================
+ * Runtime bridge: IR VM <-> evaluator (see rt_bridge.h).
+ * Implemented here because the value constructors, refcounting
+ * and call machinery are static to this file.
+ * ============================================================ */
+
+SxlValue sxl_rt_make_string(const char *s, size_t n) { return make_string(s, n); }
+SxlValue sxl_rt_make_list(void)  { return make_list(); }
+SxlValue sxl_rt_make_dict(void)  { return make_dict(); }
+SxlValue sxl_rt_retain(SxlValue v) { return value_retain(v); }
+void     sxl_rt_release(SxlValue v) { value_release(v); }
+
+void sxl_rt_list_push(SxlValue list, SxlValue item) { list_push(list, item); }
+
+void sxl_rt_list_set(SxlValue list, sxl_i64 idx, SxlValue v) {
+    SxlObject *o = list.u.obj;
+    o->list[idx] = value_retain(v);
+}
+
+bool sxl_rt_global_get(SxlScope *globals, const char *name, SxlValue *out) {
+    return scope_get(globals ? globals : g_rt_globals, name, out);
+}
+void sxl_rt_global_set(SxlScope *globals, const char *name, SxlValue v) {
+    scope_set(globals ? globals : g_rt_globals, name, v);
+}
+
+SxlValue sxl_rt_arith(int op, SxlValue a, SxlValue b, SxlLoc loc, bool *ok) {
+    return arith((BinOpKind)op, a, b, loc, ok);
+}
+
+bool sxl_rt_equals(SxlValue a, SxlValue b) {
+    bool eq = false;
+    if (!value_equals(a, b, &eq)) return false;
+    return eq;
+}
+
+int sxl_rt_cmp(SxlValue a, SxlValue b, bool *ok) { return value_cmp(a, b, ok); }
+
+bool sxl_rt_truthy(SxlValue v) { return is_truthy(v); }
+
+SxlValue sxl_rt_len(SxlValue v, SxlLoc loc, bool *ok) {
+    (void)loc;
+    *ok = true;
+    switch (v.kind) {
+        case VAL_STRING: return make_int((sxl_i64)v.u.obj->str_len);
+        case VAL_LIST: case VAL_TUPLE: case VAL_SET:
+            return make_int((sxl_i64)v.u.obj->list_count);
+        case VAL_DICT: return make_int((sxl_i64)v.u.obj->key_count);
+        default:
+            *ok = false;
+            return make_none();
+    }
+}
+
+SxlValue sxl_rt_unary(int op, SxlValue v, SxlLoc loc, bool *ok) {
+    (void)loc;
+    *ok = true;
+    switch ((UnaryOpKind)op) {
+        case UN_NEG:
+            if (v.kind == VAL_INT) return make_int(-v.u.i);
+            if (v.kind == VAL_FLOAT) return make_float(-v.u.f);
+            if (v.kind == VAL_BOOL) return make_int(-(sxl_i64)v.u.b);
+            *ok = false; return make_none();
+        case UN_POS: return value_retain(v);
+        case UN_NOT: return make_bool(!is_truthy(v));
+        case UN_BITNOT:
+            if (v.kind == VAL_INT) return make_int(~v.u.i);
+            if (v.kind == VAL_BOOL) return make_int(~(sxl_i64)v.u.b);
+            *ok = false; return make_none();
+    }
+    *ok = false;
+    return make_none();
+}
+
+/* Dynamic indexing: lists/tuples (negative index allowed), strings
+ * (1-char result), dicts (key lookup). Mirrors the AST_INDEX evaluator. */
+SxlValue sxl_rt_index(SxlValue obj, SxlValue idx, SxlLoc loc, bool *ok) {
+    *ok = true;
+    if ((obj.kind == VAL_LIST || obj.kind == VAL_TUPLE) && idx.kind == VAL_INT) {
+        sxl_i64 i = idx.u.i;
+        if (i < 0) i += (sxl_i64)obj.u.obj->list_count;
+        if (i < 0 || (size_t)i >= obj.u.obj->list_count) {
+            sxl_rt_error(loc, "List index out of range: %lld", (long long)idx.u.i);
+            *ok = false;
+            return make_none();
+        }
+        return value_retain(obj.u.obj->list[i]);
+    }
+    if (obj.kind == VAL_STRING && idx.kind == VAL_INT) {
+        sxl_i64 i = idx.u.i;
+        if (i < 0) i += (sxl_i64)obj.u.obj->str_len;
+        if (i < 0 || (size_t)i >= obj.u.obj->str_len) {
+            sxl_rt_error(loc, "String index out of range");
+            *ok = false;
+            return make_none();
+        }
+        char buf[2] = {obj.u.obj->str[i], 0};
+        return make_string(buf, 1);
+    }
+    if (obj.kind == VAL_DICT) {
+        SxlValue out;
+        if (!dict_get(obj, idx, &out)) {
+            sxl_rt_error(loc, "Key not found in dict");
+            *ok = false;
+            return make_none();
+        }
+        return value_retain(out);
+    }
+    sxl_rt_error(loc, "Cannot index this value");
+    *ok = false;
+    return make_none();
+}
+
+void sxl_rt_set_index(SxlValue obj, SxlValue idx, SxlValue v, SxlLoc loc, bool *ok) {
+    *ok = true;
+    if ((obj.kind == VAL_LIST) && idx.kind == VAL_INT) {
+        sxl_i64 i = idx.u.i;
+        if (i < 0) i += (sxl_i64)obj.u.obj->list_count;
+        if (i < 0 || (size_t)i >= obj.u.obj->list_count) {
+            sxl_rt_error(loc, "List index out of range: %lld", (long long)idx.u.i);
+            *ok = false;
+            return;
+        }
+        sxl_rt_list_set(obj, i, v);
+        return;
+    }
+    if (obj.kind == VAL_DICT) {
+        dict_set(obj, idx, v);
+        return;
+    }
+    sxl_rt_error(loc, "Cannot assign into this value");
+    *ok = false;
+}
+
+void sxl_rt_error(SxlLoc loc, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    char buf[512];
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    set_error(loc, "%s", buf);
+}
+
+/* Dynamic call with pre-evaluated positional arguments: builtins, user
+ * functions, class instantiation, bound methods. This is the VM's fallback
+ * for anything it cannot lower - semantics mirror the tree-walker. */
+SxlValue sxl_rt_call_value(SxlScope *globals, SxlValue fn,
+                           SxlValue *args, int n_args, SxlLoc loc, bool *ok) {
+    *ok = true;
+    if (fn.kind == VAL_BUILTIN) {
+        static SxlEnv *benv;
+        if (!benv) {
+            benv = env_new(g_rt_globals);
+            benv->locals = g_rt_globals;
+        }
+        bool bok = true;
+        SxlValue r = fn.u.obj->builtin(benv, args, n_args, NULL, 0, &bok);
+        if (!bok) *ok = false;
+        return r;
+    }
+    if (fn.kind == VAL_FUNC) {
+        /* IR-compiled callee: run it on the VM (default args re-routed
+         * through the tree-walker below). */
+        if (fn.u.obj->ir_func) {
+            AstNode *fnode2 = fn.u.obj->func_node;
+            bool has_defaults = false;
+            for (size_t i = 0; i < fnode2->u.func.param_count; i++)
+                if (fnode2->u.func.defaults[i]) has_defaults = true;
+            if (!has_defaults && n_args == (int)fnode2->u.func.param_count) {
+                return sxl_vm_call(fn.u.obj->ir_func, args, n_args, globals, loc, ok);
+            }
+        }
+        AstNode *fnode = fn.u.obj->func_node;
+        SxlEnv *callenv = env_new(globals);
+        callenv->locals = scope_new(fn.u.obj->closure ? fn.u.obj->closure->locals : NULL);
+        for (size_t i = 0; i < fnode->u.func.param_count; i++) {
+            const char *pname = fnode->u.func.params[i];
+            if ((int)i < n_args) {
+                scope_set(callenv->locals, pname, args[i]);
+            } else if (fnode->u.func.defaults[i]) {
+                bool defok;
+                SxlValue dv = eval_node(fnode->u.func.defaults[i],
+                                        fn.u.obj->closure ? fn.u.obj->closure : callenv, &defok);
+                if (!defok) *ok = false;
+                scope_set(callenv->locals, pname, dv);
+                value_release(dv);
+            } else {
+                sxl_rt_error(loc, "Missing argument '%s' to function", pname);
+                *ok = false;
+                env_free(callenv);
+                return make_none();
+            }
+        }
+        if (*ok) {
+            bool bkok;
+            Flow fl = eval_block(fnode->u.func.body, callenv, &bkok);
+            if (!bkok) *ok = false;
+            SxlValue result;
+            if (fl.kind == FLOW_RETURN) {
+                result = value_retain(fl.value);
+            } else {
+                result = make_none();
+            }
+            env_free(callenv);
+            return result;
+        }
+        env_free(callenv);
+        return make_none();
+    }
+    if (fn.kind == VAL_CLASS) {
+        /* instantiation (positional args into __init__) */
+        SxlObject *o = obj_new(VAL_INSTANCE);
+        o->cls = malloc(sizeof(SxlValue));
+        o->cls[0] = value_retain(fn);
+        o->attrs = env_new(globals);
+        o->attrs->locals = scope_new(NULL);
+        SxlValue inst = {0};
+        inst.kind = VAL_INSTANCE;
+        inst.u.obj = o;
+        SxlValue init;
+        if (scope_get(fn.u.obj->class_env->locals, "__init__", &init)) {
+            if (init.kind == VAL_FUNC) {
+                bool iok = true;
+                SxlValue self_arg[64];
+                int na = n_args < 63 ? n_args : 63;
+                self_arg[0] = inst;
+                for (int i = 0; i < na; i++) self_arg[i + 1] = args[i];
+                SxlValue r = sxl_rt_call_value(globals, init, self_arg, na + 1, loc, &iok);
+                value_release(r);
+                if (!iok) *ok = false;
+            }
+            value_release(init);
+        }
+        return inst;
+    }
+    if (fn.kind == VAL_BOUND) {
+        /* method value: receiver + function */
+        SxlValue merged[64];
+        int na = n_args < 63 ? n_args : 63;
+        merged[0] = fn.u.obj->receiver;
+        for (int i = 0; i < na; i++) merged[i + 1] = args[i];
+        return sxl_rt_call_value(globals, fn.u.obj->method, merged, na + 1, loc, ok);
+    }
+    sxl_rt_error(loc, "Value is not callable");
+    *ok = false;
+    return make_none();
+}
+
+SxlBuiltinFn sxl_rt_builtin_lookup(const char *name) {
+    SxlValue v;
+    if (!g_rt_globals) return NULL;
+    if (!scope_get(g_rt_globals, name, &v)) return NULL;
+    if (v.kind != VAL_BUILTIN) return NULL;
+    return v.u.obj->builtin;
 }

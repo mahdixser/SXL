@@ -1,0 +1,23 @@
+# Binary tree benchmark - allocation + recursion heavy. Nodes are
+# two-element lists; check() is IR-compiled with a typed return.
+def make(d: i64):
+    if d == 0:
+        return 0
+    left = make(d - 1)
+    right = make(d - 1)
+    return [left, right]
+
+def check(t) -> i64:
+    if t == 0:
+        return 1
+    return 1 + check(t[0]) + check(t[1])
+
+def main():
+    t1 = make(16)
+    c1 = check(t1)
+    t2 = make(16)
+    c2 = check(t2)
+    print(c1)
+    print(c2)
+
+main()

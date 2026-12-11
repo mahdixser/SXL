@@ -6,7 +6,7 @@
 # `network` module, which is part of libc on Linux and ws2_32 on Windows.
 
 CC      ?= gcc
-CFLAGS  ?= -std=c17 -D_GNU_SOURCE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-but-set-variable -Wno-unused-result -Icompiler -Icompiler/lexer -Icompiler/ast -Icompiler/parser -Icompiler/semantic -Icompiler/codegen -Itools/sxl
+CFLAGS  ?= -std=c17 -D_GNU_SOURCE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-but-set-variable -Wno-unused-result -Icompiler -Icompiler/lexer -Icompiler/ast -Icompiler/parser -Icompiler/semantic -Icompiler/codegen -Icompiler/ir -Itools/sxl
 LDFLAGS ?=
 LDLIBS  ?= -lm
 
@@ -42,6 +42,8 @@ SRC = \
     compiler/semantic/typecheck.c \
     compiler/codegen/c_emit.c \
     compiler/semantic/eval.c \
+    compiler/ir/ir_build.c \
+    compiler/ir/vm.c \
     tools/sxl/install.c \
     tools/sxl/main.c
 
