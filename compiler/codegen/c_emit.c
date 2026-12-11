@@ -1675,7 +1675,7 @@ static void emit_preamble(Emitter *e, const char *src_file) {
         "static sxl_f64 sxl_pow_d(sxl_f64 b, sxl_f64 e) { return pow(b, e); }\n"
         "#define sxl_pow(b, e) sxl_pow_d((sxl_f64)(b), (sxl_f64)(e))\n"
         "\n",
-        "1.5.0-dev", src_file);
+        SXL_VERSION_STRING, src_file);
 }
 
 /* ---- public entry ---- */
