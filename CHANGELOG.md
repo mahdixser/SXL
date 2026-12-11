@@ -56,6 +56,35 @@ Anything outside this subset falls back to a clean compile error pointing at
 the offending line - never silent miscompilation. The full dynamic language
 still runs unchanged via `sxl run`.
 
+### Phase 2: List[T] lowered to native (added within this same release)
+
+The native AOT path now lowers `List[T]` with a scalar T - the first
+compound type. This is what makes native mode useful for real numeric
+kernels, not just pure scalar arithmetic:
+
+- `compiler/codegen/c_emit.c` grew a per-kind list runtime: for each scalar
+  element kind the program actually uses, a silent pre-scan marks the kind
+  and the emitter writes a `sxl_list_<kind>` C struct plus
+  new/push/get/set/len helpers before first use.
+
+- Lowered operations: bindings from literals (`xs: List[i64] = [1, 2, 3]`),
+  Python-style aliases (`ys = xs` shares the same list), factory calls
+  (`xs: List[i64] = make_range(n)` via a function return-type table),
+  element read/write with Python-style negative indexing, compound assign
+  on elements (`xs[i] += v`), `append()`/`push()`, `len()`, for-in
+  iteration over lists, lists as function parameters and return values.
+
+- **Memory safety**: element access is bounds-checked. An out-of-range
+  index aborts with a clear message
+  (`SXL runtime: list index 5 out of bounds (length 3)`) instead of
+  corrupting memory - native SXL is safe where the equivalent hand-written
+  C would not be. This is a deliberate advantage over C, aligned with the
+  Rust-like goal.
+
+- Memory model of this cut: list structs are malloc'd and freed at process
+  exit (deliberately leaked, documented in the generated C). Keeps the
+  lowering simple and semantics Python-like; refcounting is future work.
+
 ### Benchmarks (this machine, cc -O2 vs the tree-walking interpreter)
 
   | benchmark            | interpreter | native  | speedup |
@@ -63,6 +92,7 @@ still runs unchanged via `sxl run`.
   | fib(35) recursive   |    8,193 ms |   14 ms |   ~585x |
   | fib(40) recursive   |   ~100 s*   |  134 ms |   ~750x |
   | sum of squares 0..10M |     621 ms |    3 ms |   ~200x |
+  | sieve of primes < 2M (List[bool]) |    757 ms |   21 ms |   ~36x |
 
   *interpreter time for fib(40) extrapolated; the interpreter cannot
   complete it in a useful timeframe.
@@ -72,9 +102,8 @@ not approximation.
 
 ### What this does NOT do yet (roadmap)
 
-  - Compound types (List/Dict/Tuple/Array values) are not lowered yet; they
-    run on the dynamic interpreter. Adding them means emitting C structs and
-    reference-counting helpers - a self-contained follow-up.
+  - Dict/Tuple/Set/Array values are not lowered yet; they run on the
+    dynamic interpreter. List[T] (scalar element) IS lowered - see above.
   - No string operations beyond printing literals.
   - No classes/instances, comprehensions, try/except, imports, async.
   - No borrow-checking/ownership yet (Phase 5).

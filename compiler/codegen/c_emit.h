@@ -26,20 +26,31 @@
  *   - variable declarations with annotation (`x: i32 = 100`)
  *   - plain and compound assignment (a += b, a -= b, ...)
  *   - if / elif / else, while, for-in over an integer range `range(a, b)`
+ *     or over an annotated list (`for x in xs`)
  *   - function definitions with typed params and return annotation
  *   - function calls (recursion supported)
  *   - return / break / continue / pass
  *   - print() for scalars (bool, integers, floats, strings)
  *
- * Out of scope for this cut (falls back to a clear compile error, not silent
- * miscompilation): classes/instances, lists/dicts/tuples/sets as values,
- * string operations beyond printing, comprehensions, try/except, imports,
- * async. These run on the existing dynamic evaluator; native mode is for the
- * performance-critical numeric/control-flow kernel.
+ * Compound types (Phase 2 of the roadmap): List[T] with a scalar T is
+ * lowered to a growable C struct with bounds-checked access:
+ *   - bindings from literals (`xs: List[i64] = [1, 2, 3]`), aliases
+ *     (`ys = xs`, Python-style shared reference), or factory calls
+ *   - element read/write with Python-style negative indexing; an out-of
+ *     range index aborts with a clear message instead of corrupting
+ *     memory - native SXL is memory-safe where the equivalent C is not
+ *   - append/push, len(), for-in iteration, compound assignment on
+ *     elements (`xs[i] += v`)
  *
- * The emitted C is standalone and portable: it depends only on <stdio.h> and
- * the fixed-width typedefs, both available everywhere. It compiles cleanly
- * with -Wall -Wextra -O2.
+ * Out of scope for this cut (falls back to a clear compile error, not silent
+ * miscompilation): classes/instances, Dict/Tuple/Set values, string
+ * operations beyond printing and len(), comprehensions, try/except,
+ * imports, async. These run on the existing dynamic evaluator; native mode
+ * is for the performance-critical numeric/control-flow kernel.
+ *
+ * The emitted C is standalone and portable: it depends only on <stdio.h>,
+ * <stdint.h>, <stdlib.h>, <string.h> and <math.h>, all available everywhere.
+ * It compiles cleanly with -Wall -Wextra -O2.
  */
 #ifndef SXL_C_EMIT_H
 #define SXL_C_EMIT_H
