@@ -23,8 +23,13 @@ int sxl_ir_stats   = 0;
 int sxl_ir_dump_flag = 0;
 
 /* ---- function registry (per program run) ---- */
-static IrFunc **g_funcs;
-static int      g_fn_count, g_fn_cap;
+/* The registry is shared with the Phase-2 inliner (opt.c). */
+IrFunc **g_ir_registry = NULL;
+int      g_ir_registry_n = 0;
+static int g_ir_registry_cap;
+#define g_funcs      g_ir_registry
+#define g_fn_count   g_ir_registry_n
+#define g_fn_cap     g_ir_registry_cap
 
 void sxl_vm_registry_reset(void) { g_fn_count = 0; }
 void sxl_vm_registry_add(IrFunc *fn) {

@@ -472,3 +472,44 @@ core use cases.
 - `network.get` supports `http://` only; HTTPS is roadmap.
 - `crypto.random_bytes` uses a non-cryptographic PRNG.
 - `try`/`except` catches all errors; typed exception matching is roadmap.
+
+## [1.6.0-dev] - 2026-12-11 (unreleased)
+
+### Phase 0 - measurement first
+
+- `benchmarks/`: five workloads (fib, loop_sum, matmul, tokenize, bintree)
+  with identical algorithms in SXL/C/Rust/Python, wall-clock + peak RSS +
+  binary size, CSV + markdown reporting, cross-language checksums.
+- Baseline committed before any optimization work.
+- Fixed a real heap-corruption bug the harness exposed: list/dict index
+  reads returned borrowed references while callers released them
+  (use-after-free, premature frees). Both paths now retain.
+
+### Phase 1 - typed register IR + bytecode VM
+
+- `compiler/ir/`: register IR, HM-lite type inference, register VM.
+  Unboxed i64/f64 registers; typed `List[i64]` element access; frame pool
+  (zero steady-state mallocs); build-time callee resolution with registry
+  patching; literal registers initialized from a prologue table.
+- Transparent bail-out: functions using unsupported constructs run on the
+  tree-walking evaluator unchanged. All existing tests pass unmodified.
+- New flags: `--no-vm`, `--opt=N`, `--ir-stats`, `--ir-dump`.
+- Speedups vs the tree-walker: fib 5.9x, loop_sum 2.7x, matmul 2.5x,
+  tokenize 2.8x, bintree 2.0x. Beats CPython on loop_sum (5.6x), matmul
+  (2.2x), tokenize (1.1x); parity on fib. fib peak RSS 925 MB -> 12.6 MB.
+
+### Phase 2 - IR optimization passes
+
+- `compiler/ir/opt.c`: constant folding (prologue constants only), DCE
+  (file-aware global register ids), CSE in straight-line regions,
+  strength reduction (x * 2^k -> x << k), inlining of small straight-line
+  functions with i64 params. Toggleable via `--opt=0..3`, default 3.
+- LICM: intentionally not implemented as a general pass (see opt.c) -
+  the prologue literal table covers the dominant case.
+
+### Not yet done (honest list)
+
+- Phase 3 (LLVM/Cranelift backend, JIT): not started - decision doc pending.
+- Phase 4 (ownership/borrow checker, arena primitives, native refcounting):
+  not started in this iteration.
+- Phases 5-7 (concurrency, ADTs/traits, package manager, LSP): not started.

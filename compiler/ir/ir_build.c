@@ -948,6 +948,7 @@ IrFunc *sxl_ir_build_func(AstNode *func_node) {
         b.fn->const_i_regs[i] = b.ic[i].r;
     }
     sxl_type_arena_free(&b.types);
+    sxl_ir_opt(b.fn);
     sxl_vm_registry_add(b.fn);
     return b.fn;
 

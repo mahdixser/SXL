@@ -162,6 +162,10 @@ IrFunc *sxl_ir_build_func(AstNode *func_node);
  * building any function). */
 void sxl_ir_program_scan(AstBlock *prog);
 
+/* ---- Phase 2 optimization (opt.c) ---- */
+void sxl_ir_opt(IrFunc *fn);
+extern int sxl_opt_level;           /* --opt=N, default 3 */
+
 /* ---- VM API (vm.c) ----
  * Call an IrFunc with boxed arguments; returns a boxed, owned result. */
 SxlValue sxl_vm_call(IrFunc *fn, SxlValue *args, int n_args,

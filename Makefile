@@ -43,6 +43,7 @@ SRC = \
     compiler/codegen/c_emit.c \
     compiler/semantic/eval.c \
     compiler/ir/ir_build.c \
+    compiler/ir/opt.c \
     compiler/ir/vm.c \
     tools/sxl/install.c \
     tools/sxl/main.c
