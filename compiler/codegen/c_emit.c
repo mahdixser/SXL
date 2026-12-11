@@ -1449,7 +1449,6 @@ static void emit_for(Emitter *e, const AstNode *s) {
             return;
         }
         /* List iteration: unique index temp, element copied to the target. */
-        const char *sfx = kind_suffix(lt->u.list.elem->kind);
         char it[32];
         snprintf(it, sizeof(it), "sxl_it_%d", e->uniq++);
         putind(e);
