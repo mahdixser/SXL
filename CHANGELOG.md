@@ -4,7 +4,7 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
-## [1.5.0-dev] - 2026-12-11 (unreleased)
+## [1.5.0] - 2026-12-11
 
 Phase 4 of the roadmap landed: **ahead-of-time compilation to a native
 executable**. A typed subset of SXL is now lowered directly to C and handed
@@ -135,14 +135,14 @@ not approximation.
   - No classes/instances, comprehensions, try/except, imports, async.
   - No borrow-checking/ownership yet (Phase 5).
 
-## [1.4.0-dev] - 2026-12-11 (unreleased)
+### Phase 1: static type system (shipped in this same release)
 
 The first phase of the long road toward a native, CPU-close language:
 **static typing**. This is the foundation every later capability (native
 codegen, stack allocation, SIMD, FFI) depends on - you cannot emit `add eax`
 unless you know both operands are integers.
 
-### Added
+#### Added
 
 - **`SxlType` lattice** (`compiler/semantic/type.{h,c}`): a compile-time type
   representation covering fixed-width integers (i8..i64, u8..u64), floats
@@ -181,11 +181,11 @@ unless you know both operands are integers.
   `AST_ANNOTATED_NAME` node is now produced by the parser and consumed by
   the checker (previously declared but never built).
 
-### What this does NOT do yet (roadmap)
+#### What this does NOT do yet (roadmap)
 
 This is the **first** phase of a multi-phase effort to bring SXL to
 Rust-level performance and CPU closeness. Deliberately out of scope for
-1.4.0-dev:
+this phase:
 
 - **No native codegen yet.** Programs still run on the tree-walking
   interpreter. The type system is the *prerequisite* for native codegen, not
