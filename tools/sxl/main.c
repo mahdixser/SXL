@@ -12,6 +12,7 @@
 #include "eval.h"
 #include "install.h"
 #include "typecheck.h"
+#include "c_emit.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -238,14 +239,134 @@ static int cmd_init(int argc, char **argv) {
     return SXL_EXIT_OK;
 }
 
+/* Error sink for the C emitter: prints one diagnostic per emission error
+ * (e.g. an unsupported node), in the same format as the other SXL errors. */
+static void c_emit_error_sink(const char *file, int line, const char *msg, void *ud) {
+    (void)ud;
+    SxlLoc loc = {0};
+    loc.line = line;
+    print_error("Native Codegen Error", file, loc, msg);
+}
+
+/* Detect a usable system C compiler. Returns the compiler string (cc, gcc,
+ * clang, or tcc) in a static buffer, or NULL if none is found. We try them
+ * in order of preference; tcc last because it is the least common. */
+static const char *find_c_compiler(void) {
+    static char buf[16];
+    const char *cands[] = {"cc", "gcc", "clang", "tcc", NULL};
+    for (int i = 0; cands[i]; i++) {
+        char cmd[64];
+        snprintf(cmd, sizeof(cmd), "%s --version >/dev/null 2>&1", cands[i]);
+        if (system(cmd) == 0) {
+            strncpy(buf, cands[i], sizeof(buf) - 1);
+            buf[sizeof(buf) - 1] = 0;
+            return buf;
+        }
+    }
+    return NULL;
+}
+
 static int cmd_build(int argc, char **argv) {
     const char *file = NULL;
+    const char *out_name = NULL;     /* -o <exe> */
+    bool emit_c_only = false;        /* --emit-c: print the generated C and stop */
+    bool keep_c = false;             /* --keep-c: don't delete the temp .c file */
+    bool verbose = false;
     for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) { out_name = argv[++i]; continue; }
+        if (strcmp(argv[i], "--emit-c") == 0) { emit_c_only = true; continue; }
+        if (strcmp(argv[i], "--keep-c") == 0) { keep_c = true; continue; }
+        if (strcmp(argv[i], "--verbose") == 0) { verbose = true; continue; }
         if (argv[i][0] != '-' && !file) file = argv[i];
     }
     if (!file) { fprintf(stderr, "SXL build: no input file\n"); return SXL_EXIT_USAGE; }
-    printf("SXL build: ahead-of-time compilation to a native executable is on the roadmap.\n");
-    printf("For now, programs run directly via `SXL %s` or `SXL run %s`.\n", file, file);
+
+    size_t len;
+    char *src = read_file(file, &len);
+    if (!src) { fprintf(stderr, "SXL: cannot open '%s'\n", file); return SXL_EXIT_NOTFOUND; }
+
+    /* Lex + parse. Native mode reuses the same front end as the interpreter. */
+    if (verbose) fprintf(stderr, "[sxl] lexing %s\n", file);
+    SxlLexResult lr = sxl_lex(src, file);
+    if (lr.error) { print_error("Lexing Error", file, lr.error_loc, lr.error); sxl_lex_free(&lr); free(src); return SXL_EXIT_COMPILE; }
+    if (verbose) fprintf(stderr, "[sxl] parsing\n");
+    SxlParseResult pr = sxl_parse(lr.tokens.items, lr.tokens.count, file);
+    if (pr.error.message) { print_error("Syntax Error", file, pr.error.loc, pr.error.message); sxl_parse_free(&pr); sxl_lex_free(&lr); free(src); return SXL_EXIT_COMPILE; }
+
+    /* Emit C. The emitter walks the typed AST and writes a standalone .c file.
+     * If it reports any errors (unsupported node, missing annotation, etc.)
+     * we stop: the emitted C would be incomplete. The user can re-run with
+     * --emit-c to inspect the partial output, but we never compile it. */
+    if (verbose) fprintf(stderr, "[sxl] lowering to C\n");
+    /* For --emit-c we write to stdout; otherwise to a temp file. */
+    FILE *c_out = NULL;
+    char c_path[1024] = {0};
+    if (emit_c_only) {
+        c_out = stdout;
+    } else {
+        snprintf(c_path, sizeof(c_path), "/tmp/sxl_%d.c", (int)getpid());
+        c_out = fopen(c_path, "w");
+        if (!c_out) {
+            fprintf(stderr, "SXL: cannot write temp C file %s\n", c_path);
+            sxl_parse_free(&pr); sxl_lex_free(&lr); free(src);
+            return SXL_EXIT_COMPILE;
+        }
+    }
+    int nerrs = sxl_c_emit_program(pr.program, file, c_out, c_emit_error_sink, NULL);
+    if (c_out != stdout) fclose(c_out);
+    sxl_parse_free(&pr); sxl_lex_free(&lr); free(src);
+
+    if (nerrs > 0) {
+        fprintf(stderr, "SXL: %d native codegen error(s) in %s\n", nerrs, file);
+        if (!emit_c_only && !keep_c) unlink(c_path);
+        return SXL_EXIT_COMPILE;
+    }
+    if (emit_c_only) return SXL_EXIT_OK;
+
+    /* Invoke the system C compiler to produce the native executable. */
+    const char *cc = find_c_compiler();
+    if (!cc) {
+        fprintf(stderr, "SXL: no C compiler found (tried cc, gcc, clang, tcc)\n");
+        fprintf(stderr, "     install one, or use `sxl build --emit-c %s` to get the C source\n", file);
+        if (!keep_c) unlink(c_path);
+        return SXL_EXIT_COMPILE;
+    }
+    /* Default output name: <inputstem> (no extension) in the current dir. */
+    char default_out[1024];
+    if (!out_name) {
+        const char *base = strrchr(file, '/');
+        base = base ? base + 1 : file;
+        strncpy(default_out, base, sizeof(default_out) - 1);
+        default_out[sizeof(default_out) - 1] = 0;
+        char *dot = strrchr(default_out, '.');
+        if (dot) *dot = 0;
+        out_name = default_out;
+    }
+    char cmd[4096];
+    snprintf(cmd, sizeof(cmd), "%s -O2 -Wall -Wextra -std=c17 %s -o %s -lm 2>&1",
+             cc, c_path, out_name);
+    if (verbose) fprintf(stderr, "[sxl] compiling: %s\n", cmd);
+    /* Capture compiler output so we can surface real C errors to the user. */
+    FILE *pp = popen(cmd, "r");
+    if (!pp) {
+        fprintf(stderr, "SXL: cannot run '%s'\n", cc);
+        if (!keep_c) unlink(c_path);
+        return SXL_EXIT_COMPILE;
+    }
+    char line[512];
+    bool had_cc_output = false;
+    while (fgets(line, sizeof(line), pp)) {
+        if (!had_cc_output) { fprintf(stderr, "C compiler output:\n"); had_cc_output = true; }
+        fputs(line, stderr);
+    }
+    int rc = pclose(pp);
+    if (rc != 0) {
+        fprintf(stderr, "SXL: C compiler failed (exit %d)\n", rc);
+        if (!keep_c) unlink(c_path);
+        return SXL_EXIT_COMPILE;
+    }
+    if (!keep_c) unlink(c_path);
+    printf("Built native executable: %s  (via %s -O2)\n", out_name, cc);
     return SXL_EXIT_OK;
 }
 

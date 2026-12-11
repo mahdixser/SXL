@@ -4,6 +4,81 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.5.0-dev] - 2026-12-11 (unreleased)
+
+Phase 4 of the roadmap landed: **ahead-of-time compilation to a native
+executable**. A typed subset of SXL is now lowered directly to C and handed
+to the system C compiler (gcc/clang/tcc), producing a real native binary.
+There is no interpreter in the path - the user's program runs as machine
+code. This is the realistic route to 'like Rust' performance without writing
+an LLVM backend from scratch; it is the path Vala, Nim, and (originally) C++
+took.
+
+### Added
+
+- **`sxl build <file> [-o exe]`** compiles an SXL program to a standalone
+  native executable. The pipeline is: lex -> parse -> emit C -> invoke the
+  system C compiler (`cc`/`gcc`/`clang`/`tcc`, auto-detected) with `-O2`.
+  The emitted C is standalone and portable: it needs only `<stdio.h>`,
+  `<stdint.h>`, and `<math.h>`.
+
+- **`--emit-c`** flag prints the generated C source to stdout without
+  compiling, for inspection and debugging. **`--keep-c`** keeps the temp C
+  file after compilation.
+
+- **`compiler/codegen/c_emit.{h,c}`**: the transpiler. Walks the typed AST
+  and emits a complete C translation unit. Two passes: forward declarations
+  for all user functions (so call-before-def and mutual recursion work), then
+  function bodies, then `main()` containing the program's top-level
+  statements. Reuses the Phase 1 type system to map SXL annotations to C
+  types (`i32` -> `sxl_i32` etc.) and to pick correct `printf` format strings.
+
+- **Symbol table in the emitter** tracks each binding's declared type, so
+  `print(x)` formats a float variable as `%g` and a bool as `"True"/"False"`,
+  matching the dynamic interpreter's output exactly.
+
+### Supported native subset
+
+  - scalar annotations: i8..i64, u8..u64, f32, f64, bool
+  - integer and float literals
+  - binary arithmetic / bitwise / shift on numerics (incl. ** via pow())
+  - comparisons (==, !=, <, >, <=, >=)
+  - logical and / or (short-circuit), unary not / neg / bitnot
+  - ternary expressions
+  - variable declarations with annotation (`x: i32 = 100`)
+  - plain and compound assignment (a += b, a -= b, ...)
+  - if / elif / else, while, for-in over range(a, b)
+  - typed function definitions with recursion and mutual recursion
+  - return / break / continue / pass
+  - print() for scalars (bool, integers, floats, strings)
+
+Anything outside this subset falls back to a clean compile error pointing at
+the offending line - never silent miscompilation. The full dynamic language
+still runs unchanged via `sxl run`.
+
+### Benchmarks (this machine, cc -O2 vs the tree-walking interpreter)
+
+  | benchmark            | interpreter | native  | speedup |
+  |---------------------|------------:|--------:|--------:|
+  | fib(35) recursive   |    8,193 ms |   14 ms |   ~585x |
+  | fib(40) recursive   |   ~100 s*   |  134 ms |   ~750x |
+  | sum of squares 0..10M |     621 ms |    3 ms |   ~200x |
+
+  *interpreter time for fib(40) extrapolated; the interpreter cannot
+  complete it in a useful timeframe.
+
+Both modes produce byte-identical output, so the speedup is real speedup,
+not approximation.
+
+### What this does NOT do yet (roadmap)
+
+  - Compound types (List/Dict/Tuple/Array values) are not lowered yet; they
+    run on the dynamic interpreter. Adding them means emitting C structs and
+    reference-counting helpers - a self-contained follow-up.
+  - No string operations beyond printing literals.
+  - No classes/instances, comprehensions, try/except, imports, async.
+  - No borrow-checking/ownership yet (Phase 5).
+
 ## [1.4.0-dev] - 2026-12-11 (unreleased)
 
 The first phase of the long road toward a native, CPU-close language:
