@@ -35,9 +35,9 @@ typedef double   sxl_f64;
  *   - PATCH for small changes
  * The string form is used by --version and embedded into releases. */
 #define SXL_VERSION_MAJOR 1
-#define SXL_VERSION_MINOR 5
+#define SXL_VERSION_MINOR 6
 #define SXL_VERSION_PATCH 0
-#define SXL_VERSION_STRING "1.5.0"
+#define SXL_VERSION_STRING "1.6.0"
 
 /* Exit codes returned by the SXL CLI. Keeping them stable lets scripts and CI
  * pipelines branch on the result of a run. */

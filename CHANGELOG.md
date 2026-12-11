@@ -473,7 +473,7 @@ core use cases.
 - `crypto.random_bytes` uses a non-cryptographic PRNG.
 - `try`/`except` catches all errors; typed exception matching is roadmap.
 
-## [1.6.0-dev] - 2026-12-11 (unreleased)
+## [1.6.0] - 2026-12-11
 
 ### Phase 0 - measurement first
 
@@ -507,7 +507,7 @@ core use cases.
 - LICM: intentionally not implemented as a general pass (see opt.c) -
   the prologue literal table covers the dominant case.
 
-### Not yet done (honest list)
+### Not yet done (honest list, tracked for 1.6.1+)
 
 - Phase 3 (LLVM/Cranelift backend, JIT): not started - decision doc pending.
 - Phase 4 (ownership/borrow checker, arena primitives, native refcounting):
