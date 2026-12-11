@@ -5,6 +5,10 @@
 *.obj
 *.exe
 *.pdb
+# Release artifacts (built per-release; shipped via GitHub Releases, not tracked)
+/SXLSRC-*.zip
+/sxl-1.*-linux-x64
+/sxl-1.*-windows-x64.exe
 
 # Editor files
 *.swp
@@ -18,5 +22,3 @@ Thumbs.db
 
 # Project scaffolding
 sxl_project/
-core
-core.*

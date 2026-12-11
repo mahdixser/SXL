@@ -65,6 +65,8 @@ typedef enum {
     T_IS,           /* keyword is                                   */
     T_GLOBAL,       /* keyword global                               */
     T_NONLOCAL,     /* keyword nonlocal                             */
+    T_DEL,          /* keyword del (ownership/move)                 */
+    T_MOVE,         /* keyword move (explicit move expr)            */
     T_NAME,         /* identifier                                   */
     T_LPAREN,       /* (                                            */
     T_RPAREN,       /* )                                            */

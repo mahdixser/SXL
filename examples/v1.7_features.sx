@@ -1,0 +1,43 @@
+# v1.7.0 features: ownership, `del`, `move`, and the arena allocator.
+#
+# This program exercises every Phase 5 capability:
+#   - `del` to explicitly unbind a name (runtime + borrow-checked)
+#   - `move x` to mark an ownership transfer (borrow-checked)
+#   - `arena_info()` to inspect the runtime arena allocator
+#
+# Run it with:
+#   sxl run examples/v1.7_features.sx
+#   sxl run examples/v1.7_features.sx --arena
+#   sxl check examples/v1.7_features.sx --borrow-check
+
+# ---- `del` releases a binding ---------------------------------------
+xs = [1, 2, 3]
+print("before del, len(xs) =", len(xs))     # 3
+del xs
+# `xs` is now unbound; referencing it would be a runtime NameError.
+xs = [10, 20]                                # re-bind is fine
+print("after rebind, len(xs) =", len(xs))    # 2
+
+# ---- `move` transfers ownership (readable here, checked by --borrow-check) ---
+def build() -> list:
+    data = [100, 200, 300]
+    # `move data` documents that the caller takes ownership. The dynamic
+    # evaluator is refcounted so this is observationally a copy; the
+    # borrow checker enforces that `data` is not used again in `build`.
+    return move data
+
+result = build()
+print("moved result:", result[0], result[1], result[2])   # 100 200 300
+
+# ---- `move` then re-own: the borrow checker accepts this -------------
+ys = [1, 2, 3]
+zs = move ys        # ys is now MOVED
+ys = [4, 5]         # ys is re-OWNED by a fresh assignment
+print("re-owned ys:", ys[0], ys[1])          # 4 5
+print("moved zs:", zs[0], zs[1], zs[2])      # 1 2 3
+
+# ---- arena_info() inspects the runtime arena -------------------------
+info = arena_info()
+print("arena enabled:", info["enabled"])      # False without --arena
+print("arena bytes: ", info["total_bytes"])
+print("arena chunks:", info["chunks"])

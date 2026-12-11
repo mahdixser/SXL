@@ -6,7 +6,7 @@
 # `network` module, which is part of libc on Linux and ws2_32 on Windows.
 
 CC      ?= gcc
-CFLAGS  ?= -std=c17 -D_GNU_SOURCE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-but-set-variable -Wno-unused-result -Icompiler -Icompiler/lexer -Icompiler/ast -Icompiler/parser -Icompiler/semantic -Icompiler/codegen -Icompiler/ir -Itools/sxl
+CFLAGS  ?= -std=c17 -D_GNU_SOURCE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-but-set-variable -Wno-unused-result -Icompiler -Icompiler/lexer -Icompiler/ast -Icompiler/parser -Icompiler/semantic -Icompiler/codegen -Icompiler/ir -Icompiler/core -Itools/sxl
 LDFLAGS ?=
 LDLIBS  ?= -lm
 
@@ -40,11 +40,13 @@ SRC = \
     compiler/parser/parser.c \
     compiler/semantic/type.c \
     compiler/semantic/typecheck.c \
+    compiler/semantic/borrow.c \
     compiler/codegen/c_emit.c \
     compiler/semantic/eval.c \
     compiler/ir/ir_build.c \
     compiler/ir/opt.c \
     compiler/ir/vm.c \
+    compiler/core/sxl_arena.c \
     tools/sxl/install.c \
     tools/sxl/main.c
 
@@ -71,6 +73,7 @@ test: $(BIN)
 	./$(BIN) test examples/stdlib.sx
 	./$(BIN) test examples/v1.1_features.sx
 	./$(BIN) test examples/v1.2_features.sx
+	./$(BIN) test examples/v1.7_features.sx
 
 clean:
 	rm -f $(BIN) $(OBJ)

@@ -35,6 +35,7 @@ typedef enum {
     AST_FUNC, AST_RETURN, AST_CLASS, AST_IMPORT, AST_PASS,
     AST_BREAK, AST_CONTINUE, AST_GLOBAL, AST_NONLOCAL,
     AST_TRY, AST_RAISE, AST_WITH, AST_DELETE,
+    AST_MOVE,  /* `move x` expression - explicit ownership transfer */
     /* Patterns */
     AST_ANNOTATED_NAME, AST_KWARG,
 } AstKind;
@@ -223,6 +224,15 @@ struct AstNode {
             AstNode *value;
         } kwarg;
 
+        /* `move x` expression - marks an explicit ownership transfer.
+         * Carries the inner expression; semantics: evaluate it once and
+         * invalidate the source binding. Used by the borrow checker and
+         * (in future) the native backend to emit a pointer move rather
+         * than a copy. */
+        struct {
+            AstNode *expr;
+        } move_expr;
+
         struct {
             char *name; size_t name_len;
             AstNode *annotation;  /* may be NULL */
@@ -292,5 +302,6 @@ AstNode *ast_break(AstArena *a, SxlLoc loc);
 AstNode *ast_continue(AstArena *a, SxlLoc loc);
 AstNode *ast_list(AstArena *a, SxlLoc loc);
 AstNode *ast_dict(AstArena *a, SxlLoc loc);
+AstNode *ast_move(AstArena *a, AstNode *expr, SxlLoc loc);
 
 #endif /* SXL_AST_H */

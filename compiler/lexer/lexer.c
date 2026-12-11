@@ -86,6 +86,7 @@ static SxlTokKind keyword_lookup(const char *s, size_t n) {
         {"try", T_TRY}, {"except", T_EXCEPT}, {"finally", T_FINALLY},
         {"raise", T_RAISE}, {"with", T_WITH}, {"is", T_IS},
         {"global", T_GLOBAL}, {"nonlocal", T_NONLOCAL},
+        {"del", T_DEL}, {"move", T_MOVE},
         {NULL, T_NAME}
     };
     for (size_t i = 0; table[i].kw; i++) {
@@ -582,6 +583,8 @@ const char *sxl_tok_kind_name(SxlTokKind k) {
         case T_PASS: return "pass";
         case T_BREAK: return "break";
         case T_CONTINUE: return "continue";
+        case T_DEL: return "del";
+        case T_MOVE: return "move";
         case T_LPAREN: return "(";
         case T_RPAREN: return ")";
         case T_LBRACKET: return "[";

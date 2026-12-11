@@ -380,6 +380,26 @@ static AstNode *parse_statement(Parser *p) {
             n->u.names_list.is_nonlocal = is_nl;
             return n;
         }
+        case T_DEL: {
+            /* `del name1, name2, ...` - explicit ownership release / move-out.
+             * Reuses the names_list layout from `global`/`nonlocal`. At parse
+             * time we accept a comma-separated list of plain names (the only
+             * shape the borrow checker reasons about); richer targets such as
+             * `del xs[i]` could be added later by extending the grammar. */
+            SxlLoc loc = advance(p)->loc;
+            AstNode *n = ast_alloc(p->arena, AST_DELETE, loc);
+            while (true) {
+                const SxlToken *nt = expect(p, T_NAME, "name");
+                char *nm = ast_strdup(p->arena, nt->name, nt->name_len);
+                if (n->u.names_list.name_count >= n->u.names_list.name_cap) {
+                    n->u.names_list.name_cap = n->u.names_list.name_cap ? n->u.names_list.name_cap * 2 : 4;
+                    n->u.names_list.names = realloc(n->u.names_list.names, n->u.names_list.name_cap * sizeof(char *));
+                }
+                n->u.names_list.names[n->u.names_list.name_count++] = nm;
+                if (!match(p, T_COMMA)) break;
+            }
+            return n;
+        }
         case T_TRY: {
             SxlLoc loc = advance(p)->loc;
             AstNode *n = ast_alloc(p->arena, AST_TRY, loc);
@@ -688,6 +708,15 @@ static AstNode *parse_atom(Parser *p) {
         case T_FALSE:  advance(p); return ast_bool(p->arena, false, t->loc);
         case T_NONE:   advance(p); return ast_none(p->arena, t->loc);
         case T_NAME:   advance(p); return ast_name(p->arena, t->name, t->name_len, t->loc);
+        case T_MOVE: {
+            /* `move <expr>` - explicit ownership transfer expression. The
+             * inner expr is parsed at the same precedence level as any
+             * atom, so `move x` and `move xs[i]` both work; `move` itself
+             * is a prefix marker, not an operator. */
+            SxlLoc loc = advance(p)->loc;
+            AstNode *inner = parse_atom(p);
+            return ast_move(p->arena, inner, loc);
+        }
         case T_FSTRING: {
             advance(p);
             return parse_fstring(p, t);

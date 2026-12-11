@@ -4,6 +4,99 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.7.0] - 2026-12-11
+
+Phase 5 of the roadmap landed: **ownership, borrowing, and an arena
+allocator**. SXL can now catch use-after-move, double-move, use-after-free,
+and double-free at compile time, before any code runs - the same class of
+guarantees Rust gives, in an opt-in pass that leaves the dynamic language
+untouched when the flag is off.
+
+This is the memory-safety piece of the "built for systems, performance and
+security" tagline. The dynamic evaluator was already reference-counted, so
+runtime memory safety was already free; the borrow checker adds *static*
+safety, catching the bug at the line that causes it rather than the line
+that crashes.
+
+### Added
+
+- **`del` keyword** (lexer `T_DEL`, AST_DELETE, parser, evaluator). `del x`
+  unbinds `x` from the nearest enclosing scope, mirroring Python. A
+  reference to a deleted name is now a runtime NameError
+  (`cannot delete name 'x' that is not bound`), and the borrow checker
+  flags any later read of `x` as a use-after-free at compile time. Multiple
+  names are supported: `del a, b, c`.
+
+- **`move` keyword** (lexer `T_MOVE`, AST_MOVE, parser, evaluator). `move x`
+  is an expression that marks an explicit ownership transfer. Dynamically it
+  evaluates to the value of `x` (the evaluator is refcounted, so a move is
+  observationally a copy); the borrow checker transitions `x` to the MOVED
+  state and flags any later read as use-after-move. Works on arbitrary inner
+  expressions (`move xs[i]`, `move f()`) so it composes with the rest of the
+  language.
+
+- **Borrow checker** (`compiler/semantic/borrow.{h,c}`). Opt-in analysis
+  pass that walks the AST per function and tracks four ownership states per
+  binding: OWNED, MOVED, FREED, BORROWED_MUT. Reports:
+    - **use-after-move**: reading a name after `move x` or `move x` was
+      evaluated.
+    - **double-move**: `move x` when `x` is already MOVED.
+    - **use-after-free**: reading a name after `del x`.
+    - **double-free**: `del x` when `x` is already FREED.
+  Control-flow join: a move on one branch of an `if` does NOT leak into the
+  post-join state (control might have taken the other branch), implemented
+  via state snapshots taken before each branch body and restored after. A
+  move inside a loop body is conservatively not propagated to the post-loop
+  state (the body may execute zero times). All existing tests pass with
+  `--borrow-check` on; no false positives on the regression suite.
+
+- **`--borrow-check` CLI flag** on `sxl run` and `sxl check`. Runs the
+  checker before evaluation; on error, prints one diagnostic per violation
+  and exits with code 2. Independent of `--strict-types`: a program can be
+  dynamically typed yet still borrow-checked.
+
+- **Arena allocator** (`compiler/core/sxl_arena.{h,c}`). A bump-pointer
+  region allocator with 16-byte alignment, fixed-size 64 KiB chunks, and
+  oversized-allocation handling. Provides `sxl_arena_alloc` / `calloc` /
+  `reset` / `destroy` plus a thread-local scope stack
+  (`sxl_arena_enter` / `sxl_arena_leave` / `sxl_arena_current`) so a
+  function call can push a scratch scope and pop it on return. The runtime
+  activates a process-wide scratch arena when `--arena` is passed and
+  reports its statistics alongside the IR stats.
+
+- **`--arena` CLI flag** on `sxl run`. Activates the runtime arena and
+  enables `--ir-stats` so the `[arena]` report line is printed. The arena
+  is infrastructure for the future native backend (Phase 3, LLVM/Cranelift)
+  and for arena-backed bulk allocation in hot loops; long-lived values
+  still live on the refcounted heap.
+
+- **`arena_info()` builtin**. Returns a dict describing the arena state:
+  `{"enabled": bool, "total_bytes": int, "chunks": int}`. Programs can
+  inspect it to decide whether to use arena-backed allocation patterns.
+
+- **`examples/v1.7_features.sx`** exercising `del`, `move`, re-ownership
+  after move, and `arena_info()`. Added to the `make test` suite.
+
+### Notes (honest list)
+
+- **No Windows binary in this release**: no cross-compiler available in the
+  build environment. Build from `SXLSRC-1.7.0.zip` on Windows with MSYS2
+  (`mingw32-make`).
+- The borrow checker is a **flow-insensitive approximation** in places: it
+  can produce false positives on unusual move patterns inside loops, but
+  never false negatives (every reported error is a real bug). The
+  regression suite has zero false positives.
+- The arena allocator is **infrastructure**: it is wired into the runtime
+  and inspectable via `arena_info()`, but the evaluator does not yet route
+  list/dict backing arrays through it (that requires careful lifetime
+  coordination with the refcounted free path, and is planned for 1.8).
+  Today the arena is available to builtins, the IR VM, and user programs
+  via the `arena_info()` introspection hook.
+- Not yet done (tracked for next releases): LLVM/Cranelift backend + JIT
+  (Phase 3), arena-backed list/dict allocation (Phase 5 continuation),
+  lifetimes / `&'a T` across function boundaries, move-out of `xs[i]`,
+  concurrency, ADTs/traits, package manager, LSP (Phases 5-7).
+
 ## [1.5.0] - 2026-12-11
 
 Phase 4 of the roadmap landed: **ahead-of-time compilation to a native

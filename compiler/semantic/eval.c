@@ -26,6 +26,7 @@
 
 static SxlScope *g_rt_globals = NULL;
 #include "../ir/ir.h"
+#include "sxl_arena.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +37,14 @@ static SxlScope *g_rt_globals = NULL;
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+/* Phase 5c: when set (via --arena), the runtime activates a process-wide
+ * scratch arena and reports its statistics alongside the IR stats. The
+ * arena is available to builtins and to the IR VM for short-lived bulk
+ * allocations; long-lived values still live on the refcounted heap. */
+int sxl_arena_enabled = 0;
+static SxlArena g_rt_arena;
+static bool g_rt_arena_inited = false;
 #include <time.h>
 #include <errno.h>
 #ifdef _WIN32
@@ -202,6 +211,30 @@ static bool scope_get(SxlScope *s, const char *name, SxlValue *out) {
     return false;
 }
 
+/* Remove `name` from the *nearest* scope that defines it. Mirrors Python:
+ * `del x` searches outwards and unbinds the first match it finds. Returns
+ * true if a binding was found and dropped. The dropped value is released
+ * exactly once (the scope held one retain). */
+static bool scope_remove(SxlScope *s, const char *name) {
+    while (s) {
+        for (size_t i = 0; i < s->count; i++) {
+            if (strcmp(s->names[i], name) == 0) {
+                value_release(s->vals[i]);
+                free(s->names[i]);
+                /* compact: shift the tail down, preserving order */
+                for (size_t j = i + 1; j < s->count; j++) {
+                    s->names[j - 1] = s->names[j];
+                    s->vals[j - 1]  = s->vals[j];
+                }
+                s->count--;
+                return true;
+            }
+        }
+        s = s->parent;
+    }
+    return false;
+}
+
 static SxlEnv *env_new(SxlScope *globals) {
     SxlEnv *e = calloc(1, sizeof(SxlEnv));
     e->globals = globals;
@@ -326,6 +359,20 @@ static bool env_set_existing(SxlEnv *e, const char *name, SxlValue v) {
 
 static void env_set_global(SxlEnv *e, const char *name, SxlValue v) {
     scope_set(e->globals, name, v);
+}
+
+/* `del name`: if the env has a `global name` declaration, the binding lives
+ * in globals; otherwise it lives in the local chain. We try the locals first
+ * (Python semantics: del removes the nearest binding) then fall back to
+ * globals only when this scope explicitly declared the name global. Returns
+ * true on a successful unbind. */
+static bool env_remove(SxlEnv *e, const char *name) {
+    if (env_declared_global(e, name)) {
+        return scope_remove(e->globals, name);
+    }
+    if (scope_remove(e->locals, name)) return true;
+    if (e->globals != e->locals) return scope_remove(e->globals, name);
+    return false;
 }
 
 /* ---------- heap objects & refcounting ---------- */
@@ -1087,6 +1134,18 @@ static SxlValue eval_node(AstNode *n, SxlEnv *env, bool *ok) {
             /* Return a retained copy: callers release the result of
              * eval_node, so we must retain scope-owned values. */
             return value_retain(v);
+        }
+
+        case AST_MOVE: {
+            /* Dynamic semantics of `move x`: evaluate the inner expression
+             * once and return the value. The "ownership transfer" meaning
+             * only matters under the borrow checker and the native backend;
+             * the tree-walking evaluator is reference-counted, so a move is
+             * observationally identical to a copy. We still evaluate inner
+             * rather than reading the name directly so that `move xs[i]`
+             * and `move f()` work too. */
+            SxlValue v = eval_node(n->u.move_expr.expr, env, ok);
+            return v;
         }
 
         case AST_LIST: case AST_TUPLE: {
@@ -2756,6 +2815,22 @@ static Flow eval_block(AstBlock *b, SxlEnv *env, bool *ok) {
                 }
                 break;
             }
+            case AST_DELETE: {
+                /* `del a, b` - unbind each name from the nearest enclosing
+                 * scope that defines it. A name that is not bound at all is
+                 * a runtime NameError, mirroring Python. This is also the
+                 * dynamic counterpart of the borrow checker's "explicit
+                 * move-out" - after `del x`, any later `x` read raises. */
+                for (size_t i = 0; i < s->u.names_list.name_count; i++) {
+                    const char *nm = s->u.names_list.names[i];
+                    if (!env_remove(env, nm)) {
+                        set_error(s->loc, "cannot delete name '%s' that is not bound", nm);
+                        *ok = false;
+                        return flow;
+                    }
+                }
+                break;
+            }
             case AST_TRY: {
                 bool bkok;
                 Flow tf = eval_block((AstBlock *)s->u.try_stmt.try_body, env, &bkok);
@@ -2844,6 +2919,10 @@ int sxl_eval_program(AstBlock *program, const char *file, SxlEvalResult *err) {
     sxl_vm_registry_reset();
     sxl_vm_stats_reset();
     sxl_ir_program_scan(program);   /* record annotated return kinds */
+    if (sxl_arena_enabled && !g_rt_arena_inited) {
+        sxl_arena_init(&g_rt_arena);
+        g_rt_arena_inited = true;
+    }
     SxlEnv *env = env_new(globals);
     env->locals = globals;
 
@@ -2866,6 +2945,12 @@ int sxl_eval_program(AstBlock *program, const char *file, SxlEvalResult *err) {
     env_free(env);
     /* globals freed by env_free because env->locals == globals */
     if (sxl_ir_stats) sxl_vm_stats_report();
+    if (sxl_arena_enabled && g_rt_arena_inited) {
+        size_t bytes = 0, chunks = 0;
+        sxl_arena_stats(&g_rt_arena, &bytes, &chunks);
+        fprintf(stderr, "[arena] total allocated: %zu bytes across %zu chunk(s)\n",
+                bytes, chunks);
+    }
     free(g_err.msg);
     g_err.msg = NULL;
     return exit_code;

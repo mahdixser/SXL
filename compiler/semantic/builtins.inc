@@ -2898,6 +2898,28 @@ static SxlScope *make_statistics_module(void) {
     return m;
 }
 
+/* Phase 5c: arena_info() -> dict.
+ * Returns a dict describing the runtime arena allocator state. Always
+ * available; the "enabled" field reflects whether --arena was passed. This
+ * is the user-visible hook onto the arena allocator: programs can inspect
+ * it to decide whether to use arena-backed bulk allocation patterns. */
+static SxlValue bi_arena_info(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)args; (void)n; (void)kw; (void)nkw;
+    *ok = true;
+    SxlValue out = make_dict();
+    dict_set(out, make_string_c("enabled"), make_bool(sxl_arena_enabled ? true : false));
+    if (sxl_arena_enabled && g_rt_arena_inited) {
+        size_t bytes = 0, chunks = 0;
+        sxl_arena_stats(&g_rt_arena, &bytes, &chunks);
+        dict_set(out, make_string_c("total_bytes"), make_int((sxl_i64)bytes));
+        dict_set(out, make_string_c("chunks"),      make_int((sxl_i64)chunks));
+    } else {
+        dict_set(out, make_string_c("total_bytes"), make_int(0));
+        dict_set(out, make_string_c("chunks"),      make_int(0));
+    }
+    return out;
+}
+
 static void register_builtins(SxlScope *globals) {
     reg_builtin(globals, "print", bi_print);
     reg_builtin(globals, "input", bi_input);
@@ -2932,6 +2954,7 @@ static void register_builtins(SxlScope *globals) {
     reg_builtin(globals, "reversed", bi_reversed);
     reg_builtin(globals, "isinstance", bi_isinstance);
     reg_builtin(globals, "dir", bi_dir);
+    reg_builtin(globals, "arena_info", bi_arena_info);
 }
 
 /* ---------- module loader ---------- */

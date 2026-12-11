@@ -55,10 +55,19 @@ The versioning policy is `MAJOR.MINOR.PATCH`:
 - Inline assembly syntax for carefully selected performance-critical
   routines.
 - Manual memory management primitives: arenas, memory pools, custom
-  allocators.
+  allocators. *(**Partially landed in v1.7.0**: the arena allocator
+  runtime ships in `compiler/core/sxl_arena.{h,c}`, with a process-wide
+  scratch arena activated by `--arena` and the `arena_info()` builtin for
+  introspection. List/dict backing arrays do not yet route through it;
+  that is tracked for v1.8.)*
 - A static type checker that enforces the `i32`/`f64`/... annotations v1
-  accepts and ignores.
+  accepts and ignores. *(**Landed in v1.5.0**: `sxl run --strict-types`.)*
 - Ownership and borrowing-inspired safety checks in safe mode.
+  *(**Landed in v1.7.0**: the borrow checker in
+  `compiler/semantic/borrow.{h,c}`, opt-in via `sxl run --borrow-check`.
+  Catches use-after-move, double-move, use-after-free, double-free at
+  compile time. Lifetimes across function boundaries are not yet modelled
+  and are tracked for a later release.)*
 
 ## v3.0 — Ecosystem
 

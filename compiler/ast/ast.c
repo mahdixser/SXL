@@ -225,3 +225,8 @@ AstNode *ast_list(AstArena *a, SxlLoc loc) {
 AstNode *ast_dict(AstArena *a, SxlLoc loc) {
     return ast_alloc(a, AST_DICT, loc);
 }
+AstNode *ast_move(AstArena *a, AstNode *expr, SxlLoc loc) {
+    AstNode *n = ast_alloc(a, AST_MOVE, loc);
+    n->u.move_expr.expr = expr;
+    return n;
+}

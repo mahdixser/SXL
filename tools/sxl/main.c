@@ -12,6 +12,7 @@
 #include "eval.h"
 #include "install.h"
 #include "typecheck.h"
+#include "borrow.h"
 #include "c_emit.h"
 #include "ir.h"
 #include <stdio.h>
@@ -26,6 +27,11 @@
 #include <unistd.h>
 #endif
 #include <time.h>
+
+/* Phase 5c: runtime arena allocator flag. Defined in eval.c. When set via
+ * --arena, the runtime activates a process-wide scratch arena and reports
+ * its statistics alongside the IR stats. */
+extern int sxl_arena_enabled;
 
 static void print_version(void) {
     printf("SXL %s (SX Lang)\n", SXL_VERSION_STRING);
@@ -111,7 +117,25 @@ static int run_typecheck(const SxlParseResult *pr, const char *file, bool strict
     return sxl_typecheck_program(pr->program, file, typecheck_error_sink, NULL);
 }
 
+/* Run the ownership / borrow checker (Phase 5, v1.7.0). Opt-in via
+ * --borrow-check. Reports use-after-move, double-move, use-after-free and
+ * double-free at compile time. Independent of --strict-types: a program can
+ * be dynamically typed yet still borrow-checked. The error sink is shared
+ * with the type checker so the output format is identical. */
+static int run_borrow_check(const SxlParseResult *pr, const char *file, bool borrow_check) {
+    if (!borrow_check) return 0;
+    if (!pr->program) return 0;
+    return sxl_borrow_check(pr->program, file, typecheck_error_sink, NULL);
+}
+
+static int run_source_ex(const char *source, const char *file, bool verbose,
+                         bool strict_types, bool borrow_check);
 static int run_source(const char *source, const char *file, bool verbose, bool strict_types) {
+    return run_source_ex(source, file, verbose, strict_types, false);
+}
+
+static int run_source_ex(const char *source, const char *file, bool verbose,
+                         bool strict_types, bool borrow_check) {
     if (verbose) fprintf(stderr, "[sxl] lexing %s\n", file);
     SxlLexResult lr = sxl_lex(source, file);
     if (lr.error) {
@@ -142,6 +166,16 @@ static int run_source(const char *source, const char *file, bool verbose, bool s
             return SXL_EXIT_COMPILE;
         }
     }
+    if (borrow_check) {
+        if (verbose) fprintf(stderr, "[sxl] borrow-checking\n");
+        int nerrs = run_borrow_check(&pr, file, true);
+        if (nerrs > 0) {
+            fprintf(stderr, "SXL: %d ownership/borrow error(s) in %s\n", nerrs, file);
+            sxl_parse_free(&pr);
+            sxl_lex_free(&lr);
+            return SXL_EXIT_COMPILE;
+        }
+    }
     if (verbose) fprintf(stderr, "[sxl] executing\n");
     SxlEvalResult er;
     int code = sxl_eval_program(pr.program, file, &er);
@@ -157,10 +191,13 @@ static int run_source(const char *source, const char *file, bool verbose, bool s
 static int cmd_run(int argc, char **argv) {
     bool verbose = false;
     bool strict_types = false;
+    bool borrow_check = false;
     const char *file = NULL;
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--verbose") == 0) verbose = true;
         else if (strcmp(argv[i], "--strict-types") == 0) strict_types = true;
+        else if (strcmp(argv[i], "--borrow-check") == 0) borrow_check = true;
+        else if (strcmp(argv[i], "--arena") == 0) { sxl_arena_enabled = 1; sxl_ir_stats = 1; }
         else if (strcmp(argv[i], "--no-vm") == 0) sxl_vm_enabled = 0;
         else if (strcmp(argv[i], "--ir-stats") == 0) sxl_ir_stats = 1;
         else if (strcmp(argv[i], "--ir-dump") == 0) sxl_ir_dump_flag = 1;
@@ -172,16 +209,18 @@ static int cmd_run(int argc, char **argv) {
     size_t len;
     char *src = read_file(file, &len);
     if (!src) { fprintf(stderr, "SXL: cannot open '%s'\n", file); return SXL_EXIT_NOTFOUND; }
-    int code = run_source(src, file, verbose, strict_types);
+    int code = run_source_ex(src, file, verbose, strict_types, borrow_check);
     free(src);
     return code;
 }
 
 static int cmd_check(int argc, char **argv) {
     bool strict_types = false;
+    bool borrow_check = false;
     const char *file = NULL;
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--strict-types") == 0) strict_types = true;
+        else if (strcmp(argv[i], "--borrow-check") == 0) borrow_check = true;
         else if (argv[i][0] != '-' && !file) file = argv[i];
     }
     if (!file) { fprintf(stderr, "SXL check: no input file\n"); return SXL_EXIT_USAGE; }
@@ -198,6 +237,11 @@ static int cmd_check(int argc, char **argv) {
         int nerrs = run_typecheck(&pr, file, true);
         if (nerrs == 0) printf("Type check: OK (no type errors)\n");
         else            { printf("Type check: %d error(s)\n", nerrs); rc = SXL_EXIT_COMPILE; }
+    }
+    if (borrow_check) {
+        int nerrs = run_borrow_check(&pr, file, true);
+        if (nerrs == 0) printf("Ownership check: OK (no move/borrow errors)\n");
+        else            { printf("Ownership check: %d error(s)\n", nerrs); rc = SXL_EXIT_COMPILE; }
     }
     sxl_parse_free(&pr); sxl_lex_free(&lr); free(src);
     return rc;
