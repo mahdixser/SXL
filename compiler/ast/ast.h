@@ -127,6 +127,10 @@ struct AstNode {
         struct {
             AstNode *target;    /* AST_NAME, AST_INDEX, AST_ATTR or AST_LIST for unpacking */
             AstNode *value;
+            AstNode *annotation; /* type annotation for `name: T = v`; NULL otherwise.
+                                  * The typechecker resolves this to a SxlType.
+                                  * The evaluator ignores it - dynamic typing is
+                                  * preserved when no --strict-types flag is set. */
         } assign;
 
         struct {
@@ -145,6 +149,13 @@ struct AstNode {
             AstBlock *body;
             char *name; size_t name_len;
             bool is_async;
+            /* Static type annotations (v1.4.0+). param_types[i] is the
+             * annotation AST for params[i]; NULL when the parameter is
+             * unannotated. return_type is the annotation after `-> T`, or
+             * NULL. The typechecker resolves these to SxlType; the dynamic
+             * evaluator ignores them. */
+            AstNode **param_types; /* parallel to params; NULL when unannotated */
+            AstNode  *return_type; /* NULL when absent */
         } func;
 
         struct {

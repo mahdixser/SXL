@@ -11,6 +11,7 @@
 #include "parser.h"
 #include "eval.h"
 #include "install.h"
+#include "typecheck.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -89,7 +90,26 @@ static void print_error(const char *kind, const char *file, SxlLoc loc, const ch
     fprintf(stderr, "%s\n", msg ? msg : "(no message)");
 }
 
-static int run_source(const char *source, const char *file, bool verbose) {
+/* Error sink for the static type checker: prints one diagnostic per error,
+ * in the same format as the lexer/parser/runtime errors. */
+static void typecheck_error_sink(const char *file, int line, const char *msg, void *ud) {
+    (void)ud;
+    SxlLoc loc = {0};
+    loc.line = line;
+    print_error("Type Error", file, loc, msg);
+}
+
+/* Run the static type checker over a parsed program. Returns the number of
+ * errors found; 0 means the program is well-typed. When strict_types is false
+ * this is a no-op, so existing dynamically-typed programs keep their behaviour
+ * and their performance (the checker is never invoked). */
+static int run_typecheck(const SxlParseResult *pr, const char *file, bool strict_types) {
+    if (!strict_types) return 0;
+    if (!pr->program) return 0;
+    return sxl_typecheck_program(pr->program, file, typecheck_error_sink, NULL);
+}
+
+static int run_source(const char *source, const char *file, bool verbose, bool strict_types) {
     if (verbose) fprintf(stderr, "[sxl] lexing %s\n", file);
     SxlLexResult lr = sxl_lex(source, file);
     if (lr.error) {
@@ -108,6 +128,18 @@ static int run_source(const char *source, const char *file, bool verbose) {
         sxl_lex_free(&lr);
         return SXL_EXIT_COMPILE;
     }
+    /* Static type checking (opt-in). Runs before evaluation so type errors
+     * are caught before any code executes. */
+    if (strict_types) {
+        if (verbose) fprintf(stderr, "[sxl] type-checking\n");
+        int nerrs = run_typecheck(&pr, file, true);
+        if (nerrs > 0) {
+            fprintf(stderr, "SXL: %d type error(s) in %s\n", nerrs, file);
+            sxl_parse_free(&pr);
+            sxl_lex_free(&lr);
+            return SXL_EXIT_COMPILE;
+        }
+    }
     if (verbose) fprintf(stderr, "[sxl] executing\n");
     SxlEvalResult er;
     int code = sxl_eval_program(pr.program, file, &er);
@@ -122,9 +154,11 @@ static int run_source(const char *source, const char *file, bool verbose) {
 
 static int cmd_run(int argc, char **argv) {
     bool verbose = false;
+    bool strict_types = false;
     const char *file = NULL;
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--verbose") == 0) verbose = true;
+        else if (strcmp(argv[i], "--strict-types") == 0) strict_types = true;
         else if (argv[i][0] == '-' && argv[i][1] == '-') {}
         else if (!file) file = argv[i];
     }
@@ -132,15 +166,17 @@ static int cmd_run(int argc, char **argv) {
     size_t len;
     char *src = read_file(file, &len);
     if (!src) { fprintf(stderr, "SXL: cannot open '%s'\n", file); return SXL_EXIT_NOTFOUND; }
-    int code = run_source(src, file, verbose);
+    int code = run_source(src, file, verbose, strict_types);
     free(src);
     return code;
 }
 
 static int cmd_check(int argc, char **argv) {
+    bool strict_types = false;
     const char *file = NULL;
     for (int i = 0; i < argc; i++) {
-        if (argv[i][0] != '-' && !file) file = argv[i];
+        if (strcmp(argv[i], "--strict-types") == 0) strict_types = true;
+        else if (argv[i][0] != '-' && !file) file = argv[i];
     }
     if (!file) { fprintf(stderr, "SXL check: no input file\n"); return SXL_EXIT_USAGE; }
     size_t len;
@@ -151,8 +187,14 @@ static int cmd_check(int argc, char **argv) {
     SxlParseResult pr = sxl_parse(lr.tokens.items, lr.tokens.count, file);
     if (pr.error.message) { print_error("Syntax Error", file, pr.error.loc, pr.error.message); sxl_parse_free(&pr); sxl_lex_free(&lr); free(src); return SXL_EXIT_COMPILE; }
     printf("OK: %s parsed successfully (%zu top-level statements)\n", file, pr.program ? pr.program->count : 0);
+    int rc = SXL_EXIT_OK;
+    if (strict_types) {
+        int nerrs = run_typecheck(&pr, file, true);
+        if (nerrs == 0) printf("Type check: OK (no type errors)\n");
+        else            { printf("Type check: %d error(s)\n", nerrs); rc = SXL_EXIT_COMPILE; }
+    }
     sxl_parse_free(&pr); sxl_lex_free(&lr); free(src);
-    return SXL_EXIT_OK;
+    return rc;
 }
 
 static int cmd_format(int argc, char **argv) {
@@ -217,7 +259,7 @@ static int cmd_benchmark(int argc, char **argv) {
     char *src = read_file(file, &len);
     if (!src) { fprintf(stderr, "SXL: cannot open '%s'\n", file); return SXL_EXIT_NOTFOUND; }
     clock_t start = clock();
-    int code = run_source(src, file, false);
+    int code = run_source(src, file, false, false);
     double secs = (double)(clock() - start) / CLOCKS_PER_SEC;
     fprintf(stderr, "[sxl] execution time: %.3fs\n", secs);
     free(src);
@@ -239,7 +281,7 @@ static int cmd_repl(int argc, char **argv) {
         bufcap += addlen;
         buf = realloc(buf, bufcap);
         strcat(buf, line);
-        run_source(buf, "<repl>", false);
+        run_source(buf, "<repl>", false, false);
     }
     free(buf);
     return SXL_EXIT_OK;
@@ -263,7 +305,7 @@ static int cmd_test(int argc, char **argv) {
     size_t len;
     char *src = read_file(file, &len);
     if (!src) { fprintf(stderr, "SXL: cannot open '%s'\n", file); return SXL_EXIT_NOTFOUND; }
-    int code = run_source(src, file, false);
+    int code = run_source(src, file, false, false);
     if (code == SXL_EXIT_OK) printf("[PASS] %s\n", file);
     else printf("[FAIL] %s (exit %d)\n", file, code);
     free(src);

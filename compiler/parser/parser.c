@@ -211,17 +211,22 @@ static AstNode *parse_for(Parser *p) {
 }
 
 /* Parse a function parameter list. Supports plain names, annotated names
- * (name: type), and default values (name = expr). */
+ * (name: type), and default values (name = expr).
+ *
+ * Since v1.4.0 the annotation AST is *captured* into fn->u.func.param_types[]
+ * (parallel to params[]) and the return annotation into fn->u.func.return_type,
+ * so the typechecker can enforce them. The dynamic evaluator still ignores
+ * them - annotations are advisory unless --strict-types is set. */
 static void parse_params(Parser *p, AstNode *fn) {
     expect(p, T_LPAREN, "'('");
     while (!check(p, T_RPAREN) && !p->had_error) {
         const SxlToken *t = expect(p, T_NAME, "parameter name");
         char *pname = ast_strdup(p->arena, t->name, t->name_len);
         AstNode *def = NULL;
+        AstNode *ptype = NULL;
         /* annotation: name: Type */
         if (match(p, T_COLON)) {
-            /* skip type expression - we don't enforce it yet */
-            parse_expr(p);
+            ptype = parse_expr(p);  /* capture the annotation AST */
         }
         if (match(p, T_ASSIGN)) {
             def = parse_expr(p);
@@ -231,15 +236,18 @@ static void parse_params(Parser *p, AstNode *fn) {
             fn->u.func.param_cap = fn->u.func.param_cap ? fn->u.func.param_cap * 2 : 4;
             fn->u.func.params  = realloc(fn->u.func.params,  fn->u.func.param_cap * sizeof(char *));
             fn->u.func.defaults = realloc(fn->u.func.defaults, fn->u.func.param_cap * sizeof(AstNode *));
+            fn->u.func.param_types = realloc(fn->u.func.param_types,
+                                             fn->u.func.param_cap * sizeof(AstNode *));
         }
         fn->u.func.params[fn->u.func.param_count] = pname;
         fn->u.func.defaults[fn->u.func.param_count] = def;
+        fn->u.func.param_types[fn->u.func.param_count] = ptype;
         fn->u.func.param_count++;
         if (!match(p, T_COMMA)) break;
     }
     expect(p, T_RPAREN, "')'");
     /* optional return annotation: -> Type */
-    if (match(p, T_ARROW)) parse_expr(p);
+    if (match(p, T_ARROW)) fn->u.func.return_type = parse_expr(p);
 }
 
 static AstNode *parse_func(Parser *p, bool is_async) {
@@ -437,11 +445,16 @@ static AstNode *parse_statement(Parser *p) {
                 comma_targets = lst;
             }
             /* Variable type annotation: `name: Type = value` or `name: Type`.
-             * We consume the annotation expression so it is syntactically
-             * valid, then continue as if it were a plain assignment. */
+             * Since v1.4.0 we capture the annotation AST into a local and
+             * attach it to the resulting AST_ASSIGN node, so the typechecker
+             * can enforce `x: i32 = "hi"` -> compile error. The bare form
+             * `name: Type` (no assignment) carries no value to check, so we
+             * just record nothing - the typechecker treats a declaration
+             * without a value as a forward declaration of the binding's type. */
+            AstNode *var_annotation = NULL;
             if (e->kind == AST_NAME && check(p, T_COLON)) {
                 advance(p);
-                parse_expr(p);  /* consume the type annotation */
+                var_annotation = parse_expr(p);  /* capture the type expression */
             }
             if (check(p, T_ASSIGN)) {
                 advance(p);
@@ -471,7 +484,9 @@ static AstNode *parse_statement(Parser *p) {
                     AstNode *v2 = parse_expr(p);
                     v = ast_assign(p->arena, v, v2, e->loc);
                 }
-                return ast_assign(p->arena, e, v, e->loc);
+                AstNode *assign = ast_assign(p->arena, e, v, e->loc);
+                assign->u.assign.annotation = var_annotation;
+                return assign;
             }
             if (comma_targets) {
                 /* Bare comma list without assignment: treat as a tuple expr. */

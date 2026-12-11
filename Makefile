@@ -38,6 +38,8 @@ SRC = \
     compiler/lexer/lexer.c \
     compiler/ast/ast.c \
     compiler/parser/parser.c \
+    compiler/semantic/type.c \
+    compiler/semantic/typecheck.c \
     compiler/semantic/eval.c \
     tools/sxl/install.c \
     tools/sxl/main.c

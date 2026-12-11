@@ -4,6 +4,72 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.4.0-dev] - 2026-12-11 (unreleased)
+
+The first phase of the long road toward a native, CPU-close language:
+**static typing**. This is the foundation every later capability (native
+codegen, stack allocation, SIMD, FFI) depends on - you cannot emit `add eax`
+unless you know both operands are integers.
+
+### Added
+
+- **`SxlType` lattice** (`compiler/semantic/type.{h,c}`): a compile-time type
+  representation covering fixed-width integers (i8..i64, u8..u64), floats
+  (f32, f64), bool, none, string, and parameterised compound types
+  `List[T]`, `Array[T, N]`, `Dict[K, V]`, `Tuple[...]`, `fn(...) -> R`, and
+  `Ptr[T]`. Primitives mirror the `sxl_iN`/`sxl_fN` typedefs in common.h, so a
+  future native backend can ask `sxl_type_sizeof(t)` and lay out a stack slot.
+
+- **Static type checker** (`compiler/semantic/typecheck.{h,c}`): an opt-in
+  pass that walks the AST, maintains a compile-time symbol table, and reports
+  type mismatches. The initial cut enforces:
+
+  - `x: T = expr` - the inferred type of `expr` must be assignable to `T`.
+    `x: i32 = "hello"` is now a **compile error**, not a silent runtime
+    surprise. Integer literals narrow: `x: i32 = 100` is accepted, `x: i8 = 300`
+    is rejected. List literals fit element-wise: `xs: List[i32] = [1,2,3]` is
+    accepted.
+  - `def f(a: T, ...) -> R: ...` - parameter and return annotations are
+    resolved, parameters are bound in a child scope, and each `return expr`
+    is checked against `R`. `return a + "foo"` is caught at compile time.
+  - Numeric widening is allowed (i32 -> i64, i32 -> f64) where lossless;
+  lossy narrowing (float -> int, i64 -> i8) is rejected.
+  - Mixed-type binops like `i32 + string` are reported as compile errors.
+
+- **`--strict-types` flag** on `sxl run` and `sxl check`. When set, the
+  checker runs **before** evaluation, so type errors are caught before any
+  code executes. Without the flag, SXL keeps its dynamic behaviour exactly
+  as before - the checker is dead code at runtime until the user opts in.
+  This makes the feature safe to land: existing programs and CI are
+  unaffected.
+
+- **Parser now captures type annotations** instead of discarding them. The
+  AST_FUNC node gained `param_types[]` and `return_type` fields; AST_ASSIGN
+  gained an `annotation` field. The dynamic evaluator still ignores them -
+  they are advisory unless `--strict-types` is set. The vestigial
+  `AST_ANNOTATED_NAME` node is now produced by the parser and consumed by
+  the checker (previously declared but never built).
+
+### What this does NOT do yet (roadmap)
+
+This is the **first** phase of a multi-phase effort to bring SXL to
+Rust-level performance and CPU closeness. Deliberately out of scope for
+1.4.0-dev:
+
+- **No native codegen yet.** Programs still run on the tree-walking
+  interpreter. The type system is the *prerequisite* for native codegen, not
+  the codegen itself.
+- **No full type inference.** Only annotated bindings are checked; unannotated
+  bindings are recorded as `UNKNOWN` and never cause false positives. Full
+  inference is a later phase.
+- **No class/instance attribute types.** Instances stay `any` for now.
+- **No generics/templates.**
+- **No borrow-checking / ownership.** That is a much later phase, after a
+  real IR exists.
+- **No flow typing** (narrowing inside if-branches).
+
+See the roadmap discussion in the v1.4.0 commit message for the full plan.
+
 ## [1.3.1] - 2026-12-11
 
 A usability fix for Windows users who download `sxl.exe` and run it by
