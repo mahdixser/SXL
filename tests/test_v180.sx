@@ -1,0 +1,55 @@
+# v1.8.0 regression test: Phase 2 opt-pass bugs + Phase 3 JIT + Phase 4 native.
+# Run by `make test`; every path must agree byte-for-byte.
+
+# (1) The v1.6/v1.7 DCE bug: with --opt>=2 the MOV that initialized a loop
+#     counter was deleted, silently turning `while` bodies into garbage.
+#     `s += i` / `i += 1` in a loop is the exact shape that broke.
+def sum_to(n: i64) -> i64:
+    s: i64 = 0
+    i: i64 = 0
+    while i < n:
+        s += i
+        i += 1
+    return s
+print(sum_to(100))          # 4950 (was an infinite loop / wrong output before fix)
+
+def countdown(n: i64) -> i64:
+    total: i64 = 0
+    while n > 0:
+        total += n
+        n -= 1
+    return total
+print(countdown(50))        # 1275
+
+# (2) wrap-around semantics: signed overflow must match across interp/JIT/AOT
+def wrap_mul(x: i64) -> i64:
+    h: i64 = x
+    h = h * 6364136223846793005
+    h = h + 1442695040888963407
+    return h
+print(wrap_mul(88172645463325252))
+
+# (3) JIT-eligible shapes: arithmetic, comparisons, branches, while loops
+def fib_iter(n: i64) -> i64:
+    if n < 2:
+        return n
+    a: i64 = 0
+    b: i64 = 1
+    i: i64 = 2
+    while i <= n:
+        c: i64 = a + b
+        a = b
+        b = c
+        i += 1
+    return b
+print(fib_iter(20))         # 6765
+
+def clamp(x: i64, lo: i64, hi: i64) -> i64:
+    if x < lo:
+        return lo
+    if x > hi:
+        return hi
+    return x
+print(clamp(15, 0, 10))     # 10
+print(clamp(-3, 0, 10))     # 0
+print(clamp(5, 0, 10))      # 5

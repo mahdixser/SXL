@@ -199,6 +199,7 @@ static int cmd_run(int argc, char **argv) {
         else if (strcmp(argv[i], "--borrow-check") == 0) borrow_check = true;
         else if (strcmp(argv[i], "--arena") == 0) { sxl_arena_enabled = 1; sxl_ir_stats = 1; }
         else if (strcmp(argv[i], "--no-vm") == 0) sxl_vm_enabled = 0;
+        else if (strcmp(argv[i], "--jit") == 0) { sxl_jit_enabled = 1; sxl_ir_stats = 1; }
         else if (strcmp(argv[i], "--ir-stats") == 0) sxl_ir_stats = 1;
         else if (strcmp(argv[i], "--ir-dump") == 0) sxl_ir_dump_flag = 1;
         else if (strncmp(argv[i], "--opt=", 6) == 0) sxl_opt_level = atoi(argv[i] + 6);
@@ -431,7 +432,11 @@ static int cmd_build(int argc, char **argv) {
         out_name = default_out;
     }
     char cmd[4096];
-    snprintf(cmd, sizeof(cmd), "%s -O2 -Wall -Wextra -std=c17 \"%s\" -o \"%s\" -lm 2>&1",
+    /* -fwrapv: SXL integer arithmetic wraps (two's complement), matching
+     * the interpreter and the JIT. Without it, signed overflow is UB in C
+     * and GCC -O2 may assume it never happens, giving different results
+     * than `sxl run` (found via the mix() hash benchmark in v1.8.0). */
+    snprintf(cmd, sizeof(cmd), "%s -O2 -fwrapv -Wall -Wextra -std=c17 \"%s\" -o \"%s\" -lm 2>&1",
              cc, c_path, out_name);
     if (verbose) fprintf(stderr, "[sxl] compiling: %s\n", cmd);
     /* Capture compiler output so we can surface real C errors to the user. */
@@ -454,7 +459,7 @@ static int cmd_build(int argc, char **argv) {
         return SXL_EXIT_COMPILE;
     }
     if (!keep_c) remove(c_path);
-    printf("Built native executable: %s  (via %s -O2)\n", out_name, cc);
+    printf("Built native executable: %s  (via %s -O2 -fwrapv)\n", out_name, cc);
     return SXL_EXIT_OK;
 }
 

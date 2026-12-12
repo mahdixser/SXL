@@ -4,6 +4,114 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.8.0] - 2026-12-12
+
+Phase 3 of the roadmap landed: a **real x86-64 JIT backend**. SXL no longer
+chooses between "interpreted" and "compiled with a C toolchain" - there is
+now a third mode that lowers typed functions straight to machine code at
+load time and executes them from `mmap`'d executable memory, with no
+interpreter loop and no C compiler in the loop. On the arithmetic-heavy
+benchmark suite the JIT runs the hot path **4.1x faster** than the register
+VM (`0.196s` vs `0.811s`, mix-hash 20M iterations + call-heavy loop,
+mean of 5 runs), while the AOT path remains the ceiling at **27.4x**.
+
+This release also fixes the two most serious correctness bugs found since
+1.6.0: an IR dead-code-elimination bug that silently deleted loop-counter
+initialization (miscompiling every `+=` loop at `--opt>=2` into an
+infinite loop), and an AOT integer-overflow mismatch where GCC -O2 was
+allowed to assume signed overflow never happens.
+
+### Added
+
+- **x86-64 JIT backend** (`compiler/jit/jit.{h,c}`, Phase 3 / the v2.0
+  roadmap item). Compiles an `IrFunc` to native machine code into a
+  private RW mapping, then flips it to R-X with `mprotect` (W^X: never
+  writable and executable at the same time). The emitted code uses the
+  same register-file frame as the interpreter (`SxlVmFrame` with
+  `ri[]/rf[]/ro[]`), so frames are allocated from the interpreter's free
+  list and calls recurse through `sxl_vm_call` unchanged. Coverage is
+  all-or-nothing per function: LDC/MOV (i64/f64), full i64 integer
+  arithmetic (ADD/SUB/MUL/AND/OR/XOR/SHL/SHR/NEG/BITNOT), f64 SSE2
+  arithmetic (ADD/SUB/MUL/NEG), all int/float comparisons with IEEE-754
+  NaN semantics, I2F/F2I, jumps and returns. Anything else (OBJ registers,
+  calls, indexing) makes the function fall back to the interpreter - the
+  program keeps its exact semantics. Results returned through C box
+  helpers (`sxl_jit_box_i` and friends) so the SysV struct-return ABI is
+  reproduced by the compiler, not hand-coded.
+
+- **`--jit` CLI flag** (`sxl run --jit`). Enables the backend and turns on
+  `[ir]/[jit]` stats reporting; `compiled / fell back / code bytes` shows
+  exactly which functions went native. Functions the JIT cannot lower
+  print nothing special - they just run on the VM as before.
+
+- **`SXL_JIT_DUMP` env var** for hex-dumping the emitted machine code per
+  function (useful with `objdump -D -b binary -m i386:x86-64`).
+
+- **Regression tests** `tests/test_v180.sx` (loop-counter DCE bug,
+  wrap-around semantics, JIT-eligible shapes) and `examples/v1.8_jit.sx`;
+  `make test` additionally runs the v1.8 test under `--opt=2` and `--jit`
+  so every execution path must agree byte-for-byte.
+
+### Fixed
+
+- **IR DCE miscompiled `+=` loops into infinite loops (since 1.6.0,
+  severity: critical).** Both `ir_uses(OP_MOV)` and `dst_gid(OP_MOV)` in
+  `opt.c` unconditionally treated MOV operands as OBJ-file registers.
+  For `MOV k=RK_I64`, DCE therefore believed i64 MOV destinations were
+  never read and deleted the instructions that wrote them - the `ADD_I`
+  feeding `s += i` disappeared and the loop counter stayed at its
+  initialization value forever. Concretely: `sum_to(100)` returned
+  `10`-shaped garbage at `--opt=0/1` and hung at `--opt=2/3`; any
+  function with a loop + `+=` + a `List` return hit the same bug. Both
+  sites now dispatch on `in->k` (the register kind), which is what the
+  dump/deduce path already did. Found by running `--opt=0..3` over the
+  same program and diffing the IR dumps.
+
+- **AOT native output differed from the interpreter on integer overflow
+  (Phase 4, severity: correctness).** The emitted C performed i64
+  arithmetic with plain `*`/`+`, which is UB on signed overflow; GCC -O2
+  exploited the UB and produced a different hash value than the
+  interpreter for the FNV-style `mix` benchmark. The build command now
+  compiles emitted C with `-fwrapv`, which defines two's-complement
+  wrapping - exactly SXL's documented integer semantics - so
+  `sxl build` output is once again byte-identical to `sxl run` (verified
+  on the v1.8 benchmark across JIT/interp/AOT).
+
+- **AOT printed floats as integers when the value came from a function
+  call** (`print(area(2.0))` printed `12` instead of `12.5664`).
+  `expr_is_float_typed` had no `AST_CALL` case, so a call to a function
+  annotated `-> f64` fell through to the integer printf format. It now
+  resolves the callee's return type via `func_ret_lookup`.
+
+- **AOT float formatting no longer dropped the trailing `.0`**
+  (`212.0` printed as `212`). The emitted preamble now carries a
+  `sxl_print_float` helper that mirrors the interpreter's
+  `str_append_float` (integer-valued floats get `%.1f`, everything else
+  `%g`), and `print()` emits one call per argument instead of a single
+  multi-arg printf, so native output is byte-identical to `sxl run` for
+  mixed `print(1, 2.5, "three", True)` argument lists.
+
+- A copy-propagation pass was prototyped for `--opt=2` during this
+  release and deliberately **not shipped**: within-loop-region alias
+  tracking broke straight-line programs and its payoff after DCE/CSE was
+  negligible. The pass exists in git history; the shipped optimizer is
+  unchanged from 1.6.0 apart from the DCE fix.
+
+### Performance
+
+Benchmarked on the v1.8 suite (mix-hash 20M iterations + 100k-iteration
+call loop + fib_iter(90), mean of 5 runs, Linux x86-64, gcc -O2):
+
+| Backend            | Time (mean) | vs VM |
+| ------------------ | ----------: | ----: |
+| AOT native (cc -O2) |     0.030s | 27.4x |
+| JIT x86-64         |     0.196s |  4.1x |
+| Register VM opt=3  |     0.811s |  1.0x |
+| Register VM opt=0  |     0.800s |  1.0x |
+
+All four backends produced byte-identical output on the same program -
+that invariant is what the new tests enforce.
+
 ## [1.7.0] - 2026-12-11
 
 Phase 5 of the roadmap landed: **ownership, borrowing, and an arena

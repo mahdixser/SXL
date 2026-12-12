@@ -6,7 +6,7 @@
 # `network` module, which is part of libc on Linux and ws2_32 on Windows.
 
 CC      ?= gcc
-CFLAGS  ?= -std=c17 -D_GNU_SOURCE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-but-set-variable -Wno-unused-result -Icompiler -Icompiler/lexer -Icompiler/ast -Icompiler/parser -Icompiler/semantic -Icompiler/codegen -Icompiler/ir -Icompiler/core -Itools/sxl
+CFLAGS  ?= -std=c17 -D_GNU_SOURCE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-but-set-variable -Wno-unused-result -Wno-unused-function -Icompiler -Icompiler/lexer -Icompiler/ast -Icompiler/parser -Icompiler/semantic -Icompiler/codegen -Icompiler/ir -Icompiler/jit -Icompiler/core -Itools/sxl
 LDFLAGS ?=
 LDLIBS  ?= -lm
 
@@ -46,6 +46,7 @@ SRC = \
     compiler/ir/ir_build.c \
     compiler/ir/opt.c \
     compiler/ir/vm.c \
+    compiler/jit/jit.c \
     compiler/core/sxl_arena.c \
     tools/sxl/install.c \
     tools/sxl/main.c
@@ -74,6 +75,10 @@ test: $(BIN)
 	./$(BIN) test examples/v1.1_features.sx
 	./$(BIN) test examples/v1.2_features.sx
 	./$(BIN) test examples/v1.7_features.sx
+	./$(BIN) test examples/v1.8_jit.sx
+	./$(BIN) test tests/test_v180.sx
+	./$(BIN) run tests/test_v180.sx --opt=2
+	./$(BIN) run tests/test_v180.sx --jit
 
 clean:
 	rm -f $(BIN) $(OBJ)

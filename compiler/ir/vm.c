@@ -12,6 +12,7 @@
  * OBJ register, so the VM is memory-exact on the typed path.
  */
 #include "ir.h"
+#include "../jit/jit.h"
 #include "../semantic/rt_bridge.h"
 #include <stdlib.h>
 #include <string.h>
@@ -21,6 +22,11 @@
 int sxl_vm_enabled = 1;
 int sxl_ir_stats   = 0;
 int sxl_ir_dump_flag = 0;
+int sxl_jit_enabled = 0;   /* --jit turns this on (Phase 3, v1.8.0) */
+
+/* Per-program JIT context. Lazily created on first use; reset between
+ * program runs alongside the VM registry. */
+static SxlJitCtx *g_jit_ctx = NULL;
 
 /* ---- function registry (per program run) ---- */
 /* The registry is shared with the Phase-2 inliner (opt.c). */
@@ -31,7 +37,12 @@ static int g_ir_registry_cap;
 #define g_fn_count   g_ir_registry_n
 #define g_fn_cap     g_ir_registry_cap
 
-void sxl_vm_registry_reset(void) { g_fn_count = 0; }
+void sxl_vm_registry_reset(void) {
+    g_fn_count = 0;
+    /* Free the JIT ctx so its mmap'd exec memory is released; a fresh one
+     * is created on the next registry_add if --jit is still on. */
+    if (g_jit_ctx) { sxl_jit_ctx_free(g_jit_ctx); g_jit_ctx = NULL; }
+}
 void sxl_vm_registry_add(IrFunc *fn) {
     if (g_fn_count >= g_fn_cap) {
         g_fn_cap = g_fn_cap ? g_fn_cap * 2 : 16;
@@ -41,6 +52,13 @@ void sxl_vm_registry_add(IrFunc *fn) {
     int idx = g_fn_count++;
     sxl_vm_registry_patch(fn, idx);
     if (sxl_ir_dump_flag) sxl_ir_dump(fn);
+    /* Phase 3 (v1.8.0): JIT-compile the function if the user opted in with
+     * --jit. The JIT bails (leaves jit_entry NULL) on any unsupported op,
+     * so the interpreter transparently takes over for those functions. */
+    if (sxl_jit_enabled) {
+        if (!g_jit_ctx) g_jit_ctx = sxl_jit_ctx_new();
+        sxl_jit_compile(g_jit_ctx, fn);
+    }
 }
 IrFunc *sxl_vm_registry_lookup(const char *name) {
     for (int i = 0; i < g_fn_count; i++)
@@ -103,17 +121,19 @@ void sxl_vm_stats_report(void) {
     fprintf(stderr, "[ir] functions compiled: %d\n", g_fn_count);
     fprintf(stderr, "[ir] vm calls: %d, dynamic calls: %d\n",
             g_stat_vm_calls, g_stat_dyn_calls);
+    if (sxl_jit_enabled && g_jit_ctx) {
+        SxlJitStats js;
+        sxl_jit_stats(g_jit_ctx, &js);
+        fprintf(stderr, "[jit] compiled: %d, fell back: %d, code: %zu bytes\n",
+                js.compiled, js.fell_back, js.code_bytes);
+    }
 }
 
 /* ---- frame ----
  * Register files come from a free-list pool: each activation grabs one
  * block (recursion pulls fresh blocks up to max depth, sibling calls reuse
  * released ones), so steady-state calls cost zero mallocs. */
-typedef struct {
-    s64      *ri;
-    f64      *rf;
-    SxlValue *ro;
-} VmFrame;
+typedef SxlVmFrame VmFrame;
 
 typedef struct FrameBlock {
     struct FrameBlock *next;
@@ -209,6 +229,25 @@ SxlValue sxl_vm_call(IrFunc *fn, SxlValue *args, int n_args,
                 f.rf[p] = v; break; }
             case RK_OBJ: f.ro[p] = sxl_rt_retain(av); break;
         }
+    }
+
+    /* Phase 3 (v1.8.0): if the JIT compiled this function, jump straight
+     * into the native code. The JIT'd entry takes the frame, globals, loc
+     * and ok ptr; it runs the whole body and returns a boxed result. On
+     * return we just release the frame and hand the result back. */
+    if (fn->jit_entry) {
+        SxlJitEntry je = (SxlJitEntry)fn->jit_entry;
+        SxlValue r = je(&f, globals, loc, ok);
+        /* Release OBJ registers the JIT didn't touch (it doesn't manage
+         * refcounts). For a pure-i64/f64 function there are none; for one
+         * that took OBJ params we must release them. The JIT all-or-nothing
+         * policy guarantees no OBJ regs are used inside, but params may
+         * still be OBJ-typed - release them. */
+        for (s32 p = 0; p < fn->n_params; p++)
+            if (fn->param_kinds[p] == RK_OBJ) sxl_rt_release(f.ro[p]);
+        for (s32 i = fn->n_params; i < fn->n_obj; i++) sxl_rt_release(f.ro[i]);
+        frame_recycle(base);
+        return r;
     }
 
     SxlValue result = {0}; result.kind = VAL_NONE;

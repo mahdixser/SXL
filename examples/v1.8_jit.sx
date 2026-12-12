@@ -1,0 +1,44 @@
+# v1.8.0 - Phase 3: x86-64 JIT backend + Phase 2/4 hardening.
+#
+# Every function below is pure-typed numeric code: exactly the shape the
+# JIT lowers to real machine code (run with `sxl run --jit`, add --ir-stats
+# to see [jit] compiled/fell-back counts). The same file runs unchanged on
+# the interpreter and compiles to a native binary with `sxl build` - all
+# three paths produce byte-identical output.
+
+# --- JIT-compiled: straight-line arithmetic, branches, loops ---
+
+def fib_iter(n: i64) -> i64:
+    if n < 2:
+        return n
+    a: i64 = 0
+    b: i64 = 1
+    i: i64 = 2
+    while i <= n:
+        c: i64 = a + b
+        a = b
+        b = c
+        i += 1
+    return b
+
+def gcd(a: i64, b: i64) -> i64:
+    while b != 0:
+        t: i64 = b
+        b = a % b
+        a = t
+    return a
+
+def mix_hash(x: i64) -> i64:
+    # FNV-style integer mixing; exercises XOR/shift/mul wrap-around
+    h: i64 = 1469598103934665603
+    i: i64 = 0
+    while i < x:
+        h = (h ^ i) * 1099511628211
+        h = h & 9223372036854775807
+        i += 1
+    return h
+
+print(fib_iter(30))       # 832040
+print(gcd(1071, 462))     # 21
+print(mix_hash(1000))     # deterministic wrap-around hash
+print(fib_iter(90))       # 2880067194370816120 (fits in i64)

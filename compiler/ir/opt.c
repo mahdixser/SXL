@@ -21,6 +21,7 @@
 #include "ir.h"
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 
 int sxl_opt_level = 3;
 
@@ -60,7 +61,18 @@ static bool op_impure(u8 op) {
 static void ir_uses(IrFunc *fn, IrInstr *in, s32 use[4]) {
     use[0] = use[1] = use[2] = use[3] = -1;
     switch (in->op) {
-        case OP_MOV: case OP_UNBOX:
+        case OP_MOV:
+            /* MOV's source register is in the file named by in->k, NOT
+             * always OBJ. The previous code always used gid_o, which made
+             * DCE believe i64/f64 MOV sources were never read - and so it
+             * removed the instructions that wrote them (e.g. the ADD_I
+             * feeding `s += i`), silently deleting the loop body. This
+             * was the root cause of the infinite-loop bug on opt>=2. */
+            if (in->k == RK_F64) use[0] = gid_f(fn, in->b);
+            else if (in->k == RK_OBJ) use[0] = gid_o(fn, in->b);
+            else use[0] = gid_i(fn, in->b);
+            break;
+        case OP_UNBOX:
             use[0] = gid_o(fn, in->b); break;
         case OP_BOX:
             if (in->k == RK_I64) use[0] = gid_i(fn, in->b);
@@ -184,9 +196,20 @@ static s32 dst_gid(IrFunc *fn, IrInstr *in) {
         case OP_FLOORDIV_F: case OP_MOD_F: case OP_POW_F:
         case OP_GET_LIST_F:
             return gid_f(fn, in->a);
-        case OP_LDC_OBJ: case OP_BOX: case OP_MOV:
+        case OP_LDC_OBJ: case OP_BOX:
         case OP_GET_LIST_O: case OP_BUILD_LIST:
             return gid_o(fn, in->a);
+        case OP_MOV:
+            /* MOV's destination is in the file named by in->k, NOT always
+             * OBJ. The previous code always returned gid_o, which made DCE
+             * believe i64/f64 MOV destinations were never written to the
+             * file the rest of the code reads them from - so it deleted
+             * the MOV that initialized a loop counter (reg 1 = reg 2),
+             * leaving the counter as garbage and breaking the loop. Mirror
+             * of the ir_uses(OP_MOV) bug fixed above. */
+            if (in->k == RK_F64) return gid_f(fn, in->a);
+            if (in->k == RK_OBJ) return gid_o(fn, in->a);
+            return gid_i(fn, in->a);
         case OP_UNBOX:
             return in->k == RK_I64 ? gid_i(fn, in->a)
                  : in->k == RK_F64 ? gid_f(fn, in->a) : -1;

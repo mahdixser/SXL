@@ -726,6 +726,14 @@ static bool expr_is_float_typed(Emitter *e, const AstNode *n) {
         const SxlType *t = sym_lookup(e, n->u.name.name, n->u.name.len);
         return t && (t->kind == SXLT_F32 || t->kind == SXLT_F64);
     }
+    if (n->kind == AST_CALL && n->u.call.callee && n->u.call.callee->kind == AST_NAME) {
+        /* A call to a typed user function: its return type tells us the
+         * value's kind. This fixes `print(area(2.0))` printing as an int
+         * when area returns f64. */
+        const SxlType *rt = func_ret_lookup(e,
+            n->u.call.callee->u.name.name, n->u.call.callee->u.name.len);
+        return rt && (rt->kind == SXLT_F32 || rt->kind == SXLT_F64);
+    }
     if (n->kind == AST_INDEX) {
         const SxlType *ct = sym_list_of(e, n->u.index.obj);
         if (!ct) ct = sym_dict_of(e, n->u.index.obj);
@@ -865,40 +873,33 @@ static void emit_call(Emitter *e, const AstNode *n) {
             }
             /* Emit a printf with a format chosen per argument. We support one
              * or more scalar arguments. */
-            fputs("printf(\"", e->out);
-            for (size_t i = 0; i < n->u.call.arg_count; i++) {
-                if (i) fputs(" ", e->out);
-                const AstNode *a = n->u.call.args[i];
-                if (expr_is_string_typed(e, a)) fputs("%s", e->out);
-                else if (expr_is_bool_typed(e, a)) fputs("%s", e->out);
-                else if (expr_is_float_typed(e, a)) fputs("%g", e->out);
-                else fputs("%lld", e->out);
-            }
-            fputs("\\n\"", e->out);
+            /* Emit one comma-expression of printfs so the whole thing is a
+             * single C expression (AST_EXPR_STMT will tack on the trailing
+             * semicolon). Float args use sxl_print_float to match the
+             * interpreter's trailing-.0 formatting. */
+            fputs("(", e->out);
             for (size_t i = 0; i < n->u.call.arg_count; i++) {
                 const AstNode *a = n->u.call.args[i];
-                fputs(", ", e->out);
+                if (i) fputs(", fputc(' ', stdout), ", e->out);
                 if (expr_is_string_typed(e, a)) {
+                    fputs("printf(\"%s\", ", e->out);
                     emit_expr(e, a);
+                    fputs(")", e->out);
                 } else if (expr_is_bool_typed(e, a)) {
-                    fputs("((", e->out);
+                    fputs("printf(\"%s\", ((", e->out);
                     emit_expr(e, a);
-                    fputs(") ? \"True\" : \"False\")", e->out);
+                    fputs(") ? \"True\" : \"False\"))", e->out);
                 } else if (expr_is_float_typed(e, a)) {
-                    /* %g expects double; widening sxl_f32->double is lossless. */
-                    fputs("(double)(", e->out);
+                    fputs("sxl_print_float((double)(", e->out);
                     emit_expr(e, a);
-                    fputs(")", e->out);
+                    fputs("))", e->out);
                 } else {
-                    /* Integer: cast to long long so the %lld format is correct
-                     * regardless of whether sxl_i64 is `long` or `long long`
-                     * on the target platform. */
-                    fputs("(long long)(", e->out);
+                    fputs("printf(\"%lld\", (long long)(", e->out);
                     emit_expr(e, a);
-                    fputs(")", e->out);
+                    fputs("))", e->out);
                 }
             }
-            fputs(")", e->out);
+            fputs(", fputc('\\n', stdout))", e->out);
             return;
         }
     }
@@ -1673,6 +1674,21 @@ static void emit_preamble(Emitter *e, const char *src_file) {
         "#endif\n"
         "static sxl_f64 sxl_pow_d(sxl_f64 b, sxl_f64 e) { return pow(b, e); }\n"
         "#define sxl_pow(b, e) sxl_pow_d((sxl_f64)(b), (sxl_f64)(e))\n"
+        "\n"
+        "/* Float printing that matches the SXL interpreter's formatting:\n"
+        " * integer-valued floats get a trailing .0 (212.0, not 212), and\n"
+        " * everything else uses %%g. This is what print() calls for f32/f64\n"
+        " * arguments so native output is byte-identical to `sxl run`. */\n"
+        "#if defined(__GNUC__) || defined(__clang__)\n"
+        "__attribute__((unused))\n"
+        "#endif\n"
+        "static void sxl_print_float(sxl_f64 f) {\n"
+        "    if (f == (sxl_f64)(sxl_i64)f && fabs(f) < 1e16) {\n"
+        "        printf(\"%%.1f\", (double)f);\n"
+        "    } else {\n"
+        "        printf(\"%%g\", (double)f);\n"
+        "    }\n"
+        "}\n"
         "\n",
         SXL_VERSION_STRING, src_file);
 }

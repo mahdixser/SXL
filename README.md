@@ -147,7 +147,11 @@ print("mean:", statistics.mean([2, 4, 4, 5, 5, 7, 9]))
 ```bash
 sxl main.sx                       # run a program (default)
 sxl run main.sx --release         # run with optimisation hint
-sxl build main.sx                 # ahead-of-time build (roadmap)
+sxl run main.sx --jit             # run on the x86-64 JIT (typed numeric
+                                  #   functions execute as machine code;
+                                  #   unsupported ones stay on the VM)
+sxl run main.sx --ir-stats        # show [ir]/[jit] compilation stats
+sxl build main.sx                 # ahead-of-time build to a native binary
 sxl check main.sx                 # parse and report, no execution
 sxl format main.sx                # emit the source (basic formatter)
 sxl init my_project               # scaffold a new project
@@ -163,6 +167,19 @@ sxl uninstall                     # remove the installed sxl from PATH
 sxl --version
 sxl --help
 ```
+
+### Execution paths (v1.8.0)
+
+The same program runs through three backends with byte-identical output:
+
+- **Interpreter / register VM** (default). Typed functions lower to a
+  register IR (`--ir-dump` to inspect); everything else tree-walks.
+- **x86-64 JIT** (`--jit`). Pure-typed numeric functions are compiled to
+  machine code at load time - about 4x faster than the VM on
+  arithmetic-heavy loops. Functions the JIT cannot lower (dynamic data,
+  calls) transparently stay on the VM.
+- **AOT native** (`sxl build`). Emits C and compiles it with
+  `cc -O2 -fwrapv`; roughly 27x faster than the VM on the same workload.
 
 ## Project layout
 

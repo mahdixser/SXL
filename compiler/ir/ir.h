@@ -33,6 +33,16 @@ typedef int32_t  s32;
 typedef int64_t  s64;
 typedef double   f64;
 
+/* The per-activation frame passed to both the interpreter (vm.c) and the
+ * JIT'd code (jit.c). Three parallel register files: unboxed i64, unboxed
+ * f64, and boxed SxlValue. The JIT loads these three pointers once at
+ * entry and addresses registers as [ptr + idx*8]. */
+typedef struct {
+    s64      *ri;
+    f64      *rf;
+    SxlValue *ro;
+} SxlVmFrame;
+
 /* ---- register kinds ---- */
 typedef enum {
     RK_I64,   /* unboxed 64-bit int; bools live here as 0/1 */
@@ -151,6 +161,12 @@ typedef struct {
     char     **names;  s32 n_names,  cap_names;    /* name table */
     IrBuiltin *builtins; s32 n_builtins, cap_builtins;
     SxlType   *ret_type;    /* resolved annotation, for Phase-2/3 passes */
+
+    /* Phase 3 (v1.8.0): if the JIT successfully compiled this function,
+     * jit_entry points to the native code; the VM calls it instead of the
+     * interpreter loop. NULL means "use the interpreter". The JIT ctx owns
+     * the underlying memory; this is just a borrowed pointer. */
+    void *jit_entry;
 } IrFunc;
 
 /* ---- build API (ir_build.c) ----
@@ -184,6 +200,7 @@ void    sxl_vm_stats_report(void);
 void    sxl_ir_dump(IrFunc *fn);
 extern int sxl_vm_enabled;          /* --no-vm turns this off */
 extern int sxl_ir_stats;            /* --ir-stats turns this on  */
+extern int sxl_jit_enabled;         /* --jit turns on the x86-64 JIT (Phase 3, v1.8.0) */
 extern int sxl_ir_dump_flag;        /* --ir-dump prints every compiled fn */
 
 #endif /* SXL_IR_H */
