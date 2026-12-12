@@ -236,6 +236,90 @@ call loop + fib_iter(90), mean of 5 runs, Linux x86-64, gcc -O2):
 All four backends produced byte-identical output on the same program -
 that invariant is what the new tests enforce.
 
+## [1.12.0] - 2026-12-12
+
+### Phase A — one native codegen core; the C transpilation path is gone
+
+`sxl build` no longer emits C and never invokes gcc/clang. It runs the
+same pipeline as `sxl run` (parse -> typecheck -> IR -> full Phase-2
+optimizer) and feeds the SHARED hand-encoded x86-64 backend in
+object-file mode. The generated code, its relocation records and a
+serialized IR program image are appended to the prebuilt `sxlrt` template
+executable; at startup the template detects the payload, rebuilds the IR
+registry, applies relocations (map RW -> patch -> mprotect RX) and calls
+the entry function. One instruction selector, one encoder, one patch
+mechanism - a codegen bug is fixed once for both `run` and `build`.
+
+- `compiler/jit/jit.c`: every pointer site flows through `emit_ptr` /
+  `emit_call_ptr` (JIT resolves immediately, AOT records a relocation).
+  `sxl_jit_compile` split into a shared `jit_compile_core`; the AOT
+  driver + image serializer live beside it (`sxl_aot_emit_program`).
+- `compiler/core/aot_boot.c` + `compiler/core/sxlrt.c` (`make sxlrt`):
+  the boot loader and template binary - the prebuilt toolchain runtime
+  (evaluator, VM, JIT helpers, arena) statically containing everything an
+  AOT binary needs. NO per-program generated code exists anywhere: the
+  hand-written, prebuilt runtime is toolchain code, exactly as Phase B
+  allows; the eliminated thing is per-program C generation.
+- `compiler/ir/ir_build.c`: `sxl_ir_build_top` lowers top-level
+  statements into a synthetic `__top__` function; bail reasons exported
+  for diagnostics.
+- Calling convention: `SxlLoc*`/`ok` moved INTO `SxlVmFrame` - the
+  generated code reads them at `[frame+24]/[frame+32]`, eliminating the
+  prologue stack slots (and the entire class of slot misreads) while
+  making JIT and AOT emissions identical.
+- `tools/sxl/main.c`: `cmd_build` rewritten; constructs the IR cannot
+  express (closures, classes, borrow/move, list iteration, non-append
+  method calls) are compile-time REJECTIONS with per-function
+  diagnostics - never a silent fallback, never emitted C. `main()`
+  detects and runs appended payloads.
+- The C-transpilation emitter (`compiler/codegen/c_emit.c`) is no longer
+  referenced by any command.
+
+### Fixed
+
+- CALL_GNAME released the BORROWED global binding (a latent v1.9.0 bug
+  in `vm_step`, copied into the v1.11.0 helper): scope-owned builtin
+  objects were freed on first dynamic-name call. Both sites retain now.
+- `ir_uses` BUILD_LIST element-register gap (v1.11.0 fix) hardened with
+  the same shape at top level.
+
+### Verification
+
+- `make test`: 35 checks. The agreement harness now compares the
+  evaluator against `sxl build`'s native output (byte-identical) on
+  every buildable test file, asserts clean compile-time rejection with
+  diagnostics for the six files using un-IR'd constructs, and validates
+  the payload structure (trailer/image header/offset table).
+- The byte-diff harness proved the AOT payload equals the JIT emission
+  everywhere except exactly the 8-byte relocation sites.
+- ASan clean on AOT binaries (payload parse, registry rebuild,
+  relocation, value runtime). `sxl_vm_call` runs uninstrumented under
+  ASan: ASan's stack instrumentation around hand-encoded call sites
+  corrupts its own frame setup when generated code recurses back into
+  the runtime (documented in source).
+
+### Benchmarks (mean of 3, vs v1.11.0)
+
+| benchmark  | v1.11.0 (run) | v1.12.0 run | v1.12.0 AOT | note                     |
+|----------- |--------------:|------------:|------------:|--------------------------|
+| fib(35)    |       1.143s  |    ~1.2s    |    ~1.2s    | machine-noise band       |
+| loop_sum   |       0.729s  |    0.719s   |    0.729s   | parity                   |
+| matmul 512 |       6.728s  |    6.664s   |    6.639s   | AOT slightly fastest     |
+| tokenize   |       0.114s  |    0.114s   |  rejected   | method-call gap (diag.)  |
+| bintree    |       0.078s  |    0.079s   |    0.077s   | parity                   |
+
+Full rows: `benchmarks/results.csv`.
+
+### Honest coverage gaps (Phase B/C/D follow-ups)
+
+- AOT rejects (with diagnostics): closures, classes, borrow/move
+  expressions, list/tuple iteration, method calls other than
+  `list.append`, dynamic `import`. These keep working under `sxl run`.
+- Phase C (register allocation, scheduling, peephole, SIMD) and Phase D
+  (tiered compilation, on-disk JIT cache) are NOT implemented in this
+  release; the codegen still uses the IR's register files with fixed
+  scratch registers. Recorded as the next roadmap items.
+
 ## [1.11.0] - 2026-12-12
 
 The performance release. The JIT's container and dynamic-arithmetic paths

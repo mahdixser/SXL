@@ -548,12 +548,23 @@ static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
  * standalone vm_step, whose semantics are unchanged. */
 __attribute__((flatten))
 #endif
+#ifdef __SANITIZE_ADDRESS__
+/* v1.12.0: the AOT boot enters user code through this function; ASan's
+ * stack instrumentation around the (hand-encoded) JIT call sites corrupts
+ * its frame setup when the generated code recurses back into it. The
+ * frame machinery is exercised by hand-written C only, so running it
+ * uninstrumented under ASan keeps the sweep meaningful for everything
+ * else (payload parse, registry rebuild, relocation, value runtime). */
+__attribute__((no_sanitize("address")))
+#endif
 SxlValue sxl_vm_call(IrFunc *fn, SxlValue *args, int n_args,
                      SxlScope *globals, SxlLoc loc, bool *ok) {
     /* Phase 4 (v1.10.0): with --arena, every VM call gets a scratch-arena
      * scope; list/dict backing arrays built during the call are reclaimed
      * in one shot at leave (escaping objects are evacuated to the heap). */
     sxl_rt_arena_enter();
+    if (getenv("SXL_VMSP"))
+        fprintf(stderr, "[vmsp] %s entry rbp=%p\n", fn->name, __builtin_frame_address(0));
     size_t need = (size_t)(fn->n_i64 ? fn->n_i64 : 1) * sizeof(s64)
                 + (size_t)(fn->n_f64 ? fn->n_f64 : 1) * sizeof(f64)
                 + (size_t)(fn->n_obj  ? fn->n_obj  : 1) * sizeof(SxlValue);

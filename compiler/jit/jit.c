@@ -1224,16 +1224,8 @@ static void emit_op_helper(JitCompiler *c, IrInstr *in) {
 
 /* ---- the main compile loop ---- */
 
-static int g_all_helper = -1;
 static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
     pom_add(&c->pc_off, pc, eb_pos(&c->code));
-    if (g_all_helper < 0) g_all_helper = getenv("SXL_JIT_ALLH") ? 0 : 1;  /* 0 => helpers only */
-    if (!g_all_helper && in->op != OP_CALL_USER && in->op != OP_CALL_GNAME &&
-        in->op != OP_CALL_BUILTIN && in->op != OP_CALL_DYN && in->op != OP_RET &&
-        in->op != OP_JMP && in->op != OP_JMPIF && in->op != OP_JMPIFNOT) {
-        emit_op_helper(c, in);
-        return;
-    }
     switch (in->op) {
         case OP_LDC_I: {
             mov_imm64(&c->code, RAX, (uint64_t)in->imm);
