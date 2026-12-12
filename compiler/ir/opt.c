@@ -3,20 +3,33 @@
  *
  * Each pass is independent and toggleable through --opt=N:
  *   level 1: constant folding on prologue-constant registers
- *   level 2: + dead code elimination, CSE within straight-line regions,
- *            strength reduction (x * 2^k -> x << k)
- *   level 3: + inlining of small straight-line functions with i64 params
+ *   level 2: + general constant propagation & folding in straight-line
+ *            regions, copy propagation, dead code elimination (to
+ *            fixpoint), LICM (loop-invariant code motion), CSE within
+ *            straight-line regions, strength reduction (x * 2^k -> x << k)
+ *   level 3: + inlining of small straight-line functions with i64/f64 params
  *
  * Safety rules:
  *   - ops that can raise runtime errors (indexing, unbox, division, ...)
- *     are never removed or duplicated - their error behaviour is semantics;
- *   - constant folding ONLY trusts the prologue constant table (registers
- *     written once at frame setup, never by code) - a linear scan cannot
- *     reason about loop-carried values, so nothing else is propagated;
+ *     are never *removed or duplicated* by CSE/DCE - their error behaviour
+ *     is semantics. Constant folding may only rewrite them when the folded
+ *     operands prove the error case impossible (e.g. a division whose
+ *     divisor is a non-zero constant);
+ *   - the constant/copy propagation map is cleared at every jump target and
+ *     every unconditional jump, and on every impure op - a region is only
+ *     ever entered through a single predecessor, so loop-carried values can
+ *     never leak into a fold across a back-edge;
  *   - DCE uses file-aware global register ids (i64/f64/obj files are
  *     separate namespaces);
- *   - inlining accepts only straight-line, side-effect-free callees with
- *     typed i64 parameters.
+ *   - LICM hoists only pure, non-trapping instructions from the straight
+ *     spine of a loop body, whose destination is written exactly once in
+ *     the whole function and is not touched by the loop header, and whose
+ *     operands are defined before the loop or by already-hoisted
+ *     instructions (see pass_licm);
+ *   - inlining accepts only straight-line callees with typed i64/f64
+ *     parameters; trapping ops inside the callee are fine because inlining
+ *     *moves* (never duplicates) the body - it executes exactly as often
+ *     as the call it replaces.
  */
 #include "ir.h"
 #include <stdlib.h>
@@ -74,7 +87,7 @@ static void ir_uses(IrFunc *fn, IrInstr *in, s32 use[4]) {
             break;
         case OP_UNBOX:
             use[0] = gid_o(fn, in->b); break;
-        case OP_BOX:
+        case OP_BOX: case OP_BOX_RELEASE:
             if (in->k == RK_I64) use[0] = gid_i(fn, in->b);
             else if (in->k == RK_F64) use[0] = gid_f(fn, in->b);
             else use[0] = gid_o(fn, in->b);
@@ -89,8 +102,9 @@ static void ir_uses(IrFunc *fn, IrInstr *in, s32 use[4]) {
             use[0] = gid_f(fn, in->b); break;
         case OP_ADD_I: case OP_SUB_I: case OP_MUL_I: case OP_AND_I:
         case OP_OR_I: case OP_XOR_I: case OP_SHL_I: case OP_SHR_I:
+        case OP_DIV_I: case OP_FLOORDIV_I: case OP_MOD_I: case OP_POW_I:
             use[0] = gid_i(fn, in->b); use[1] = gid_i(fn, in->c); break;
-        case OP_ADD_F: case OP_SUB_F: case OP_MUL_F:
+        case OP_ADD_F: case OP_SUB_F: case OP_MUL_F: case OP_DIV_F:
         case OP_FLOORDIV_F: case OP_MOD_F: case OP_POW_F:
             use[0] = gid_f(fn, in->b); use[1] = gid_f(fn, in->c); break;
         case OP_EQ_I: case OP_NE_I: case OP_LT_I: case OP_GT_I:
@@ -189,15 +203,21 @@ static s32 dst_gid(IrFunc *fn, IrInstr *in) {
         case OP_EQ_I: case OP_NE_I: case OP_LT_I: case OP_GT_I:
         case OP_LE_I: case OP_GE_I: case OP_EQ_F: case OP_NE_F:
         case OP_LT_F: case OP_GT_F: case OP_LE_F: case OP_GE_F:
+        case OP_FLOORDIV_I: case OP_MOD_I: case OP_POW_I:
         case OP_TRUTHY: case OP_LEN: case OP_GET_LIST_I:
+        case OP_CMP_OBJ:
             return gid_i(fn, in->a);
         case OP_LDC_F: case OP_NEG_F: case OP_I2F:
         case OP_ADD_F: case OP_SUB_F: case OP_MUL_F:
         case OP_FLOORDIV_F: case OP_MOD_F: case OP_POW_F:
+        case OP_DIV_I:          /* int/int division produces an f64 result */
         case OP_GET_LIST_F:
             return gid_f(fn, in->a);
         case OP_LDC_OBJ: case OP_BOX:
         case OP_GET_LIST_O: case OP_BUILD_LIST:
+        case OP_INDEX_DYN: case OP_GET_STRCHAR: case OP_GET_GLOBAL:
+        case OP_CALL_USER: case OP_CALL_BUILTIN: case OP_CALL_GNAME:
+        case OP_CALL_DYN: case OP_CALL_METHOD: case OP_BIN_DYN: case OP_UN_DYN:
             return gid_o(fn, in->a);
         case OP_MOV:
             /* MOV's destination is in the file named by in->k, NOT always
@@ -218,8 +238,291 @@ static s32 dst_gid(IrFunc *fn, IrInstr *in) {
     }
 }
 
-/* ---------- pass 2a: dead code elimination ---------- */
-static void pass_dce(IrFunc *fn) {
+/* ---------- pass 2a': general constant propagation + copy propagation ----------
+ *
+ * Walks the function in layout order and maintains, per register, one of:
+ *   - unknown
+ *   - known i64/f64 constant (from LDC_I/LDC_F, or a folded result)
+ *   - copy of another same-kind register (from MOV)
+ * Uses of known-constant operands in pure ops are folded in place; uses of
+ * copy sources are rewritten to read the source directly (which lets DCE
+ * delete the MOV afterwards). The map is cleared:
+ *   - at every jump target and every unconditional JMP (a region is only
+ *     ever entered through a single predecessor, so loop-carried values
+ *     can never reach a fold across a back-edge);
+ *   - on every impure op (it may write registers we don't model);
+ *   - whenever a register is rewritten (its constant/copy entry and every
+ *     copy *from* it are invalidated).
+ * Trapping ops are folded only when the trap case is provably impossible:
+ * DIV/MOD by a non-zero constant, shifts by a constant in [0, 63], F2I of
+ * a float that fits in s64. */
+typedef enum { CV_UNKNOWN, CV_ICONST, CV_FCONST, CV_COPY } CvKind;
+
+typedef struct {
+    CvKind *kind;
+    s64    *iv;
+    f64    *fv;
+    s32    *src;        /* CV_COPY: source gid */
+    s32     G;
+} ConstMap;
+
+static void cmap_init(ConstMap *m, s32 G) {
+    m->G = G;
+    m->kind = calloc((size_t)G + 1, sizeof(CvKind));
+    m->iv   = calloc((size_t)G + 1, sizeof(s64));
+    m->fv   = calloc((size_t)G + 1, sizeof(f64));
+    m->src  = calloc((size_t)G + 1, sizeof(s32));
+}
+static void cmap_free(ConstMap *m) {
+    free(m->kind); free(m->iv); free(m->fv); free(m->src);
+}
+static void cmap_clear(ConstMap *m) {
+    for (s32 g = 0; g < m->G; g++) m->kind[g] = CV_UNKNOWN;
+}
+/* register g was rewritten: drop its entry and every copy sourced from it */
+static void cmap_kill(ConstMap *m, s32 g) {
+    m->kind[g] = CV_UNKNOWN;
+    for (s32 q = 0; q < m->G; q++)
+        if (m->kind[q] == CV_COPY && m->src[q] == g) m->kind[q] = CV_UNKNOWN;
+}
+
+/* resolve a use operand through the copy map (chains followed, bounded) */
+static s32 cmap_resolve(ConstMap *m, s32 g) {
+    int depth = 0;
+    while (m->kind[g] == CV_COPY && depth++ < 8)
+        g = m->src[g];
+    return g;
+}
+
+static void pass_constprop(IrFunc *fn, int *changes) {
+    s32 G = GIDS(fn);
+    ConstMap m; cmap_init(&m, G);
+    /* jump-target bitmap: a region boundary */
+    char *target = calloc((size_t)fn->n_code + 1, 1);
+    for (s32 pc = 0; pc < fn->n_code; pc++) {
+        u8 op = fn->code[pc].op;
+        if (op == OP_JMP || op == OP_JMPIF || op == OP_JMPIFNOT) {
+            s64 t = fn->code[pc].imm;
+            if (t >= 0 && t < fn->n_code) target[t] = 1;
+        }
+    }
+    for (s32 pc = 0; pc < fn->n_code; pc++) {
+        IrInstr *in = &fn->code[pc];
+        u8 op = in->op;
+        if (target[pc]) cmap_clear(&m);
+        if (op == OP_JMP) { cmap_clear(&m); continue; }
+        if (op_impure(op)) {
+            /* impure op: mapping dies, its dst (if any) is untracked too */
+            cmap_clear(&m);
+            continue;
+        }
+        switch (op) {
+            case OP_LDC_I: {
+                s32 d = gid_i(fn, in->a);
+                cmap_kill(&m, d);
+                m.kind[d] = CV_ICONST; m.iv[d] = in->imm;
+                break; }
+            case OP_LDC_F: {
+                s32 d = gid_f(fn, in->a);
+                cmap_kill(&m, d);
+                m.kind[d] = CV_FCONST; m.fv[d] = in->fimm;
+                break; }
+            case OP_MOV: {
+                s32 d, s;
+                if (in->k == RK_F64)      { d = gid_f(fn, in->a); s = gid_f(fn, in->b); }
+                else if (in->k == RK_OBJ) { d = gid_o(fn, in->a); s = gid_o(fn, in->b); }
+                else                      { d = gid_i(fn, in->a); s = gid_i(fn, in->b); }
+                cmap_kill(&m, d);
+                /* resolve the source through existing copies */
+                s32 rs = cmap_resolve(&m, s);
+                CvKind sk = m.kind[rs];
+                if (sk == CV_ICONST && in->k != RK_OBJ) {
+                    in->op = OP_LDC_I; in->imm = m.iv[rs]; in->b = in->c = 0;
+                    m.kind[d] = CV_ICONST; m.iv[d] = in->imm;
+                    (*changes)++;
+                } else if (sk == CV_FCONST && in->k != RK_OBJ) {
+                    in->op = OP_LDC_F; in->fimm = m.fv[rs]; in->b = in->c = 0;
+                    m.kind[d] = CV_FCONST; m.fv[d] = in->fimm;
+                    (*changes)++;
+                } else {
+                    /* record the copy (obj copies too: rewriting their uses
+                     * is refcount-neutral, DCE deletes the dead MOV) */
+                    m.kind[d] = CV_COPY; m.src[d] = rs;
+                }
+                break; }
+            case OP_ADD_I: case OP_SUB_I: case OP_MUL_I: case OP_AND_I:
+            case OP_OR_I: case OP_XOR_I: case OP_SHL_I: case OP_SHR_I: {
+                s32 b = gid_i(fn, in->b), c = gid_i(fn, in->c);
+                s32 rb = cmap_resolve(&m, b), rc = cmap_resolve(&m, c);
+                /* rewrite copy sources so DCE can remove the MOVs */
+                if (m.kind[rb] != CV_ICONST && rb != b) { in->b = rb; (*changes)++; }
+                if (m.kind[rc] != CV_ICONST && rc != c) { in->c = rc; (*changes)++; }
+                if (m.kind[rb] == CV_ICONST && m.kind[rc] == CV_ICONST) {
+                    s64 x = m.iv[rb], y = m.iv[rc], r = 0;
+                    bool fold = true;
+                    switch (op) {
+                        case OP_ADD_I: r = x + y; break;
+                        case OP_SUB_I: r = x - y; break;
+                        case OP_MUL_I: r = x * y; break;
+                        case OP_AND_I: r = x & y; break;
+                        case OP_OR_I:  r = x | y; break;
+                        case OP_XOR_I: r = x ^ y; break;
+                        case OP_SHL_I: if (y >= 0 && y <= 63) r = (s64)((uint64_t)x << y); else fold = false; break;
+                        case OP_SHR_I: if (y >= 0 && y <= 63) r = x >> y; else fold = false; break;
+                        default: fold = false; break;
+                    }
+                    if (fold) {
+                        s32 d = gid_i(fn, in->a);
+                        cmap_kill(&m, d);
+                        in->op = OP_LDC_I; in->imm = r; in->b = in->c = 0;
+                        m.kind[d] = CV_ICONST; m.iv[d] = r;
+                        (*changes)++;
+                    }
+                }
+                break; }
+            case OP_FLOORDIV_I: case OP_MOD_I: {
+                s32 rb = cmap_resolve(&m, gid_i(fn, in->b));
+                s32 rc = cmap_resolve(&m, gid_i(fn, in->c));
+                if (m.kind[rb] == CV_ICONST && m.kind[rc] == CV_ICONST && m.iv[rc] != 0) {
+                    s64 x = m.iv[rb], y = m.iv[rc], r;
+                    if (op == OP_FLOORDIV_I) r = x / y;
+                    else {
+                        r = x % y;
+                        if (r != 0 && ((r < 0) != (y < 0))) r += y;  /* Python-style */
+                    }
+                    s32 d = gid_i(fn, in->a);
+                    cmap_kill(&m, d);
+                    in->op = OP_LDC_I; in->imm = r; in->b = in->c = 0;
+                    m.kind[d] = CV_ICONST; m.iv[d] = r;
+                    (*changes)++;
+                }
+                break; }
+            case OP_ADD_F: case OP_SUB_F: case OP_MUL_F: {
+                s32 rb = cmap_resolve(&m, gid_f(fn, in->b));
+                s32 rc = cmap_resolve(&m, gid_f(fn, in->c));
+                if (m.kind[rb] == CV_FCONST && m.kind[rc] == CV_FCONST) {
+                    f64 x = m.fv[rb], y = m.fv[rc], r = 0;
+                    switch (op) {
+                        case OP_ADD_F: r = x + y; break;
+                        case OP_SUB_F: r = x - y; break;
+                        case OP_MUL_F: r = x * y; break;
+                        default: break;
+                    }
+                    s32 d = gid_f(fn, in->a);
+                    cmap_kill(&m, d);
+                    in->op = OP_LDC_F; in->fimm = r; in->b = in->c = 0;
+                    m.kind[d] = CV_FCONST; m.fv[d] = r;
+                    (*changes)++;
+                }
+                break; }
+            case OP_DIV_F: {
+                s32 rb = cmap_resolve(&m, gid_f(fn, in->b));
+                s32 rc = cmap_resolve(&m, gid_f(fn, in->c));
+                /* fold only a provably non-zero divisor: a zero divisor
+                 * raises, and that error is semantics */
+                if (m.kind[rb] == CV_FCONST && m.kind[rc] == CV_FCONST && m.fv[rc] != 0.0) {
+                    f64 r = m.fv[rb] / m.fv[rc];
+                    s32 d = gid_f(fn, in->a);
+                    cmap_kill(&m, d);
+                    in->op = OP_LDC_F; in->fimm = r; in->b = in->c = 0;
+                    m.kind[d] = CV_FCONST; m.fv[d] = r;
+                    (*changes)++;
+                }
+                break; }
+            case OP_NEG_I: case OP_BITNOT_I: {
+                s32 rb = cmap_resolve(&m, gid_i(fn, in->b));
+                if (m.kind[rb] == CV_ICONST) {
+                    s64 r = op == OP_NEG_I ? -m.iv[rb] : ~m.iv[rb];
+                    s32 d = gid_i(fn, in->a);
+                    cmap_kill(&m, d);
+                    in->op = OP_LDC_I; in->imm = r; in->b = in->c = 0;
+                    m.kind[d] = CV_ICONST; m.iv[d] = r;
+                    (*changes)++;
+                }
+                break; }
+            case OP_NEG_F: {
+                s32 rb = cmap_resolve(&m, gid_f(fn, in->b));
+                if (m.kind[rb] == CV_FCONST) {
+                    f64 r = -m.fv[rb];
+                    s32 d = gid_f(fn, in->a);
+                    cmap_kill(&m, d);
+                    in->op = OP_LDC_F; in->fimm = r; in->b = in->c = 0;
+                    m.kind[d] = CV_FCONST; m.fv[d] = r;
+                    (*changes)++;
+                }
+                break; }
+            case OP_I2F: {
+                s32 rb = cmap_resolve(&m, gid_i(fn, in->b));
+                if (m.kind[rb] == CV_ICONST) {
+                    f64 r = (f64)m.iv[rb];
+                    s32 d = gid_f(fn, in->a);
+                    cmap_kill(&m, d);
+                    in->op = OP_LDC_F; in->fimm = r; in->b = in->c = 0;
+                    m.kind[d] = CV_FCONST; m.fv[d] = r;
+                    (*changes)++;
+                }
+                break; }
+            case OP_F2I: {
+                s32 rb = cmap_resolve(&m, gid_f(fn, in->b));
+                /* only fold when the truncation cannot be UB */
+                if (m.kind[rb] == CV_FCONST && m.fv[rb] > -9.2e18 && m.fv[rb] < 9.2e18) {
+                    s64 r = (s64)m.fv[rb];
+                    s32 d = gid_i(fn, in->a);
+                    cmap_kill(&m, d);
+                    in->op = OP_LDC_I; in->imm = r; in->b = in->c = 0;
+                    m.kind[d] = CV_ICONST; m.iv[d] = r;
+                    (*changes)++;
+                }
+                break; }
+            case OP_EQ_I: case OP_NE_I: case OP_LT_I: case OP_GT_I:
+            case OP_LE_I: case OP_GE_I: {
+                s32 rb = cmap_resolve(&m, gid_i(fn, in->b));
+                s32 rc = cmap_resolve(&m, gid_i(fn, in->c));
+                if (m.kind[rb] == CV_ICONST && m.kind[rc] == CV_ICONST) {
+                    s64 x = m.iv[rb], y = m.iv[rc];
+                    bool r = op == OP_EQ_I ? x == y : op == OP_NE_I ? x != y
+                           : op == OP_LT_I ? x < y  : op == OP_GT_I ? x > y
+                           : op == OP_LE_I ? x <= y : x >= y;
+                    s32 d = gid_i(fn, in->a);
+                    cmap_kill(&m, d);
+                    in->op = OP_LDC_I; in->imm = r ? 1 : 0; in->b = in->c = 0;
+                    m.kind[d] = CV_ICONST; m.iv[d] = r ? 1 : 0;
+                    (*changes)++;
+                }
+                break; }
+            case OP_EQ_F: case OP_NE_F: case OP_LT_F: case OP_GT_F:
+            case OP_LE_F: case OP_GE_F: {
+                s32 rb = cmap_resolve(&m, gid_f(fn, in->b));
+                s32 rc = cmap_resolve(&m, gid_f(fn, in->c));
+                if (m.kind[rb] == CV_FCONST && m.kind[rc] == CV_FCONST) {
+                    f64 x = m.fv[rb], y = m.fv[rc];
+                    bool r = op == OP_EQ_F ? x == y : op == OP_NE_F ? x != y
+                           : op == OP_LT_F ? x < y  : op == OP_GT_F ? x > y
+                           : op == OP_LE_F ? x <= y : x >= y;
+                    s32 d = gid_i(fn, in->a);
+                    cmap_kill(&m, d);
+                    in->op = OP_LDC_I; in->imm = r ? 1 : 0; in->b = in->c = 0;
+                    m.kind[d] = CV_ICONST; m.iv[d] = r ? 1 : 0;
+                    (*changes)++;
+                }
+                break; }
+            default:
+                break;
+        }
+        /* a pure op that wrote a register invalidates it - except MOVs
+         * (their case maintained the map) and LDC_I/LDC_F, including the
+         * folded instructions whose case replaced them with an LDC and
+         * recorded the folded constant themselves */
+        s32 d = dst_gid(fn, in);
+        if (d >= 0 && d < G && op != OP_MOV
+            && in->op != OP_LDC_I && in->op != OP_LDC_F) cmap_kill(&m, d);
+    }
+    cmap_free(&m);
+    free(target);
+}
+
+/* ---------- pass 2a: dead code elimination (returns instrs removed) ---------- */
+static int pass_dce(IrFunc *fn) {
     s32 G = GIDS(fn);
     char *used = calloc(G + 1, 1);
     for (s32 pc = 0; pc < fn->n_code; pc++) {
@@ -275,6 +578,7 @@ static void pass_dce(IrFunc *fn) {
     }
     free(map);
     free(used);
+    return old_n - w;
 }
 
 /* ---------- pass 2b: CSE within straight-line regions ---------- */
@@ -292,6 +596,11 @@ static void pass_cse(IrFunc *fn) {
                 switch (a->op) {
                     case OP_ADD_I: case OP_SUB_I: case OP_MUL_I: case OP_AND_I:
                     case OP_OR_I: case OP_XOR_I: case OP_I2F:
+                    case OP_EQ_I: case OP_NE_I: case OP_LT_I: case OP_GT_I:
+                    case OP_LE_I: case OP_GE_I:
+                    case OP_ADD_F: case OP_SUB_F: case OP_MUL_F:
+                    case OP_EQ_F: case OP_NE_F: case OP_LT_F: case OP_GT_F:
+                    case OP_LE_F: case OP_GE_F:
                         break;
                     default: continue;
                 }
@@ -299,7 +608,11 @@ static void pass_cse(IrFunc *fn) {
                     IrInstr *c = &fn->code[j];
                     if (c->op != a->op || c->b != a->b || c->c != a->c) continue;
                     c->op = OP_MOV;
-                    c->k = a->op == OP_I2F ? RK_F64 : RK_I64;
+                    /* destination kind: F64 arith + I2F produce f64; the
+                     * *_F comparisons still write 0/1 into an i64 register */
+                    bool isf_arith = a->op == OP_I2F
+                        || (a->op >= OP_ADD_F && a->op <= OP_MUL_F);
+                    c->k = isf_arith ? RK_F64 : RK_I64;
                     c->b = a->a; c->c = 0;
                 }
             }
@@ -338,18 +651,231 @@ static void pass_strength(IrFunc *fn) {
     }
 }
 
-/* ---------- loop-invariant code motion ----------
- * Not implemented as a code-motion pass: the builder already hoists every
- * distinct integer literal into a per-function prologue table (const_i_reg),
- * which is the dominant LICM case for this IR, and moving instructions
- * across structured jumps needs jump-target rewriting that is easy to get
- * subtly wrong. Honest status: NOT a general LICM. */
+/* ---------- pass 2d: loop-invariant code motion (LICM) ----------
+ *
+ * The v1.6.0 note said a general LICM was "intentionally not implemented".
+ * This is that pass, built for the shapes the IR builder actually emits:
+ *
+ *   header:   <condition instructions>          <- back-edge lands here
+ *             JMPIFNOT cond -> end
+ *   body:     <straight spine>                  <- hoist source
+ *             [internal branches: spine stops]
+ *   latch:    JMP header                        <- the back-edge
+ *
+ * For every back-edge (JMP whose target is earlier in the layout):
+ *   1. the loop region is [header, back-edge];
+ *   2. the *spine* is the maximal run of instructions after the header's
+ *      conditional jump that contains no jumps and is not a jump target -
+ *      those instructions execute on every iteration on every path;
+ *   3. an instruction is hoistable when it is pure and cannot trap
+ *      (LDC/MOV/BOX, + - * & | ^ neg, comparisons, I2F, TRUTHY - no
+ *      division, no shifts (UB on huge counts), no memory access);
+ *   4. it is *invariant* when every operand register is written before the
+ *      loop, or by an earlier hoisted instruction, or is a parameter /
+ *      prologue constant (no instruction writes it at all);
+ *   5. its destination register is written exactly once in the whole
+ *      function (by this instruction) and is neither read nor written by
+ *      the loop header - so hoisting cannot clobber a loop-carried value;
+ *   6. no jump from outside the region targets the middle of the body.
+ * Hoisted instructions keep their order and are inserted immediately before
+ * the header (a pre-header), so they run once per loop *entry*; the
+ * back-edge re-enters the header without re-running them. All jump targets
+ * at or after the insertion point are shifted. Hoisting an OBJ write is
+ * refcount-neutral: the per-iteration retain/release pairs around the
+ * overwritten register collapse into a single pair owned by the frame.
+ */
+static bool op_hoistable(u8 op) {
+    switch (op) {
+        case OP_LDC_I: case OP_LDC_F: case OP_LDC_OBJ:
+        case OP_MOV: case OP_BOX:
+        case OP_ADD_I: case OP_SUB_I: case OP_MUL_I:
+        case OP_AND_I: case OP_OR_I: case OP_XOR_I:
+        case OP_ADD_F: case OP_SUB_F: case OP_MUL_F:
+        case OP_NEG_I: case OP_NEG_F: case OP_I2F:
+        case OP_EQ_I: case OP_NE_I: case OP_LT_I: case OP_GT_I:
+        case OP_LE_I: case OP_GE_I:
+        case OP_EQ_F: case OP_NE_F: case OP_LT_F: case OP_GT_F:
+        case OP_LE_F: case OP_GE_F:
+        case OP_TRUTHY:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool is_jump_op(u8 op) {
+    return op == OP_JMP || op == OP_JMPIF || op == OP_JMPIFNOT;
+}
+
+static void pass_licm(IrFunc *fn) {
+    for (int round = 0; round < 8; round++) {
+        /* find the first back-edge */
+        s32 back = -1;
+        for (s32 pc = 1; pc < fn->n_code; pc++) {
+            if (fn->code[pc].op == OP_JMP && fn->code[pc].imm >= 0 && fn->code[pc].imm < pc) {
+                back = pc; break;
+            }
+        }
+        if (back < 0) return;
+        s32 header = (s32)fn->code[back].imm;
+
+        /* jump-target bitmap for the whole function */
+        char *target = calloc((size_t)fn->n_code + 1, 1);
+        for (s32 pc = 0; pc < fn->n_code; pc++) {
+            if (is_jump_op(fn->code[pc].op)) {
+                s64 t = fn->code[pc].imm;
+                if (t >= 0 && t < fn->n_code) target[t] = 1;
+            }
+        }
+        /* no jump from outside the region may land inside the body */
+        bool unsafe = false;
+        for (s32 pc = 0; pc < fn->n_code && !unsafe; pc++) {
+            if (!is_jump_op(fn->code[pc].op)) continue;
+            s64 t = fn->code[pc].imm;
+            if (t > header && t < back && (pc < header || pc > back)) unsafe = true;
+        }
+
+        /* the header's conditional exit: first conditional jump at/after
+         * the header */
+        s32 jend = -1;
+        for (s32 pc = header; pc < back && !unsafe; pc++) {
+            if (fn->code[pc].op == OP_JMPIF || fn->code[pc].op == OP_JMPIFNOT) { jend = pc; break; }
+        }
+        if (jend < 0) unsafe = true;
+
+        /* spine walk: from the instruction after the conditional exit to
+         * the back-edge, stopping at any jump or jump target */
+        s32 spine[128];
+        s32 n_spine = 0;
+        for (s32 p = jend + 1; p < back && !unsafe; p++) {
+            if (is_jump_op(fn->code[p].op)) break;      /* branchy body    */
+            if (target[p]) break;                        /* entry from afar */
+            if (n_spine < 128) spine[n_spine++] = p;
+        }
+
+        s32 G = GIDS(fn);
+        /* writer census: how many instructions write each register, and
+         * where the single writer sits (-1 = prologue/param/unwritten) */
+        s32 *wcount = calloc((size_t)G + 1, sizeof(s32));
+        s32 *wpos   = calloc((size_t)G + 1, sizeof(s32));
+        for (s32 i = 0; i < G + 1; i++) wpos[i] = -1;
+        for (s32 pc = 0; pc < fn->n_code; pc++) {
+            s32 d = dst_gid(fn, &fn->code[pc]);
+            if (d >= 0 && d <= G) { wcount[d]++; wpos[d] = pc; }
+        }
+        /* header touch set: registers the per-iteration condition reads or
+         * writes - hoisted destinations must avoid all of them */
+        char *hdr = calloc((size_t)G + 1, 1);
+        for (s32 pc = header; pc <= jend; pc++) {
+            s32 u[4];
+            ir_uses(fn, &fn->code[pc], u);
+            for (int k = 0; k < 4; k++)
+                if (u[k] >= 0 && u[k] <= G) hdr[u[k]] = 1;
+            s32 d = dst_gid(fn, &fn->code[pc]);
+            if (d >= 0 && d <= G) hdr[d] = 1;
+        }
+
+        char *invariant = calloc((size_t)fn->n_code + 1, 1);
+        s32 hoist[128];
+        s32 n_hoist = 0;
+        for (s32 si = 0; si < n_spine; si++) {
+            s32 p = spine[si];
+            IrInstr *in = &fn->code[p];
+            if (!op_hoistable(in->op)) continue;
+            s32 d = dst_gid(fn, in);
+            if (d < 0 || d > G) continue;
+            if (wcount[d] != 1) continue;               /* single writer   */
+            if (hdr[d]) continue;                       /* header-untouched */
+            s32 u[4];
+            ir_uses(fn, in, u);
+            bool inv = true;
+            for (int k = 0; k < 4 && inv; k++) {
+                s32 g = u[k];
+                if (g < 0 || g > G) continue;
+                if (wcount[g] == 0) continue;           /* param/prologue  */
+                if (wcount[g] == 1) {
+                    s32 q = wpos[g];
+                    if (q < header) continue;           /* defined earlier */
+                    if (q < back && invariant[q]) continue; /* hoisted earlier */
+                }
+                inv = false;
+            }
+            if (!inv) continue;
+            invariant[p] = true;
+            if (n_hoist < 128) hoist[n_hoist++] = p;
+        }
+        free(invariant);
+        free(hdr);
+        free(wcount);
+        free(wpos);
+        free(target);
+
+        if (unsafe || n_hoist == 0) return;   /* one region per round */
+
+        /* compact the array without the hoisted instructions, then insert
+         * the hoisted block right before the header. No hoisted instruction
+         * precedes the header in the original layout (all sit in the spine,
+         * after the conditional exit), so the header's position in the
+         * compacted array is unchanged - the block simply lands at
+         * [header, header + n_hoist). Jump targets need BOTH fixups, in
+         * order: first the old-pc -> compacted-pc map (the same remap the
+         * v1.9.0 DCE needed), then the insertion shift. A target can never
+         * point at a hoisted instruction: the spine walk stops at jump
+         * targets, so no hoisted position is a target. */
+        IrInstr *block = malloc((size_t)n_hoist * sizeof(IrInstr));
+        s32 w = 0;
+        for (s32 si = 0; si < n_spine; si++)
+            for (s32 hi = 0; hi < n_hoist; hi++)
+                if (hoist[hi] == spine[si]) block[w++] = fn->code[spine[si]];
+        IrInstr *tmp = malloc((size_t)fn->n_code * sizeof(IrInstr));
+        char *is_hoisted = calloc((size_t)fn->n_code + 1, 1);
+        for (s32 hi = 0; hi < n_hoist; hi++) is_hoisted[hoist[hi]] = 1;
+        s32 old_n = fn->n_code;
+        s32 *pcmap = malloc((size_t)(old_n + 1) * sizeof(s32));
+        s32 tw = 0;
+        for (s32 pc = 0; pc < old_n; pc++) {
+            pcmap[pc] = tw;
+            if (!is_hoisted[pc]) tmp[tw++] = fn->code[pc];
+        }
+        pcmap[old_n] = tw;
+        /* the pre-header goes immediately before the loop header - NOT at
+         * the array front. The header's compacted position (pcmap[header])
+         * is where the block lands; every hoisted instruction sits after
+         * the header in the original layout, so nothing the block reads
+         * can be defined after it. */
+        s32 h2 = pcmap[header];
+        s32 new_n = tw + n_hoist;
+        IrInstr *out = malloc((size_t)new_n * sizeof(IrInstr));
+        memcpy(out, tmp, (size_t)h2 * sizeof(IrInstr));
+        memcpy(out + h2, block, (size_t)n_hoist * sizeof(IrInstr));
+        memcpy(out + h2 + n_hoist, tmp + h2, (size_t)(tw - h2) * sizeof(IrInstr));
+        /* fix jump targets: compacted position first, then the shift */
+        for (s32 pc = 0; pc < new_n; pc++) {
+            if (is_jump_op(out[pc].op)) {
+                s64 t = out[pc].imm;
+                if (t < 0) t = 0;
+                if (t > old_n) t = old_n;
+                s32 t2 = pcmap[t];
+                if (t2 >= h2) t2 += n_hoist;
+                out[pc].imm = t2;
+            }
+        }
+        free(fn->code);
+        fn->code = out;
+        fn->n_code = new_n;
+        free(block);
+        free(tmp);
+        free(is_hoisted);
+        free(pcmap);
+        /* loop again: more back-edges may remain */
+    }
+}
 
 /* ---------- pass 3: inline small straight-line functions ---------- */
 static bool fn_is_inlineable(IrFunc *fn) {
-    if (fn->n_code > 24 || fn->n_params == 0 || fn->n_params > 4) return false;
+    if (fn->n_code > 48 || fn->n_params > 4) return false;
     for (s32 p = 0; p < fn->n_params; p++)
-        if (fn->param_kinds[p] != RK_I64) return false;
+        if (fn->param_kinds[p] != RK_I64 && fn->param_kinds[p] != RK_F64) return false;
     for (s32 pc = 0; pc < fn->n_code; pc++) {
         switch (fn->code[pc].op) {
             case OP_JMP: case OP_JMPIF: case OP_JMPIFNOT:
@@ -365,7 +891,11 @@ static bool fn_is_inlineable(IrFunc *fn) {
             default: break;
         }
     }
-    return fn->n_code >= 2 && fn->code[fn->n_code - 1].op == OP_RET;
+    /* a callee returning None cannot inline: the tail would need to box a
+     * None value and the caller's const pool has no None entry */
+    if (fn->code[fn->n_code - 1].op == OP_RET && fn->code[fn->n_code - 1].k == IR_RET_NONE)
+        return false;
+    return fn->n_code >= 1 && fn->code[fn->n_code - 1].op == OP_RET;
 }
 
 static void pass_inline(IrFunc *fn) {
@@ -381,8 +911,9 @@ static void pass_inline(IrFunc *fn) {
         s32 w = 0;
         for (s32 p = 0; p < callee->n_params; p++) {
             IrInstr u = {0};
-            u.op = OP_UNBOX; u.k = RK_I64;
-            u.a = i_base + p;
+            u.op = OP_UNBOX;
+            u.k = callee->param_kinds[p] == RK_F64 ? RK_F64 : RK_I64;
+            u.a = callee->param_kinds[p] == RK_F64 ? f_base + p : i_base + p;
             u.b = argbase + p;
             u.line = in->line;
             body[w++] = u;
@@ -441,6 +972,25 @@ static void pass_inline(IrFunc *fn) {
 void sxl_ir_opt(IrFunc *fn) {
     if (sxl_opt_level <= 0) return;
     if (sxl_opt_level >= 1) pass_constfold(fn);
-    if (sxl_opt_level >= 2) { pass_dce(fn); pass_cse(fn); pass_strength(fn); }
-    if (sxl_opt_level >= 3) pass_inline(fn);
+    if (sxl_opt_level >= 2) {
+        /* constant propagation + DCE to a fixpoint (two rounds is the
+         * practical limit: folds expose dead MOVs, their removal exposes
+         * more constant regions) */
+        for (int round = 0; round < 2; round++) {
+            int changes = pass_dce(fn);
+            pass_constprop(fn, &changes);
+            if (!changes) break;
+        }
+        pass_licm(fn);
+        pass_cse(fn);
+        pass_strength(fn);
+        pass_dce(fn);
+    }
+    if (sxl_opt_level >= 3) {
+        pass_inline(fn);
+        /* the inlined body often joins the surrounding constant region */
+        int changes = 0;
+        pass_constprop(fn, &changes);
+        if (changes) pass_dce(fn);
+    }
 }
