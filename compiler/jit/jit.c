@@ -46,6 +46,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -554,6 +555,721 @@ static void emit_call_user(JitCompiler *c, IrInstr *in, int pc) {
     pl_add_abs(&c->patches, patch, 0);
 }
 
+/* ---- v1.11.0: native lowering of the container/string/call ops ----
+ *
+ * The v1.9.0 JIT executed these 27 ops through sxl_jit_step -> vm_step -
+ * a C call plus the full interpreter switch per instruction, which made
+ * container-heavy loops slower than the VM itself. One shared C helper
+ * now executes each op directly (bodies mirror vm_step exactly and the
+ * backend-agreement harness diffs every backend byte-for-byte).
+ *
+ * ABI: sxl_jit_op(frame, instr, fn, globals, &loc, ok) -> 0 ok / -1.
+ * Six arguments fit in registers (rdi, rsi, rdx, rcx, r8, r9) - no stack
+ * arguments, so the emitted call needs no rsp adjustment. The IrInstr
+ * pointer stays valid for the process lifetime: compilation happens
+ * after the optimiser has finished and fn->code is never reallocated
+ * afterwards. */
+
+static bool jit_unbox_i(SxlValue v, s64 *out) {
+    if (v.kind == VAL_INT)  { *out = v.u.i; return true; }
+    if (v.kind == VAL_BOOL) { *out = (s64)v.u.b; return true; }
+    return false;
+}
+static bool jit_unbox_f(SxlValue v, f64 *out) {
+    if (v.kind == VAL_FLOAT) { *out = v.u.f; return true; }
+    if (v.kind == VAL_INT)   { *out = (f64)v.u.i; return true; }
+    if (v.kind == VAL_BOOL)  { *out = (f64)v.u.b; return true; }
+    return false;
+}
+
+/* mirrors vm.c's frame_set_obj: release the old value, take ownership */
+static void jit_set_obj(SxlVmFrame *f, int i, SxlValue v) {
+    sxl_rt_release(f->ro[i]);
+    f->ro[i] = v;
+}
+
+extern SxlEnv *sxl_vm_builtin_env(SxlScope *globals);
+extern IrFunc *sxl_vm_registry_lookup(const char *name);
+
+int sxl_jit_op(SxlVmFrame *f, IrInstr *in, IrFunc *fn, SxlScope *globals,
+               SxlLoc *loc, bool *ok) {
+    switch (in->op) {
+
+    case OP_GET_LIST_I: case OP_GET_LIST_F: case OP_GET_LIST_O: {
+        if (f->ro[in->b].kind != VAL_LIST && f->ro[in->b].kind != VAL_TUPLE) {
+            sxl_rt_error(*loc, "not a list, line %d", in->line); *ok = false; return -1;
+        }
+        SxlObject *o = f->ro[in->b].u.obj;
+        s64 idx = f->ri[in->c];
+        if (idx < 0) idx += (s64)o->list_count;
+        if (idx < 0 || (size_t)idx >= o->list_count) {
+            sxl_rt_error(*loc, "List index out of range: %lld, line %d", (long long)idx, in->line);
+            *ok = false; return -1;
+        }
+        SxlValue el = o->list[idx];
+        if (in->op == OP_GET_LIST_I) { s64 v; if (!jit_unbox_i(el, &v)) {
+            sxl_rt_error(*loc, "list element is not an integer, line %d", in->line); *ok = false; return -1; }
+            f->ri[in->a] = v; }
+        else if (in->op == OP_GET_LIST_F) { f64 v; if (!jit_unbox_f(el, &v)) {
+            sxl_rt_error(*loc, "list element is not a number, line %d", in->line); *ok = false; return -1; }
+            f->rf[in->a] = v; }
+        else jit_set_obj(f, in->a, sxl_rt_retain(el));
+        return 0; }
+
+    case OP_SET_LIST_I: case OP_SET_LIST_F: case OP_SET_LIST_O: {
+        if (f->ro[in->a].kind != VAL_LIST && f->ro[in->a].kind != VAL_TUPLE) {
+            sxl_rt_error(*loc, "not a list, line %d", in->line); *ok = false; return -1;
+        }
+        SxlObject *o = f->ro[in->a].u.obj;
+        s64 idx = f->ri[in->b];
+        if (idx < 0) idx += (s64)o->list_count;
+        if (idx < 0 || (size_t)idx >= o->list_count) {
+            sxl_rt_error(*loc, "List index out of range: %lld, line %d", (long long)idx, in->line);
+            *ok = false; return -1;
+        }
+        SxlValue nv;
+        if (in->op == OP_SET_LIST_I) nv = sxl_jit_box_i(f->ri[in->c]);
+        else if (in->op == OP_SET_LIST_F) nv = sxl_jit_box_f(f->rf[in->c]);
+        else nv = sxl_rt_retain(f->ro[in->c]);
+        sxl_rt_list_set(f->ro[in->a], idx, nv);
+        if (in->op == OP_SET_LIST_O) sxl_rt_release(nv);
+        return 0; }
+
+    case OP_APPEND:
+        sxl_rt_list_push(f->ro[in->a], f->ro[in->b]);
+        return 0;
+
+    case OP_LEN: {
+        SxlValue v = f->ro[in->b];
+        s64 n = 0;
+        if (v.kind == VAL_STRING) n = (s64)v.u.obj->str_len;
+        else if (v.kind == VAL_LIST || v.kind == VAL_TUPLE || v.kind == VAL_SET) n = (s64)v.u.obj->list_count;
+        else if (v.kind == VAL_DICT) n = (s64)v.u.obj->key_count;
+        else { sxl_rt_error(*loc, "len() of unsupported value, line %d", in->line); *ok = false; return -1; }
+        f->ri[in->a] = n;
+        return 0; }
+
+    case OP_BUILD_LIST: {
+        SxlValue lst = sxl_rt_make_list();
+        for (s32 i = 0; i < in->c; i++) sxl_rt_list_push(lst, f->ro[in->b + i]);
+        jit_set_obj(f, in->a, lst);
+        return 0; }
+
+    case OP_TRUTHY: {
+        bool t = sxl_rt_truthy(f->ro[in->b]);
+        f->ri[in->a] = t ? 1 : 0;
+        return 0; }
+
+    case OP_UNBOX:
+        if (in->k == RK_F64) { if (!jit_unbox_f(f->ro[in->b], &f->rf[in->a])) {
+            sxl_rt_error(*loc, "type error: expected number, line %d", in->line);
+            *ok = false; return -1; } }
+        else { if (!jit_unbox_i(f->ro[in->b], &f->ri[in->a])) {
+            sxl_rt_error(*loc, "type error: expected integer, line %d", in->line);
+            *ok = false; return -1; } }
+        return 0;
+
+    case OP_GET_STRCHAR: {
+        SxlObject *o = f->ro[in->b].u.obj;
+        s64 idx = f->ri[in->c];
+        if (idx < 0) idx += (s64)o->str_len;
+        if (idx < 0 || (size_t)idx >= o->str_len) {
+            sxl_rt_error(*loc, "String index out of range, line %d", in->line);
+            *ok = false; return -1;
+        }
+        char buf[2] = {o->str[idx], 0};
+        jit_set_obj(f, in->a, sxl_rt_make_string(buf, 1));
+        return 0; }
+
+    case OP_CALL_BUILTIN: {
+        bool cok = true;
+        int cnt = in->c;
+        SxlValue avbuf[16];
+        SxlValue *av = avbuf;
+        if (cnt > 16) av = (SxlValue *)malloc((size_t)cnt * sizeof(SxlValue));
+        memcpy(av, &f->ro[in->imm], (size_t)cnt * sizeof(SxlValue));
+        SxlValue r = fn->builtins[in->b].fn(sxl_vm_builtin_env(globals), av, cnt, NULL, 0, &cok);
+        if (cnt > 16) free(av);
+        if (!cok) { *ok = false; return -1; }
+        jit_set_obj(f, in->a, r);
+        return 0; }
+
+    case OP_CALL_GNAME: {
+        const char *nm = fn->names[in->b];
+        IrFunc *callee = sxl_vm_registry_lookup(nm);
+        bool cok = true;
+        SxlValue r;
+        if (callee) {
+            r = sxl_vm_call(callee, &f->ro[in->imm], in->c, globals, *loc, &cok);
+        } else {
+            SxlValue callee_v;
+            if (!sxl_rt_global_get(globals, nm, &callee_v)) {
+                sxl_rt_error(*loc, "Undefined variable: %s, line %d", nm, in->line);
+                *ok = false; return -1;
+            }
+            int cnt = in->c;
+            SxlValue avbuf[16];
+            SxlValue *av = avbuf;
+            if (cnt > 16) av = (SxlValue *)malloc((size_t)cnt * sizeof(SxlValue));
+            memcpy(av, &f->ro[in->imm], (size_t)cnt * sizeof(SxlValue));
+            r = sxl_rt_call_value(globals, callee_v, av, cnt, *loc, &cok);
+            if (cnt > 16) free(av);
+            sxl_rt_release(callee_v);
+        }
+        if (!cok) { *ok = false; return -1; }
+        jit_set_obj(f, in->a, r);
+        return 0; }
+
+    default:
+        return -1;
+    }
+}
+
+static void emit_op_helper(JitCompiler *c, IrInstr *in);
+
+/* ---- v1.11.0: fully-native GET_LIST_I / GET_LIST_F ----
+ *
+ * The typed list READ path is the inner loop of matmul-class workloads.
+ * It now runs with zero C calls: container kind check, negative-index
+ * fixup, bounds check, element kind check and unbox are all emitted as
+ * machine code (offsets come from offsetof, never hand-computed - the
+ * object layout grew with the arena and SSO fields). Every error shape
+ * escapes to the shared sxl_jit_op helper, which raises exactly the same
+ * diagnostics the VM raises (byte-identical backend agreement guards
+ * this). Registers used on the fast path: rax, rcx, rdx, r10, r11 - all
+ * caller-saved; the prologue's r12/r13/r14/rbx are never touched. */
+static void emit_get_list(JitCompiler *c, IrInstr *in, uint32_t elkind, bool is_f64) {
+    size_t sk[6]; int n_sk = 0;
+    /* r10 = f->ro : mov r10, [r12 + offsetof(SxlVmFrame, ro)] */
+    rex(&c->code, true, true, false, true);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, R10, 4);
+    sib(&c->code, 0, 4, R12);
+    eb_dword(&c->code, (uint32_t)offsetof(SxlVmFrame, ro));
+    /* kind check: mov ecx, dword [r10 + b*16] */
+    rex(&c->code, false, false, false, true);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, RCX, 4);
+    sib(&c->code, 0, 4, R10);
+    eb_dword(&c->code, (uint32_t)((size_t)in->b * sizeof(SxlValue)));
+    /* cmp ecx, VAL_LIST ; je ok (skip the tuple check) */
+    eb_byte(&c->code, 0x81); modrm(&c->code, 3, 7, RCX); eb_dword(&c->code, (uint32_t)VAL_LIST);
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x84);
+    size_t jok = eb_pos(&c->code); eb_dword(&c->code, 0);
+    /* cmp ecx, VAL_TUPLE ; jne bad (neither list nor tuple -> cold) */
+    eb_byte(&c->code, 0x81); modrm(&c->code, 3, 7, RCX); eb_dword(&c->code, (uint32_t)VAL_TUPLE);
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x85);
+    { size_t p = eb_pos(&c->code); eb_dword(&c->code, 0); sk[n_sk++] = p; }
+    { size_t ok_pos = eb_pos(&c->code); pl_add_abs(&c->patches, jok, ok_pos); }
+    /* ok: r11 = o = [r10 + b*16 + 8] */
+    rex(&c->code, true, true, false, true);   /* R=1: reg field is R11, not RBX */
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, R11, 4);
+    sib(&c->code, 0, 4, R10);
+    eb_dword(&c->code, (uint32_t)((size_t)in->b * sizeof(SxlValue) + offsetof(SxlValue, u)));
+    /* rcx = ri[c] */
+    ld_i64(&c->code, RCX, in->c);
+    /* if (rcx < 0) rcx += [r11 + list_count]; jns skips ONLY the add */
+    rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x85);
+    modrm(&c->code, 3, RCX, RCX);                       /* test rcx, rcx */
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x89);   /* jns skip */
+    size_t neg_skip = eb_pos(&c->code); eb_dword(&c->code, 0);
+    rex(&c->code, true, false, false, true);            /* add rcx, [r11 + list_count] */
+    eb_byte(&c->code, 0x03);
+    modrm(&c->code, 2, RCX, 4);
+    sib(&c->code, 0, 4, R11);
+    eb_dword(&c->code, (uint32_t)offsetof(SxlObject, list_count));
+    pl_add_abs(&c->patches, neg_skip, eb_pos(&c->code));
+    /* bounds: cmp rcx, [r11 + list_count] ; jae bad */
+    rex(&c->code, true, false, false, true);
+    eb_byte(&c->code, 0x3B);
+    modrm(&c->code, 2, RCX, 4);
+    sib(&c->code, 0, 4, R11);
+    eb_dword(&c->code, (uint32_t)offsetof(SxlObject, list_count));
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x83);   /* jae rel32 */
+    { size_t p = eb_pos(&c->code); eb_dword(&c->code, 0); sk[n_sk++] = p; }
+    /* rax = o->list */
+    rex(&c->code, true, false, false, true);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, RAX, 4);
+    sib(&c->code, 0, 4, R11);
+    eb_dword(&c->code, (uint32_t)offsetof(SxlObject, list));
+    rex(&c->code, true, false, false, false);
+    eb_byte(&c->code, 0xD1); modrm(&c->code, 3, 4, RCX); /* shl rcx, 1 (*16) */
+    /* el.kind: mov edx, [rax + rcx*8] */
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, RDX, 4);
+    sib(&c->code, 3, RCX, RAX);
+    eb_dword(&c->code, 0);
+    /* cmp edx, elkind ; jne bad */
+    eb_byte(&c->code, 0x81); modrm(&c->code, 3, 7, RDX); eb_dword(&c->code, elkind);
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x85);
+    { size_t p = eb_pos(&c->code); eb_dword(&c->code, 0); sk[n_sk++] = p; }
+    /* el.u: mov r11, [rax + rcx*8 + 8] */
+    rex(&c->code, true, true, false, false);  /* R=1: reg field is R11 */
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, R11, 4);
+    sib(&c->code, 3, RCX, RAX);
+    eb_dword(&c->code, (uint32_t)offsetof(SxlValue, u));
+    if (!is_f64) {
+        st_i64(&c->code, in->a, R11);
+    } else {
+        eb_byte(&c->code, 0x66); rex(&c->code, true, false, false, true);
+        eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x6E);
+        modrm(&c->code, 3, 0, R11);                     /* movq xmm0, r11 */
+        st_f64(&c->code, in->a, 0);
+    }
+    /* skip the cold path: jmp rel32 (patched to end_pos below) */
+    eb_byte(&c->code, 0xE9);
+    size_t jover = eb_pos(&c->code);
+    eb_dword(&c->code, 0);
+    /* cold path: the shared helper raises the exact error diagnostics */
+    size_t fb_pos = eb_pos(&c->code);
+    emit_op_helper(c, in);
+    size_t end_pos = eb_pos(&c->code);
+    for (int i = 0; i < n_sk; i++) pl_add_abs(&c->patches, sk[i], fb_pos);
+    pl_add_abs(&c->patches, jover, end_pos);
+}
+
+/* ---- v1.11.0: fully-native GET_LIST_O ----
+ *
+ * Reads an OBJ element (e.g. `row = matrix[i]`) with zero C calls on the
+ * fast path: container checks, bounds, then the refcount dance inline -
+ * retain the element FIRST, then release the frame register's old value
+ * (decrement + jnz; the free-at-zero tail calls
+ * sxl_rt_release_assume_zero), then store. Retain-before-release is what
+ * makes self-aliasing reads (`x = x[0]`) safe, exactly like the VM. */
+static void emit_get_list_obj(JitCompiler *c, IrInstr *in) {
+    size_t sk[8]; int n_sk = 0;
+    /* r10 = f->ro */
+    rex(&c->code, true, true, false, true);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, R10, 4);
+    sib(&c->code, 0, 4, R12);
+    eb_dword(&c->code, (uint32_t)offsetof(SxlVmFrame, ro));
+    /* container kind: mov ecx, [r10 + b*16]; cmp LIST; je; cmp TUPLE; je */
+    rex(&c->code, false, false, false, true);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, RCX, 4);
+    sib(&c->code, 0, 4, R10);
+    eb_dword(&c->code, (uint32_t)((size_t)in->b * sizeof(SxlValue)));
+    eb_byte(&c->code, 0x81); modrm(&c->code, 3, 7, RCX); eb_dword(&c->code, (uint32_t)VAL_LIST);
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x84);    /* je OK: it IS a list */
+    size_t jok = eb_pos(&c->code); eb_dword(&c->code, 0);
+    eb_byte(&c->code, 0x81); modrm(&c->code, 3, 7, RCX); eb_dword(&c->code, (uint32_t)VAL_TUPLE);
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x85);    /* jne cold: not a tuple either */
+    { size_t p = eb_pos(&c->code); eb_dword(&c->code, 0); sk[n_sk++] = p; }
+    { size_t ok_pos = eb_pos(&c->code); pl_add_abs(&c->patches, jok, ok_pos); }
+    /* o = [r10 + b*16 + 8] */
+    rex(&c->code, true, true, false, true);   /* R=1: reg field is R11, not RBX */
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, R11, 4);
+    sib(&c->code, 0, 4, R10);
+    eb_dword(&c->code, (uint32_t)((size_t)in->b * sizeof(SxlValue) + offsetof(SxlValue, u)));
+    /* idx = ri[c] */
+    ld_i64(&c->code, RCX, in->c);
+    /* negative fixup: jns skips only the add */
+    rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x85);
+    modrm(&c->code, 3, RCX, RCX);
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x89);
+    size_t neg_skip = eb_pos(&c->code); eb_dword(&c->code, 0);
+    rex(&c->code, true, false, false, true);
+    eb_byte(&c->code, 0x03);
+    modrm(&c->code, 2, RCX, 4);
+    sib(&c->code, 0, 4, R11);
+    eb_dword(&c->code, (uint32_t)offsetof(SxlObject, list_count));
+    pl_add_abs(&c->patches, neg_skip, eb_pos(&c->code));
+    /* bounds */
+    rex(&c->code, true, false, false, true);
+    eb_byte(&c->code, 0x3B);
+    modrm(&c->code, 2, RCX, 4);
+    sib(&c->code, 0, 4, R11);
+    eb_dword(&c->code, (uint32_t)offsetof(SxlObject, list_count));
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x83);
+    { size_t p = eb_pos(&c->code); eb_dword(&c->code, 0); sk[n_sk++] = p; }
+    /* rax = o->list ; rcx *= 2 (element is 16 bytes) */
+    rex(&c->code, true, false, false, true);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, RAX, 4);
+    sib(&c->code, 0, 4, R11);
+    eb_dword(&c->code, (uint32_t)offsetof(SxlObject, list));
+    rex(&c->code, true, false, false, false);
+    eb_byte(&c->code, 0xD1); modrm(&c->code, 3, 4, RCX);
+    /* el.kind = edx = [rax + rcx*8] ; el.obj = r11 = [rax + rcx*8 + 8] */
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, RDX, 4);
+    sib(&c->code, 3, RCX, RAX);
+    eb_dword(&c->code, 0);
+    rex(&c->code, true, true, false, false);  /* R=1: reg field is R11 */
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, R11, 4);
+    sib(&c->code, 3, RCX, RAX);
+    eb_dword(&c->code, (uint32_t)offsetof(SxlValue, u));
+    /* retain el when it is an object kind: cmp edx, VAL_STRING; jl skip;
+     * inc dword [r11] */
+    eb_byte(&c->code, 0x81); modrm(&c->code, 3, 7, RDX); eb_dword(&c->code, (uint32_t)VAL_STRING);
+    eb_byte(&c->code, 0x7C); eb_byte(&c->code, 0x03);
+    rex(&c->code, false, false, false, true);  /* B=1: rm is R11, not RBX */
+    eb_byte(&c->code, 0xFF); modrm(&c->code, 3, 0, R11); /* inc dword [r11] */
+    /* store el.kind early: mov [r10 + dst*16], edx */
+    rex(&c->code, false, false, false, true);
+    eb_byte(&c->code, 0x89);
+    modrm(&c->code, 2, RDX, 4);
+    sib(&c->code, 0, 4, R10);
+    eb_dword(&c->code, (uint32_t)((size_t)in->a * sizeof(SxlValue)));
+    /* pin el.u in rbp NOW (callee-saved, survives the release call -
+     * rax/rcx die the moment that call runs) */
+    rex(&c->code, true, false, false, false);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, RBP, 4);
+    sib(&c->code, 3, RCX, RAX);
+    eb_dword(&c->code, (uint32_t)offsetof(SxlValue, u));
+    /* release old dst.u when it was an object kind (see emit_bin_dyn for
+     * why the skips are patched rel32): */
+    rex(&c->code, false, false, false, true);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, RDX, 4);
+    sib(&c->code, 0, 4, R10);
+    eb_dword(&c->code, (uint32_t)((size_t)in->a * sizeof(SxlValue)));
+    eb_byte(&c->code, 0x81); modrm(&c->code, 3, 7, RDX); eb_dword(&c->code, (uint32_t)VAL_STRING);
+    /* rel32 skips with explicit patch targets (see emit_bin_dyn) */
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x8C);    /* jl rel32 */
+    size_t jrel = eb_pos(&c->code); eb_dword(&c->code, 0);
+    rex(&c->code, true, false, false, true);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, RCX, 4);
+    sib(&c->code, 0, 4, R10);
+    eb_dword(&c->code, (uint32_t)((size_t)in->a * sizeof(SxlValue) + offsetof(SxlValue, u)));
+    rex(&c->code, false, false, false, false);
+    eb_byte(&c->code, 0xFF); modrm(&c->code, 3, 1, RCX); /* dec dword [rcx] */
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x85);    /* jne rel32 */
+    size_t jne_p = eb_pos(&c->code); eb_dword(&c->code, 0);
+    mov_rr(&c->code, RDI, RCX);
+    emit_call_addr(&c->code, (uint64_t)(uintptr_t)sxl_rt_release_assume_zero);
+    { size_t after_call = eb_pos(&c->code); pl_add_abs(&c->patches, jrel, after_call); pl_add_abs(&c->patches, jne_p, after_call); }
+    /* re-derive r10 = f->ro (clobbered when the release call ran).
+     * REX.B=1 is REQUIRED here: the SIB base field holds R12&7 = 4, which
+     * without REX.B decodes as RSP - an earlier draft missed this and
+     * loaded the pointer from the prologue's stack pushes instead of the
+     * frame (matmul segfaulted the moment a released register died). */
+    rex(&c->code, true, true, false, true);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, R10, 4);
+    sib(&c->code, 0, 4, R12);
+    eb_dword(&c->code, (uint32_t)offsetof(SxlVmFrame, ro));
+    /* store el.u: mov [r10 + dst*16 + 8], rbp */
+    rex(&c->code, true, false, false, true);
+    eb_byte(&c->code, 0x89);
+    modrm(&c->code, 2, RBP, 4);
+    sib(&c->code, 0, 4, R10);
+    eb_dword(&c->code, (uint32_t)((size_t)in->a * sizeof(SxlValue) + offsetof(SxlValue, u)));
+    /* skip cold path */
+    eb_byte(&c->code, 0xE9);
+    size_t jover = eb_pos(&c->code);
+    eb_dword(&c->code, 0);
+    size_t fb_pos = eb_pos(&c->code);
+    emit_op_helper(c, in);
+    size_t end_pos = eb_pos(&c->code);
+    for (int i = 0; i < n_sk; i++) pl_add_abs(&c->patches, sk[i], fb_pos);
+    pl_add_abs(&c->patches, jover, end_pos);
+}
+
+/* ---- v1.11.0: fully-native INDEX_DYN fast path ----
+ *
+ * `b[k]` on OBJ-typed slots (matmul's inner loop reads) compiles to
+ * OP_INDEX_DYN, which v1.9.0 executed through the per-op vm_step
+ * fallback - 3 C dispatches per inner iteration. The fast path mirrors
+ * sxl_rt_index's (LIST|TUPLE) x VAL_INT branch exactly, inline: kind
+ * checks, negative fixup, bounds, retain-before-release refcount dance
+ * (el.u pinned in rbp across the possible free call). EVERY other shape
+ * - dicts, strings, float idx, out-of-range, wrong types - escapes to
+ * the vm_step fallback, which raises sxl_rt_index's exact diagnostics. */
+static void emit_index_dyn(JitCompiler *c, IrInstr *in) {
+    size_t sk[8]; int n_sk = 0;
+    /* r10 = f->ro (REX.B=1: SIB base R12&7=4 decodes as RSP without it) */
+    rex(&c->code, true, true, false, true);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, R10, 4);
+    sib(&c->code, 0, 4, R12);
+    eb_dword(&c->code, (uint32_t)offsetof(SxlVmFrame, ro));
+    /* container kind: mov ecx, [r10 + b*16] */
+    rex(&c->code, false, false, false, true);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, RCX, 4);
+    sib(&c->code, 0, 4, R10);
+    eb_dword(&c->code, (uint32_t)((size_t)in->b * sizeof(SxlValue)));
+    eb_byte(&c->code, 0x81); modrm(&c->code, 3, 7, RCX); eb_dword(&c->code, (uint32_t)VAL_LIST);
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x84);    /* je OK: it IS a list */
+    size_t jok = eb_pos(&c->code); eb_dword(&c->code, 0);
+    eb_byte(&c->code, 0x81); modrm(&c->code, 3, 7, RCX); eb_dword(&c->code, (uint32_t)VAL_TUPLE);
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x85);    /* jne cold: not a tuple either */
+    { size_t p = eb_pos(&c->code); eb_dword(&c->code, 0); sk[n_sk++] = p; }
+    { size_t ok_pos = eb_pos(&c->code); pl_add_abs(&c->patches, jok, ok_pos); }
+    /* idx kind: mov ecx, [r10 + c*16]; cmp VAL_INT; jne cold */
+    rex(&c->code, false, false, false, true);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, RCX, 4);
+    sib(&c->code, 0, 4, R10);
+    eb_dword(&c->code, (uint32_t)((size_t)in->c * sizeof(SxlValue)));
+    eb_byte(&c->code, 0x81); modrm(&c->code, 3, 7, RCX); eb_dword(&c->code, (uint32_t)VAL_INT);
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x85);
+    { size_t p = eb_pos(&c->code); eb_dword(&c->code, 0); sk[n_sk++] = p; }
+    /* o = [r10 + b*16 + 8] */
+    rex(&c->code, true, true, false, true);   /* R=1: reg field is R11, not RBX */
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, R11, 4);
+    sib(&c->code, 0, 4, R10);
+    eb_dword(&c->code, (uint32_t)((size_t)in->b * sizeof(SxlValue) + offsetof(SxlValue, u)));
+    /* idx = [r10 + c*16 + 8] */
+    rex(&c->code, true, false, false, true);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, RCX, 4);
+    sib(&c->code, 0, 4, R10);
+    eb_dword(&c->code, (uint32_t)((size_t)in->c * sizeof(SxlValue) + offsetof(SxlValue, u)));
+    /* negative fixup + bounds; jns skips only the add */
+    rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x85);
+    modrm(&c->code, 3, RCX, RCX);
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x89);
+    size_t neg_skip = eb_pos(&c->code); eb_dword(&c->code, 0);
+    rex(&c->code, true, false, false, true);
+    eb_byte(&c->code, 0x03);
+    modrm(&c->code, 2, RCX, 4);
+    sib(&c->code, 0, 4, R11);
+    eb_dword(&c->code, (uint32_t)offsetof(SxlObject, list_count));
+    pl_add_abs(&c->patches, neg_skip, eb_pos(&c->code));
+    rex(&c->code, true, false, false, true);
+    eb_byte(&c->code, 0x3B);
+    modrm(&c->code, 2, RCX, 4);
+    sib(&c->code, 0, 4, R11);
+    eb_dword(&c->code, (uint32_t)offsetof(SxlObject, list_count));
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x83);
+    { size_t p = eb_pos(&c->code); eb_dword(&c->code, 0); sk[n_sk++] = p; }
+    /* rax = o->list ; rcx *= 2 */
+    rex(&c->code, true, false, false, true);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, RAX, 4);
+    sib(&c->code, 0, 4, R11);
+    eb_dword(&c->code, (uint32_t)offsetof(SxlObject, list));
+    rex(&c->code, true, false, false, false);
+    eb_byte(&c->code, 0xD1); modrm(&c->code, 3, 4, RCX);
+    /* el.kind = edx ; el.obj = r11 */
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, RDX, 4);
+    sib(&c->code, 3, RCX, RAX);
+    eb_dword(&c->code, 0);
+    rex(&c->code, true, true, false, false);  /* R=1: reg field is R11 */
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, R11, 4);
+    sib(&c->code, 3, RCX, RAX);
+    eb_dword(&c->code, (uint32_t)offsetof(SxlValue, u));
+    /* retain el (obj kinds): cmp edx, VAL_STRING; jl +2; inc [r11] */
+    eb_byte(&c->code, 0x81); modrm(&c->code, 3, 7, RDX); eb_dword(&c->code, (uint32_t)VAL_STRING);
+    eb_byte(&c->code, 0x7C); eb_byte(&c->code, 0x03);
+    rex(&c->code, false, false, false, true);  /* B=1: rm is R11, not RBX */
+    eb_byte(&c->code, 0xFF); modrm(&c->code, 3, 0, R11);
+    /* store el.kind early */
+    rex(&c->code, false, false, false, true);
+    eb_byte(&c->code, 0x89);
+    modrm(&c->code, 2, RDX, 4);
+    sib(&c->code, 0, 4, R10);
+    eb_dword(&c->code, (uint32_t)((size_t)in->a * sizeof(SxlValue)));
+    /* el.u -> rbp (survives the possible free call) */
+    rex(&c->code, true, false, false, false);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, RBP, 4);
+    sib(&c->code, 3, RCX, RAX);
+    eb_dword(&c->code, (uint32_t)offsetof(SxlValue, u));
+    /* release old dst: mov edx, [r10 + a*16]; cmp VAL_STRING; jl +20;
+     * mov rcx, [r10 + a*16 + 8]; dec [rcx]; jnz +5; rdi=rcx; call zero */
+    rex(&c->code, false, false, false, true);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, RDX, 4);
+    sib(&c->code, 0, 4, R10);
+    eb_dword(&c->code, (uint32_t)((size_t)in->a * sizeof(SxlValue)));
+    eb_byte(&c->code, 0x81); modrm(&c->code, 3, 7, RDX); eb_dword(&c->code, (uint32_t)VAL_STRING);
+    /* rel32 skips with explicit patch targets (see emit_bin_dyn) */
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x8C);    /* jl rel32 */
+    size_t jrel = eb_pos(&c->code); eb_dword(&c->code, 0);
+    rex(&c->code, true, false, false, true);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, RCX, 4);
+    sib(&c->code, 0, 4, R10);
+    eb_dword(&c->code, (uint32_t)((size_t)in->a * sizeof(SxlValue) + offsetof(SxlValue, u)));
+    rex(&c->code, false, false, false, false);
+    eb_byte(&c->code, 0xFF); modrm(&c->code, 3, 1, RCX);
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x85);    /* jne rel32 */
+    size_t jne_p = eb_pos(&c->code); eb_dword(&c->code, 0);
+    mov_rr(&c->code, RDI, RCX);
+    emit_call_addr(&c->code, (uint64_t)(uintptr_t)sxl_rt_release_assume_zero);
+    { size_t after_call = eb_pos(&c->code); pl_add_abs(&c->patches, jrel, after_call); pl_add_abs(&c->patches, jne_p, after_call); }
+    /* re-derive r10, store el.u from rbp (REX.B=1: SIB base R12&7=4
+     * would decode as RSP without it - see emit_get_list_obj) */
+    rex(&c->code, true, true, false, true);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, R10, 4);
+    sib(&c->code, 0, 4, R12);
+    eb_dword(&c->code, (uint32_t)offsetof(SxlVmFrame, ro));
+    rex(&c->code, true, false, false, true);
+    eb_byte(&c->code, 0x89);
+    modrm(&c->code, 2, RBP, 4);
+    sib(&c->code, 0, 4, R10);
+    eb_dword(&c->code, (uint32_t)((size_t)in->a * sizeof(SxlValue) + offsetof(SxlValue, u)));
+    /* skip cold */
+    eb_byte(&c->code, 0xE9);
+    size_t jover = eb_pos(&c->code);
+    eb_dword(&c->code, 0);
+    size_t fb_pos = eb_pos(&c->code);
+    emit_fallback(c, in - c->fn->code);   /* vm_step: exact sxl_rt_index semantics */
+    size_t end_pos = eb_pos(&c->code);
+    for (int i = 0; i < n_sk; i++) pl_add_abs(&c->patches, sk[i], fb_pos);
+    pl_add_abs(&c->patches, jover, end_pos);
+}
+
+/* ---- v1.11.0: native BIN_DYN fast path (int x int) ----
+ *
+ * Reading a typed list element yields an OBJ register, so the very next
+ * `ai[k] * bk[j]` is dynamic arithmetic (BIN_DYN) - matmul's inner loop
+ * did 3 vm_step fallbacks per iteration even after the list reads went
+ * native. When BOTH operands are VAL_INT and the op is ADD/SUB/MUL, the
+ * dynamic dispatch collapses to two kind checks + one instruction + an
+ * inline box (with the same retain-before-release dst dance as
+ * INDEX_DYN). Every other op / type combination falls back to vm_step's
+ * sxl_rt_arith, which stays the exact-semantics authority. */
+static void emit_bin_dyn(JitCompiler *c, IrInstr *in) {
+    size_t sk[4]; int n_sk = 0;
+    size_t jrel2_store = 0;
+    /* only ADD/SUB/MUL get the fast path (imm is BinOpKind) */
+    if (in->imm > BIN_MUL) { emit_fallback(c, in - c->fn->code); return; }
+    /* r10 = f->ro */
+    rex(&c->code, true, true, false, true);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, R10, 4);
+    sib(&c->code, 0, 4, R12);
+    eb_dword(&c->code, (uint32_t)offsetof(SxlVmFrame, ro));
+    /* lhs kind: mov ecx, [r10 + b*16]; cmp VAL_INT; jne cold */
+    rex(&c->code, false, false, false, true);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, RCX, 4);
+    sib(&c->code, 0, 4, R10);
+    eb_dword(&c->code, (uint32_t)((size_t)in->b * sizeof(SxlValue)));
+    eb_byte(&c->code, 0x81); modrm(&c->code, 3, 7, RCX); eb_dword(&c->code, (uint32_t)VAL_INT);
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x85);
+    { size_t p = eb_pos(&c->code); eb_dword(&c->code, 0); sk[n_sk++] = p; }
+    /* rhs kind: mov edx, [r10 + c*16]; cmp VAL_INT; jne cold */
+    rex(&c->code, false, false, false, true);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, RDX, 4);
+    sib(&c->code, 0, 4, R10);
+    eb_dword(&c->code, (uint32_t)((size_t)in->c * sizeof(SxlValue)));
+    eb_byte(&c->code, 0x81); modrm(&c->code, 3, 7, RDX); eb_dword(&c->code, (uint32_t)VAL_INT);
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x85);
+    { size_t p = eb_pos(&c->code); eb_dword(&c->code, 0); sk[n_sk++] = p; }
+    /* x = lhs.u */
+    rex(&c->code, true, false, false, true);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, RAX, 4);
+    sib(&c->code, 0, 4, R10);
+    eb_dword(&c->code, (uint32_t)((size_t)in->b * sizeof(SxlValue) + offsetof(SxlValue, u)));
+    /* y = rhs.u */
+    rex(&c->code, true, false, false, true);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, RCX, 4);
+    sib(&c->code, 0, 4, R10);
+    eb_dword(&c->code, (uint32_t)((size_t)in->c * sizeof(SxlValue) + offsetof(SxlValue, u)));
+    /* 01 /r and 29 /r put the result in the r/m field, so the destination
+     * register sits in modrm.rm (RAX), not reg (RCX) - an earlier draft
+     * encoded add/sub with the operands swapped and pinned the unchanged
+     * lhs instead of the sum (test_v190's accumulate returned 0). */
+    if (in->imm == BIN_ADD) {
+        rex(&c->code, true, false, false, false);
+        eb_byte(&c->code, 0x01); modrm(&c->code, 3, RCX, RAX);   /* add rax, rcx */
+    } else if (in->imm == BIN_SUB) {
+        rex(&c->code, true, false, false, false);
+        eb_byte(&c->code, 0x29); modrm(&c->code, 3, RCX, RAX);   /* sub rax, rcx */
+    } else {
+        rex(&c->code, true, false, false, false);
+        eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0xAF); modrm(&c->code, 3, RAX, RCX); /* imul rax, rcx (reg dst) */
+    }
+    /* result in RAX -> pin in RBP before the possible free call */
+    mov_rr(&c->code, RBP, RAX);
+    /* release old dst (obj kinds): mov edx, [r10 + a*16]; cmp STRING;
+     * jl +9 (mov rcx,[mem]=8 + dec=3 + jnz=2 ... recount below);
+     * mov rcx, [r10 + a*16 + 8]; dec dword [rcx]; jnz skip;
+     * mov rdi, rcx; call sxl_rt_release_assume_zero.
+     * Block after the jl: mov rcx (8) + dec (3) + jnz (2) + mov_rr (3)
+     * + call (13) = 29 -> jl +29; jnz skips mov_rr + call = 16. */
+    rex(&c->code, false, false, false, true);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, RDX, 4);
+    sib(&c->code, 0, 4, R10);
+    eb_dword(&c->code, (uint32_t)((size_t)in->a * sizeof(SxlValue)));
+    eb_byte(&c->code, 0x81); modrm(&c->code, 3, 7, RDX); eb_dword(&c->code, (uint32_t)VAL_STRING);
+    /* rel32 skips with explicit patch targets - hand-computed rel8
+     * displacements were wrong whenever emit_call_addr's sub/add rsp
+     * wrapper changed the block length (it is 21 bytes, not 13). */
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x8C);    /* jl rel32 */
+    size_t jrel = eb_pos(&c->code); eb_dword(&c->code, 0);
+    rex(&c->code, true, false, false, true);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, RCX, 4);
+    sib(&c->code, 0, 4, R10);
+    eb_dword(&c->code, (uint32_t)((size_t)in->a * sizeof(SxlValue) + offsetof(SxlValue, u)));
+    rex(&c->code, false, false, false, false);
+    eb_byte(&c->code, 0xFF); modrm(&c->code, 3, 1, RCX); /* dec dword [rcx] */
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x85);    /* jne rel32 */
+    { size_t p2 = eb_pos(&c->code); eb_dword(&c->code, 0); jrel2_store = p2; }
+    mov_rr(&c->code, RDI, RCX);
+    emit_call_addr(&c->code, (uint64_t)(uintptr_t)sxl_rt_release_assume_zero);
+    { size_t after_call = eb_pos(&c->code); pl_add_abs(&c->patches, jrel, after_call); pl_add_abs(&c->patches, jrel2_store, after_call); }
+    /* re-derive r10 (REX.B=1) and store the int box:
+     * [r10 + a*16] = VAL_INT ; [r10 + a*16 + 8] = result */
+    rex(&c->code, true, true, false, true);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, R10, 4);
+    sib(&c->code, 0, 4, R12);
+    eb_dword(&c->code, (uint32_t)offsetof(SxlVmFrame, ro));
+    mov_imm32(&c->code, RDX, (uint32_t)VAL_INT);
+    rex(&c->code, false, false, false, true);
+    eb_byte(&c->code, 0x89);
+    modrm(&c->code, 2, RDX, 4);
+    sib(&c->code, 0, 4, R10);
+    eb_dword(&c->code, (uint32_t)((size_t)in->a * sizeof(SxlValue)));
+    rex(&c->code, true, false, false, true);
+    eb_byte(&c->code, 0x89);
+    modrm(&c->code, 2, RBP, 4);
+    sib(&c->code, 0, 4, R10);
+    eb_dword(&c->code, (uint32_t)((size_t)in->a * sizeof(SxlValue) + offsetof(SxlValue, u)));
+    /* skip cold */
+    eb_byte(&c->code, 0xE9);
+    size_t jover = eb_pos(&c->code);
+    eb_dword(&c->code, 0);
+    size_t fb_pos = eb_pos(&c->code);
+    emit_fallback(c, in - c->fn->code);
+    size_t end_pos = eb_pos(&c->code);
+    for (int i = 0; i < n_sk; i++) pl_add_abs(&c->patches, sk[i], fb_pos);
+    pl_add_abs(&c->patches, jover, end_pos);
+}
+
+/* Emit: sxl_jit_op(frame r12, in imm64, fn, globals rbx, &loc, ok).
+ * fn is known at compile time; &loc and ok live in the prologue stack
+ * slots ([rsp+0] / [rsp+8]) and land directly in r8 / r9 - no stack
+ * juggling. js rel32 escapes to the error path (patched to the next
+ * instruction's offset like call_user). */
+static void emit_op_helper(JitCompiler *c, IrInstr *in) {
+    mov_rr(&c->code, RDI, R12);
+    mov_imm64(&c->code, RSI, (uint64_t)(uintptr_t)in);
+    mov_imm64(&c->code, RDX, (uint64_t)(uintptr_t)c->fn);
+    mov_rr(&c->code, RCX, RBX);
+    ld_stack(&c->code, R8, 0);
+    ld_stack(&c->code, R9, 8);
+    emit_call_addr(&c->code, (uint64_t)(uintptr_t)sxl_jit_op);
+    eb_byte(&c->code, 0x85); modrm(&c->code, 3, RAX, RAX);   /* test eax, eax */
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x88);        /* js rel32     */
+    size_t patch = eb_pos(&c->code);
+    eb_dword(&c->code, 0);
+    pl_add_abs(&c->patches, patch, 0);
+}
+
 /* ---- the main compile loop ---- */
 
 static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
@@ -791,6 +1507,20 @@ static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
             emit_ret_obj(c, in->a);
             return;
         }
+        /* v1.11.0: these ops run through the shared sxl_jit_op helper -
+         * one C call with register-only arguments instead of the
+         * per-op vm_step fallback (call + full interpreter switch). */
+        case OP_GET_LIST_I: emit_get_list(c, in, (uint32_t)VAL_INT, false); return;
+        case OP_GET_LIST_F: emit_get_list(c, in, (uint32_t)VAL_FLOAT, true); return;
+        case OP_GET_LIST_O: emit_get_list_obj(c, in); return;
+        case OP_INDEX_DYN:  emit_index_dyn(c, in); return;
+        case OP_BIN_DYN:    emit_bin_dyn(c, in); return;
+        case OP_SET_LIST_I: case OP_SET_LIST_F: case OP_SET_LIST_O:
+        case OP_APPEND: case OP_LEN: case OP_BUILD_LIST:
+        case OP_TRUTHY: case OP_UNBOX: case OP_GET_STRCHAR:
+        case OP_CALL_BUILTIN: case OP_CALL_GNAME:
+            emit_op_helper(c, in);
+            return;
         default:
             emit_fallback(c, pc);
             return;
@@ -911,11 +1641,19 @@ bool sxl_jit_compile(SxlJitCtx *ctx, IrFunc *fn) {
     ctx->stats.code_bytes += sz;
 
     if (getenv("SXL_JIT_DUMP")) {
-        fprintf(stderr, "[jit] %s: %zu bytes at %p\n", fn->name, sz, mem);
-        for (size_t i = 0; i < sz; i++) {
-            fprintf(stderr, "%02x ", ((unsigned char*)mem)[i]);
-            if ((i & 15) == 15) fprintf(stderr, "\n");
+        char pth[256];
+        snprintf(pth, sizeof(pth), "/tmp/sxls/jit_%s.bin", fn->name);
+        FILE *df = fopen(pth, "wb");
+        if (df) { fwrite(mem, 1, sz, df); fclose(df); }
+        char pth2[256];
+        snprintf(pth2, sizeof(pth2), "/tmp/sxls/jit_%s.pcs", fn->name);
+        FILE *pf = fopen(pth2, "w");
+        if (pf) {
+            for (size_t i = 0; i < c.pc_off.count; i++)
+                fprintf(pf, "pc %d -> off %zu\n", c.pc_off.items[i].pc, c.pc_off.items[i].off);
+            fclose(pf);
         }
+        fprintf(stderr, "[jit] dumped %s (%zu bytes)\n", fn->name, sz);
         fprintf(stderr, "\n");
     }
 

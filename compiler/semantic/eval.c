@@ -523,10 +523,7 @@ static void obj_retain(SxlObject *o) {
     if (o) o->refcount++;
 }
 
-static void obj_release(SxlObject *o) {
-    if (!o) return;
-    o->refcount--;
-    if (o->refcount > 0) return;
+static void obj_free_contents(SxlObject *o) {
     /* free contents. Arena-backed arrays are not free()d: their memory
      * belongs to the scratch arena and is reclaimed when the scope ends.
      * The flag must be captured BEFORE arena_unlink clears it. Inline
@@ -553,6 +550,20 @@ static void obj_release(SxlObject *o) {
     if (o->module_env) env_free(o->module_env);
     if (o->cls) { value_release(*o->cls); free(o->cls); }
     free(o);
+}
+
+static void obj_release(SxlObject *o) {
+    if (!o) return;
+    o->refcount--;
+    if (o->refcount > 0) return;
+    obj_free_contents(o);
+}
+
+/* v1.11.0 JIT: free an object whose refcount has ALREADY been decremented
+ * to zero by inline machine code (the fast path of native GET_LIST_O).
+ * Mirrors obj_release minus the decrement. Exported via rt_bridge.h. */
+void sxl_rt_release_assume_zero(SxlObject *o) {
+    if (o) obj_free_contents(o);
 }
 
 static SxlValue value_retain(SxlValue v) {

@@ -200,7 +200,7 @@ void    sxl_vm_stats_report(void);
 void    sxl_ir_dump(IrFunc *fn);
 extern int sxl_vm_enabled;          /* --no-vm turns this off */
 extern int sxl_ir_stats;            /* --ir-stats turns this on  */
-extern int sxl_jit_enabled;         /* --jit turns on the x86-64 JIT (Phase 3, v1.8.0) */
+extern int sxl_jit_enabled;         /* x86-64 JIT - ON by default since v1.11.0; --no-jit opts out */
 extern int sxl_ir_dump_flag;        /* --ir-dump prints every compiled fn */
 
 #endif /* SXL_IR_H */

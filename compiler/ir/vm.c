@@ -29,7 +29,9 @@
 int sxl_vm_enabled = 1;
 int sxl_ir_stats   = 0;
 int sxl_ir_dump_flag = 0;
-int sxl_jit_enabled = 0;   /* --jit turns this on (Phase 3, v1.8.0) */
+int sxl_jit_enabled = 1;   /* v1.11.0: ON by default (Phase 3 + container
+                            * ops fully native, byte-identical agreement
+                            * enforced in make test); --no-jit opts out. */
 
 /* Per-program JIT context. Lazily created on first use; reset between
  * program runs alongside the VM registry. */
@@ -204,6 +206,11 @@ static SxlEnv *builtin_env(SxlScope *globals) {
         g_benv->locals = globals;   /* borrowed; builtins rarely use it */
     }
     return g_benv;
+}
+
+/* Exported for the JIT's OP_CALL_BUILTIN helper (v1.11.0). */
+SxlEnv *sxl_vm_builtin_env(SxlScope *globals) {
+    return builtin_env(globals);
 }
 
 /* ---- one-instruction interpreter ----

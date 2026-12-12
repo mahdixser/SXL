@@ -47,3 +47,7 @@ SxlBuiltinFn sxl_rt_builtin_lookup(const char *name);   /* NULL when not a built
 void     sxl_rt_error(SxlLoc loc, const char *fmt, ...);
 
 #endif /* SXL_RT_BRIDGE_H */
+
+/* v1.11.0 JIT: free an object whose refcount was already decremented to
+ * zero by inline machine code (native GET_LIST_O fast path). */
+void sxl_rt_release_assume_zero(SxlObject *o);

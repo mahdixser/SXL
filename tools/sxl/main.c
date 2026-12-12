@@ -200,6 +200,7 @@ static int cmd_run(int argc, char **argv) {
         else if (strcmp(argv[i], "--arena") == 0) { sxl_arena_enabled = 1; sxl_ir_stats = 1; }
         else if (strcmp(argv[i], "--no-vm") == 0) sxl_vm_enabled = 0;
         else if (strcmp(argv[i], "--jit") == 0) { sxl_jit_enabled = 1; sxl_ir_stats = 1; }
+        else if (strcmp(argv[i], "--no-jit") == 0) sxl_jit_enabled = 0;
         else if (strcmp(argv[i], "--ir-stats") == 0) sxl_ir_stats = 1;
         else if (strcmp(argv[i], "--ir-dump") == 0) sxl_ir_dump_flag = 1;
         else if (strncmp(argv[i], "--opt=", 6) == 0) sxl_opt_level = atoi(argv[i] + 6);
