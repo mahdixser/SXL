@@ -528,6 +528,14 @@ static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
 }
 
 /* ---- the interpreter loop ---- */
+#ifdef __GNUC__
+/* v1.11.0: the interpreter loop below calls vm_step once per instruction;
+ * flattening inlines the whole switch into sxl_vm_call so the hot
+ * dispatch runs as one function instead of a C call per op (~1.3x on
+ * call/loop-heavy workloads). The JIT's per-op fallback still calls the
+ * standalone vm_step, whose semantics are unchanged. */
+__attribute__((flatten))
+#endif
 SxlValue sxl_vm_call(IrFunc *fn, SxlValue *args, int n_args,
                      SxlScope *globals, SxlLoc loc, bool *ok) {
     /* Phase 4 (v1.10.0): with --arena, every VM call gets a scratch-arena
