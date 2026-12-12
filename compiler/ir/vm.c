@@ -10,6 +10,13 @@
  * are called through pointers captured at build time, and anything dynamic
  * falls back to sxl_rt_call_value in eval.c. Frame teardown releases every
  * OBJ register, so the VM is memory-exact on the typed path.
+ *
+ * Phase 3 completion (v1.9.0): the per-instruction switch was extracted
+ * into vm_step() so the interpreter loop and the JIT share ONE semantics
+ * implementation. sxl_jit_step() is the JIT's per-op escape hatch: it runs
+ * a single instruction against the JIT'd function's live frame and returns
+ * the next pc, so JIT'd code can contain any IR op while the hot numeric
+ * spans still run natively.
  */
 #include "ir.h"
 #include "../jit/jit.h"
@@ -53,8 +60,9 @@ void sxl_vm_registry_add(IrFunc *fn) {
     sxl_vm_registry_patch(fn, idx);
     if (sxl_ir_dump_flag) sxl_ir_dump(fn);
     /* Phase 3 (v1.8.0): JIT-compile the function if the user opted in with
-     * --jit. The JIT bails (leaves jit_entry NULL) on any unsupported op,
-     * so the interpreter transparently takes over for those functions. */
+     * --jit. Since v1.9.0 the JIT handles the full IR - ops it does not
+     * lower natively become per-op calls into sxl_jit_step - so only
+     * internal size limits make a function fall back entirely. */
     if (sxl_jit_enabled) {
         if (!g_jit_ctx) g_jit_ctx = sxl_jit_ctx_new();
         sxl_jit_compile(g_jit_ctx, fn);
@@ -91,8 +99,9 @@ void sxl_vm_registry_patch(IrFunc *added, int idx) {
 
 /* ---- stats ---- */
 static int g_stat_vm_calls, g_stat_dyn_calls;
+int g_stat_jit_helper_ops = 0;   /* sxl_jit_step invocations (JIT fallback) */
 
-void sxl_vm_stats_reset(void) { g_stat_vm_calls = 0; g_stat_dyn_calls = 0; }
+void sxl_vm_stats_reset(void) { g_stat_vm_calls = 0; g_stat_dyn_calls = 0; g_stat_jit_helper_ops = 0; }
 void sxl_ir_dump(IrFunc *fn) {
     fprintf(stderr, "=== %s (%d params, regs i%d f%d o%d) ===\n",
             fn->name, fn->n_params, fn->n_i64, fn->n_f64, fn->n_obj);
@@ -104,10 +113,9 @@ void sxl_ir_dump(IrFunc *fn) {
         "EQ_I","NE_I","LT_I","GT_I","LE_I","GE_I","EQ_F","NE_F","LT_F","GT_F","LE_F","GE_F","CMP_OBJ",
         "JMP","JMPIF","JMPIFNOT",
         "BIN_DYN","UN_DYN","TRUTHY",
-        "CALL_U","CALL_B","CALL_G","CALL_D","CALL_M","RET",
+        "CALL_U","CALL_B","CALL_G","CALL_D","CALL_M","APPEND","IDX_D","SIDX_D","RET",
         "GETG","SETG",
         "GLI","GLF","GLO","SLI","SLF","SLO","STRCH","LEN","BLD_L","PRINT",
-        "IDX_D","SIDX_D",
     };
     for (s32 pc = 0; pc < fn->n_code; pc++) {
         IrInstr *in = &fn->code[pc];
@@ -124,8 +132,8 @@ void sxl_vm_stats_report(void) {
     if (sxl_jit_enabled && g_jit_ctx) {
         SxlJitStats js;
         sxl_jit_stats(g_jit_ctx, &js);
-        fprintf(stderr, "[jit] compiled: %d, fell back: %d, code: %zu bytes\n",
-                js.compiled, js.fell_back, js.code_bytes);
+        fprintf(stderr, "[jit] compiled: %d, fell back: %d, code: %zu bytes, helper ops: %d\n",
+                js.compiled, js.fell_back, js.code_bytes, g_stat_jit_helper_ops);
     }
 }
 
@@ -198,6 +206,321 @@ static SxlEnv *builtin_env(SxlScope *globals) {
     return g_benv;
 }
 
+/* ---- one-instruction interpreter ----
+ * Executes exactly the instruction at pc. Returns the next pc (>= 0),
+ * SXL_VM_DONE when the instruction returned from the function (*result
+ * holds the boxed return value), or -1 on error (*ok was set false and the
+ * error reported). This is the single source of IR execution semantics;
+ * both the interpreter loop below and the JIT's sxl_jit_step use it. */
+#define SXL_VM_DONE (-2)
+
+static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
+                   SxlEnv *benv, SxlValue **argbuf, int *argbuf_cap,
+                   SxlLoc loc, bool *ok, SxlValue *result) {
+    IrInstr *in = &fn->code[pc];
+
+    #define ARGV(base, cnt) ((*argbuf_cap < (cnt) ? (*argbuf_cap = (cnt), \
+        *argbuf = realloc(*argbuf, *argbuf_cap * sizeof(SxlValue))) : *argbuf, \
+        (memcpy(*argbuf, &f->ro[base], (cnt) * sizeof(SxlValue)), *argbuf)))
+
+    switch (in->op) {
+
+    /* ---- constants & moves ---- */
+    case OP_LDC_I:   f->ri[in->a] = in->imm; return pc + 1;
+    case OP_LDC_F:   f->rf[in->a] = in->fimm; return pc + 1;
+    case OP_LDC_OBJ: frame_load_obj(f, in->a, fn->consts[in->b]); return pc + 1;
+    case OP_MOV:
+        if (in->k == RK_OBJ) frame_set_obj(f, in->a, sxl_rt_retain(f->ro[in->b]));
+        else if (in->k == RK_F64) f->rf[in->a] = f->rf[in->b];
+        else f->ri[in->a] = f->ri[in->b];
+        return pc + 1;
+    case OP_BOX: case OP_BOX_RELEASE: {
+        SxlValue b;
+        if (in->k == RK_F64) b = box_f(f->rf[in->b]);
+        else if (in->k == RK_I64) b = box_i(f->ri[in->b]);
+        else b = sxl_rt_retain(f->ro[in->b]);
+        frame_set_obj(f, in->a, b);
+        return pc + 1; }
+    case OP_UNBOX:
+        if (in->k == RK_F64) { if (!unbox_f(f->ro[in->b], &f->rf[in->a])) {
+            sxl_rt_error(loc, "type error: expected number, line %d", in->line);
+            *ok = false; return -1; } }
+        else { if (!unbox_i(f->ro[in->b], &f->ri[in->a])) {
+            sxl_rt_error(loc, "type error: expected integer, line %d", in->line);
+            *ok = false; return -1; } }
+        return pc + 1;
+
+    /* ---- integer arithmetic ---- */
+    #define IOP(expr) do { f->ri[in->a] = (expr); return pc + 1; } while (0)
+    case OP_ADD_I: IOP(f->ri[in->b] + f->ri[in->c]);
+    case OP_SUB_I: IOP(f->ri[in->b] - f->ri[in->c]);
+    case OP_MUL_I: IOP(f->ri[in->b] * f->ri[in->c]);
+    case OP_DIV_I:
+        if (f->ri[in->c] == 0) { sxl_rt_error(loc, "Division by zero, line %d", in->line); *ok = false; return -1; }
+        f->rf[in->a] = (f64)f->ri[in->b] / (f64)f->ri[in->c]; return pc + 1;
+    case OP_FLOORDIV_I:
+        if (f->ri[in->c] == 0) { sxl_rt_error(loc, "Integer division by zero, line %d", in->line); *ok = false; return -1; }
+        IOP(f->ri[in->b] / f->ri[in->c]);
+    case OP_MOD_I: {
+        s64 y = f->ri[in->c];
+        if (y == 0) { sxl_rt_error(loc, "Modulo by zero, line %d", in->line); *ok = false; return -1; }
+        s64 r = f->ri[in->b] % y;
+        if (r != 0 && ((r < 0) != (y < 0))) r += y;
+        IOP(r); }
+    case OP_POW_I: IOP((s64)pow((double)f->ri[in->b], (double)f->ri[in->c]));
+    case OP_AND_I: IOP(f->ri[in->b] & f->ri[in->c]);
+    case OP_OR_I:  IOP(f->ri[in->b] | f->ri[in->c]);
+    case OP_XOR_I: IOP(f->ri[in->b] ^ f->ri[in->c]);
+    case OP_SHL_I: IOP(f->ri[in->b] << f->ri[in->c]);
+    case OP_SHR_I: IOP(f->ri[in->b] >> f->ri[in->c]);
+    case OP_NEG_I:    IOP(-f->ri[in->b]);
+    case OP_BITNOT_I: IOP(~f->ri[in->b]);
+
+    /* ---- float arithmetic ---- */
+    #define FOP(expr) do { f->rf[in->a] = (expr); return pc + 1; } while (0)
+    case OP_ADD_F: FOP(f->rf[in->b] + f->rf[in->c]);
+    case OP_SUB_F: FOP(f->rf[in->b] - f->rf[in->c]);
+    case OP_MUL_F: FOP(f->rf[in->b] * f->rf[in->c]);
+    case OP_DIV_F:
+        if (f->rf[in->c] == 0.0) { sxl_rt_error(loc, "Division by zero, line %d", in->line); *ok = false; return -1; }
+        FOP(f->rf[in->b] / f->rf[in->c]);
+    case OP_FLOORDIV_F: FOP(floor(f->rf[in->b] / f->rf[in->c]));
+    case OP_MOD_F: {
+        f64 y = f->rf[in->c];
+        if (y == 0.0) { sxl_rt_error(loc, "Modulo by zero, line %d", in->line); *ok = false; return -1; }
+        f64 r = fmod(f->rf[in->b], y);
+        if (r != 0 && ((r < 0) != (y < 0))) r += y;
+        FOP(r); }
+    case OP_POW_F: FOP(pow(f->rf[in->b], f->rf[in->c]));
+    case OP_NEG_F: FOP(-f->rf[in->b]);
+
+    /* ---- conversions ---- */
+    case OP_I2F: f->rf[in->a] = (f64)f->ri[in->b]; return pc + 1;
+    case OP_F2I: f->ri[in->a] = (s64)f->rf[in->b]; return pc + 1;
+
+    /* ---- comparisons ---- */
+    #define CIOP(expr) do { f->ri[in->a] = (expr); return pc + 1; } while (0)
+    case OP_EQ_I: CIOP(f->ri[in->b] == f->ri[in->c]);
+    case OP_NE_I: CIOP(f->ri[in->b] != f->ri[in->c]);
+    case OP_LT_I: CIOP(f->ri[in->b] <  f->ri[in->c]);
+    case OP_GT_I: CIOP(f->ri[in->b] >  f->ri[in->c]);
+    case OP_LE_I: CIOP(f->ri[in->b] <= f->ri[in->c]);
+    case OP_GE_I: CIOP(f->ri[in->b] >= f->ri[in->c]);
+    case OP_EQ_F: CIOP(f->rf[in->b] == f->rf[in->c]);
+    case OP_NE_F: CIOP(f->rf[in->b] != f->rf[in->c]);
+    case OP_LT_F: CIOP(f->rf[in->b] <  f->rf[in->c]);
+    case OP_GT_F: CIOP(f->rf[in->b] >  f->rf[in->c]);
+    case OP_LE_F: CIOP(f->rf[in->b] <= f->rf[in->c]);
+    case OP_GE_F: CIOP(f->rf[in->b] >= f->rf[in->c]);
+    case OP_CMP_OBJ: {
+        /* a(I64) = compare(ro[b] op ro[c]); imm = CmpOpKind */
+        s64 r = 0;
+        switch (in->imm) {
+            case 0: r = sxl_rt_equals(f->ro[in->b], f->ro[in->c]); break;               /* == */
+            case 1: r = !sxl_rt_equals(f->ro[in->b], f->ro[in->c]); break;              /* != */
+            case 2: case 3: case 4: case 5: {                                          /* < > <= >= */
+                bool cok = true;
+                int cv = sxl_rt_cmp(f->ro[in->b], f->ro[in->c], &cok);
+                if (!cok) { *ok = false; return -1; }
+                r = in->imm == 2 ? cv <  0
+                  : in->imm == 3 ? cv >  0
+                  : in->imm == 4 ? cv <= 0
+                  :                cv >= 0;
+                break; }
+            case 8: r = f->ro[in->b].u.obj == f->ro[in->c].u.obj; break;                 /* is */
+            case 9: r = f->ro[in->b].u.obj != f->ro[in->c].u.obj; break;                 /* is not */
+            default:
+                sxl_rt_error(loc, "unsupported comparison, line %d", in->line);
+                *ok = false; return -1;
+        }
+        f->ri[in->a] = r; return pc + 1; }
+
+    /* ---- control flow ---- */
+    case OP_JMP:      return (int)in->imm;
+    case OP_JMPIF:    return f->ri[in->a] ? (int)in->imm : pc + 1;
+    case OP_JMPIFNOT: return f->ri[in->a] ? pc + 1 : (int)in->imm;
+
+    /* ---- dynamic arithmetic ---- */
+    case OP_BIN_DYN: {
+        SxlValue l = f->ro[in->b], r = f->ro[in->c];
+        bool aok = true;
+        SxlValue out = sxl_rt_arith((int)in->imm, l, r, loc, &aok);
+        if (!aok) { *ok = false; return -1; }
+        frame_set_obj(f, in->a, out);
+        return pc + 1; }
+    case OP_UN_DYN: {
+        bool aok = true;
+        SxlValue out = sxl_rt_unary((int)in->imm, f->ro[in->b], loc, &aok);
+        if (!aok) { *ok = false; return -1; }
+        frame_set_obj(f, in->a, out);
+        return pc + 1; }
+    case OP_TRUTHY: {
+        bool t = sxl_rt_truthy(f->ro[in->b]);
+        f->ri[in->a] = t ? 1 : 0;
+        return pc + 1; }
+
+    /* ---- calls: a=dst, b=selector, c=argc, d=argbase ---- */
+    case OP_CALL_USER: {
+        IrFunc *callee = (in->b >= 0 && in->b < g_fn_count) ? g_funcs[in->b] : NULL;
+        if (!callee) { sxl_rt_error(loc, "call to unknown function, line %d", in->line); *ok = false; return -1; }
+        g_stat_vm_calls++;
+        bool cok = true;
+        SxlValue r = sxl_vm_call(callee, &f->ro[in->imm], in->c, globals, loc, &cok);
+        if (!cok) { *ok = false; return -1; }
+        frame_set_obj(f, in->a, r);
+        return pc + 1; }
+    case OP_CALL_BUILTIN: {
+        bool cok = true;
+        int cnt = in->c;
+        SxlValue *av = ARGV((s32)in->imm, cnt);
+        SxlValue r = fn->builtins[in->b].fn(benv, av, cnt, NULL, 0, &cok);
+        if (!cok) { *ok = false; return -1; }
+        frame_set_obj(f, in->a, r);
+        return pc + 1; }
+    case OP_CALL_GNAME: {
+        const char *nm = fn->names[in->b];
+        IrFunc *callee = sxl_vm_registry_lookup(nm);
+        bool cok = true;
+        SxlValue r;
+        if (callee) {
+            g_stat_vm_calls++;
+            r = sxl_vm_call(callee, &f->ro[in->imm], in->c, globals, loc, &cok);
+        } else {
+            g_stat_dyn_calls++;
+            SxlValue callee_v;
+            if (!sxl_rt_global_get(globals, nm, &callee_v)) {
+                sxl_rt_error(loc, "Undefined variable: %s, line %d", nm, in->line);
+                *ok = false; return -1;
+            }
+            int cnt = in->c;
+            SxlValue *av = ARGV((s32)in->imm, cnt);
+            r = sxl_rt_call_value(globals, callee_v, av, cnt, loc, &cok);
+            sxl_rt_release(callee_v);
+        }
+        if (!cok) { *ok = false; return -1; }
+        frame_set_obj(f, in->a, r);
+        return pc + 1; }
+    case OP_CALL_DYN: {
+        g_stat_dyn_calls++;
+        bool cok = true;
+        int cnt = in->c;
+        SxlValue *av = ARGV((s32)in->imm, cnt);
+        SxlValue r = sxl_rt_call_value(globals, f->ro[in->b], av, cnt, loc, &cok);
+        if (!cok) { *ok = false; return -1; }
+        frame_set_obj(f, in->a, r);
+        return pc + 1; }
+    case OP_APPEND:
+        sxl_rt_list_push(f->ro[in->a], f->ro[in->b]);
+        return pc + 1;
+
+    /* ---- returns ---- */
+    case OP_RET:
+        if (in->k == IR_RET_NONE) { result->kind = VAL_NONE; }
+        else if (in->k == RK_F64) *result = box_f(f->rf[in->a]);
+        else if (in->k == RK_I64) *result = box_i(f->ri[in->a]);
+        else *result = sxl_rt_retain(f->ro[in->a]);
+        return SXL_VM_DONE;
+
+    /* ---- globals ---- */
+    case OP_GET_GLOBAL: {
+        SxlValue v;
+        if (!sxl_rt_global_get(globals, fn->names[in->b], &v)) {
+            sxl_rt_error(loc, "Undefined variable: %s, line %d", fn->names[in->b], in->line);
+            *ok = false; return -1;
+        }
+        frame_set_obj(f, in->a, sxl_rt_retain(v));
+        return pc + 1; }
+    case OP_SET_GLOBAL:
+        sxl_rt_global_set(globals, fn->names[in->b], f->ro[in->a]);
+        return pc + 1;
+
+    /* ---- typed list access ---- */
+    case OP_GET_LIST_I: case OP_GET_LIST_F: case OP_GET_LIST_O: {
+        SxlObject *o = f->ro[in->b].u.obj;
+        s64 idx = f->ri[in->c];
+        if (f->ro[in->b].kind != VAL_LIST && f->ro[in->b].kind != VAL_TUPLE) {
+            sxl_rt_error(loc, "not a list, line %d", in->line); *ok = false; return -1;
+        }
+        if (idx < 0) idx += (s64)o->list_count;
+        if (idx < 0 || (size_t)idx >= o->list_count) {
+            sxl_rt_error(loc, "List index out of range: %lld, line %d", (long long)idx, in->line);
+            *ok = false; return -1;
+        }
+        SxlValue el = o->list[idx];
+        if (in->op == OP_GET_LIST_I) { s64 v; if (!unbox_i(el, &v)) { sxl_rt_error(loc, "list element is not an integer, line %d", in->line); *ok = false; return -1; } f->ri[in->a] = v; }
+        else if (in->op == OP_GET_LIST_F) { f64 v; if (!unbox_f(el, &v)) { sxl_rt_error(loc, "list element is not a number, line %d", in->line); *ok = false; return -1; } f->rf[in->a] = v; }
+        else frame_set_obj(f, in->a, sxl_rt_retain(el));
+        return pc + 1; }
+    case OP_SET_LIST_I: case OP_SET_LIST_F: case OP_SET_LIST_O: {
+        SxlObject *o = f->ro[in->a].u.obj;
+        s64 idx = f->ri[in->b];
+        if (idx < 0) idx += (s64)o->list_count;
+        if (idx < 0 || (size_t)idx >= o->list_count) {
+            sxl_rt_error(loc, "List index out of range: %lld, line %d", (long long)idx, in->line);
+            *ok = false; return -1;
+        }
+        SxlValue nv;
+        if (in->op == OP_SET_LIST_I) nv = box_i(f->ri[in->c]);
+        else if (in->op == OP_SET_LIST_F) nv = box_f(f->rf[in->c]);
+        else nv = sxl_rt_retain(f->ro[in->c]);
+        sxl_rt_list_set(f->ro[in->a], idx, nv);
+        if (in->op != OP_SET_LIST_O) { /* boxed temp already owned by list_set */ }
+        else sxl_rt_release(nv);
+        return pc + 1; }
+    case OP_GET_STRCHAR: {
+        SxlObject *o = f->ro[in->b].u.obj;
+        s64 idx = f->ri[in->c];
+        if (idx < 0) idx += (s64)o->str_len;
+        if (idx < 0 || (size_t)idx >= o->str_len) {
+            sxl_rt_error(loc, "String index out of range, line %d", in->line);
+            *ok = false; return -1;
+        }
+        char buf[2] = {o->str[idx], 0};
+        frame_set_obj(f, in->a, sxl_rt_make_string(buf, 1));
+        return pc + 1; }
+    case OP_LEN: {
+        SxlValue v = f->ro[in->b];
+        s64 n = 0;
+        if (v.kind == VAL_STRING) n = (s64)v.u.obj->str_len;
+        else if (v.kind == VAL_LIST || v.kind == VAL_TUPLE || v.kind == VAL_SET) n = (s64)v.u.obj->list_count;
+        else if (v.kind == VAL_DICT) n = (s64)v.u.obj->key_count;
+        else { sxl_rt_error(loc, "len() of unsupported value, line %d", in->line); *ok = false; return -1; }
+        f->ri[in->a] = n; return pc + 1; }
+    case OP_INDEX_DYN: {
+        bool aok = true;
+        SxlValue out = sxl_rt_index(f->ro[in->b], f->ro[in->c], loc, &aok);
+        if (!aok) { *ok = false; return -1; }
+        frame_set_obj(f, in->a, out);
+        return pc + 1; }
+    case OP_SET_INDEX_DYN: {
+        bool aok = true;
+        sxl_rt_set_index(f->ro[in->a], f->ro[in->b], f->ro[in->c], loc, &aok);
+        if (!aok) { *ok = false; return -1; }
+        return pc + 1; }
+    case OP_BUILD_LIST: {
+        SxlValue lst = sxl_rt_make_list();
+        for (s32 i = 0; i < in->c; i++) sxl_rt_list_push(lst, f->ro[in->b + i]);
+        frame_set_obj(f, in->a, lst);
+        return pc + 1; }
+    case OP_PRINT: {
+        char *out = NULL; size_t l = 0, c = 0;
+        sxl_value_str(f->ro[in->a], &out, &l, &c, false);
+        fwrite(out, 1, l, stdout);
+        fputc('\n', stdout);
+        free(out);
+        return pc + 1; }
+
+    default:
+        sxl_rt_error(loc, "internal: unknown opcode %d", in->op);
+        *ok = false;
+        return -1;
+    }
+    #undef ARGV
+    #undef IOP
+    #undef FOP
+    #undef CIOP
+}
+
 /* ---- the interpreter loop ---- */
 SxlValue sxl_vm_call(IrFunc *fn, SxlValue *args, int n_args,
                      SxlScope *globals, SxlLoc loc, bool *ok) {
@@ -221,7 +544,7 @@ SxlValue sxl_vm_call(IrFunc *fn, SxlValue *args, int n_args,
         switch (fn->param_kinds[p]) {
             case RK_I64: { s64 v; if (!unbox_i(av, &v)) {
                 sxl_rt_error(loc, "expected integer argument %d", p + 1);
-                *ok = false; frame_free(&f, fn, base); return box_i(0); } 
+                *ok = false; frame_free(&f, fn, base); return box_i(0); }
                 f.ri[p] = v; break; }
             case RK_F64: { f64 v; if (!unbox_f(av, &v)) {
                 sxl_rt_error(loc, "expected numeric argument %d", p + 1);
@@ -232,17 +555,19 @@ SxlValue sxl_vm_call(IrFunc *fn, SxlValue *args, int n_args,
     }
 
     /* Phase 3 (v1.8.0): if the JIT compiled this function, jump straight
-     * into the native code. The JIT'd entry takes the frame, globals, loc
-     * and ok ptr; it runs the whole body and returns a boxed result. On
-     * return we just release the frame and hand the result back. */
+     * into the native code. The JIT'd entry takes the frame, globals, a
+     * pointer to loc and the ok ptr; it runs the whole body and returns a
+     * boxed result. On return we just release the frame and hand the
+     * result back. (v1.9.0: loc is passed by pointer - SxlLoc is a 16-byte
+     * struct and passing it by value would eat a second argument register,
+     * which the v1.8.0 prologue misaccounted for.) */
     if (fn->jit_entry) {
         SxlJitEntry je = (SxlJitEntry)fn->jit_entry;
-        SxlValue r = je(&f, globals, loc, ok);
-        /* Release OBJ registers the JIT didn't touch (it doesn't manage
-         * refcounts). For a pure-i64/f64 function there are none; for one
-         * that took OBJ params we must release them. The JIT all-or-nothing
-         * policy guarantees no OBJ regs are used inside, but params may
-         * still be OBJ-typed - release them. */
+        SxlValue r = je(&f, globals, &loc, ok);
+        /* Release OBJ registers the JIT didn't manage by hand. Every OBJ
+         * op the JIT lowers natively mirrors the interpreter's
+         * retain/release exactly (via sxl_jit_* helpers), so teardown is
+         * the same as the interpreter's: release params, then the rest. */
         for (s32 p = 0; p < fn->n_params; p++)
             if (fn->param_kinds[p] == RK_OBJ) sxl_rt_release(f.ro[p]);
         for (s32 i = fn->n_params; i < fn->n_obj; i++) sxl_rt_release(f.ro[i]);
@@ -254,308 +579,42 @@ SxlValue sxl_vm_call(IrFunc *fn, SxlValue *args, int n_args,
     SxlEnv *benv = builtin_env(globals);
     SxlValue *argbuf = NULL; int argbuf_cap = 0;
 
-    #define ARGV(base, cnt) (argbuf_cap < (cnt) ? (argbuf_cap = (cnt), \
-        argbuf = realloc(argbuf, argbuf_cap * sizeof(SxlValue))) : argbuf, \
-        (memcpy(argbuf, &f.ro[base], (cnt) * sizeof(SxlValue)), argbuf))
-
     int pc = 0;
     while (pc >= 0 && pc < fn->n_code) {
-        IrInstr *in = &fn->code[pc];
-        switch (in->op) {
-
-        /* ---- constants & moves ---- */
-        case OP_LDC_I:   f.ri[in->a] = in->imm; pc++; break;
-        case OP_LDC_F:   f.rf[in->a] = in->fimm; pc++; break;
-        case OP_LDC_OBJ: frame_load_obj(&f, in->a, fn->consts[in->b]); pc++; break;
-        case OP_MOV:
-            if (in->k == RK_OBJ) frame_set_obj(&f, in->a, sxl_rt_retain(f.ro[in->b]));
-            else if (in->k == RK_F64) f.rf[in->a] = f.rf[in->b];
-            else f.ri[in->a] = f.ri[in->b];
-            pc++; break;
-        case OP_BOX: case OP_BOX_RELEASE: {
-            SxlValue b;
-            if (in->k == RK_F64) b = box_f(f.rf[in->b]);
-            else if (in->k == RK_I64) b = box_i(f.ri[in->b]);
-            else b = sxl_rt_retain(f.ro[in->b]);
-            frame_set_obj(&f, in->a, b);
-            pc++; break; }
-        case OP_UNBOX:
-            if (in->k == RK_F64) { if (!unbox_f(f.ro[in->b], &f.rf[in->a])) {
-                sxl_rt_error(loc, "type error: expected number, line %d", in->line);
-                *ok = false; goto done; } }
-            else { if (!unbox_i(f.ro[in->b], &f.ri[in->a])) {
-                sxl_rt_error(loc, "type error: expected integer, line %d", in->line);
-                *ok = false; goto done; } }
-            pc++; break;
-
-        /* ---- integer arithmetic ---- */
-        #define IOP(expr) do { f.ri[in->a] = (expr); pc++; } while (0)
-        case OP_ADD_I: IOP(f.ri[in->b] + f.ri[in->c]); break;
-        case OP_SUB_I: IOP(f.ri[in->b] - f.ri[in->c]); break;
-        case OP_MUL_I: IOP(f.ri[in->b] * f.ri[in->c]); break;
-        case OP_DIV_I:
-            if (f.ri[in->c] == 0) { sxl_rt_error(loc, "Division by zero, line %d", in->line); *ok = false; goto done; }
-            f.rf[in->a] = (f64)f.ri[in->b] / (f64)f.ri[in->c]; pc++; break;
-        case OP_FLOORDIV_I:
-            if (f.ri[in->c] == 0) { sxl_rt_error(loc, "Integer division by zero, line %d", in->line); *ok = false; goto done; }
-            IOP(f.ri[in->b] / f.ri[in->c]); break;
-        case OP_MOD_I: {
-            s64 y = f.ri[in->c];
-            if (y == 0) { sxl_rt_error(loc, "Modulo by zero, line %d", in->line); *ok = false; goto done; }
-            s64 r = f.ri[in->b] % y;
-            if (r != 0 && ((r < 0) != (y < 0))) r += y;
-            IOP(r); break; }
-        case OP_POW_I: IOP((s64)pow((double)f.ri[in->b], (double)f.ri[in->c])); break;
-        case OP_AND_I: IOP(f.ri[in->b] & f.ri[in->c]); break;
-        case OP_OR_I:  IOP(f.ri[in->b] | f.ri[in->c]); break;
-        case OP_XOR_I: IOP(f.ri[in->b] ^ f.ri[in->c]); break;
-        case OP_SHL_I: IOP(f.ri[in->b] << f.ri[in->c]); break;
-        case OP_SHR_I: IOP(f.ri[in->b] >> f.ri[in->c]); break;
-        case OP_NEG_I:    IOP(-f.ri[in->b]); break;
-        case OP_BITNOT_I: IOP(~f.ri[in->b]); break;
-
-        /* ---- float arithmetic ---- */
-        #define FOP(expr) do { f.rf[in->a] = (expr); pc++; } while (0)
-        case OP_ADD_F: FOP(f.rf[in->b] + f.rf[in->c]); break;
-        case OP_SUB_F: FOP(f.rf[in->b] - f.rf[in->c]); break;
-        case OP_MUL_F: FOP(f.rf[in->b] * f.rf[in->c]); break;
-        case OP_DIV_F:
-            if (f.rf[in->c] == 0.0) { sxl_rt_error(loc, "Division by zero, line %d", in->line); *ok = false; goto done; }
-            FOP(f.rf[in->b] / f.rf[in->c]); break;
-        case OP_FLOORDIV_F: FOP(floor(f.rf[in->b] / f.rf[in->c])); break;
-        case OP_MOD_F: {
-            f64 y = f.rf[in->c];
-            if (y == 0.0) { sxl_rt_error(loc, "Modulo by zero, line %d", in->line); *ok = false; goto done; }
-            f64 r = fmod(f.rf[in->b], y);
-            if (r != 0 && ((r < 0) != (y < 0))) r += y;
-            FOP(r); break; }
-        case OP_POW_F: FOP(pow(f.rf[in->b], f.rf[in->c])); break;
-        case OP_NEG_F: FOP(-f.rf[in->b]); break;
-
-        /* ---- conversions ---- */
-        case OP_I2F: f.rf[in->a] = (f64)f.ri[in->b]; pc++; break;
-        case OP_F2I: f.ri[in->a] = (s64)f.rf[in->b]; pc++; break;
-
-        /* ---- comparisons ---- */
-        #define CIOP(expr) do { f.ri[in->a] = (expr); pc++; } while (0)
-        case OP_EQ_I: CIOP(f.ri[in->b] == f.ri[in->c]); break;
-        case OP_NE_I: CIOP(f.ri[in->b] != f.ri[in->c]); break;
-        case OP_LT_I: CIOP(f.ri[in->b] <  f.ri[in->c]); break;
-        case OP_GT_I: CIOP(f.ri[in->b] >  f.ri[in->c]); break;
-        case OP_LE_I: CIOP(f.ri[in->b] <= f.ri[in->c]); break;
-        case OP_GE_I: CIOP(f.ri[in->b] >= f.ri[in->c]); break;
-        case OP_EQ_F: CIOP(f.rf[in->b] == f.rf[in->c]); break;
-        case OP_NE_F: CIOP(f.rf[in->b] != f.rf[in->c]); break;
-        case OP_LT_F: CIOP(f.rf[in->b] <  f.rf[in->c]); break;
-        case OP_GT_F: CIOP(f.rf[in->b] >  f.rf[in->c]); break;
-        case OP_LE_F: CIOP(f.rf[in->b] <= f.rf[in->c]); break;
-        case OP_GE_F: CIOP(f.rf[in->b] >= f.rf[in->c]); break;
-        case OP_CMP_OBJ: {
-            /* a(I64) = compare(ro[b] op ro[c]); imm = CmpOpKind */
-            s64 r = 0;
-            switch (in->imm) {
-                case 0: r = sxl_rt_equals(f.ro[in->b], f.ro[in->c]); break;               /* == */
-                case 1: r = !sxl_rt_equals(f.ro[in->b], f.ro[in->c]); break;              /* != */
-                case 2: case 3: case 4: case 5: {                                          /* < > <= >= */
-                    bool cok = true;
-                    int cv = sxl_rt_cmp(f.ro[in->b], f.ro[in->c], &cok);
-                    if (!cok) { *ok = false; goto done; }
-                    r = in->imm == 2 ? cv <  0
-                      : in->imm == 3 ? cv >  0
-                      : in->imm == 4 ? cv <= 0
-                      :                cv >= 0;
-                    break; }
-                case 8: r = f.ro[in->b].u.obj == f.ro[in->c].u.obj; break;                 /* is */
-                case 9: r = f.ro[in->b].u.obj != f.ro[in->c].u.obj; break;                 /* is not */
-                default:
-                    sxl_rt_error(loc, "unsupported comparison, line %d", in->line);
-                    *ok = false; goto done;
-            }
-            f.ri[in->a] = r; pc++; break; }
-
-        /* ---- control flow ---- */
-        case OP_JMP:      pc = (int)in->imm; break;
-        case OP_JMPIF:    pc = f.ri[in->a] ? (int)in->imm : pc + 1; break;
-        case OP_JMPIFNOT: pc = f.ri[in->a] ? pc + 1 : (int)in->imm; break;
-
-        /* ---- dynamic arithmetic ---- */
-        case OP_BIN_DYN: {
-            SxlValue l = f.ro[in->b], r = f.ro[in->c];
-            bool aok = true;
-            SxlValue out = sxl_rt_arith((int)in->imm, l, r, loc, &aok);
-            if (!aok) { *ok = false; goto done; }
-            frame_set_obj(&f, in->a, out);
-            pc++; break; }
-        case OP_UN_DYN: {
-            bool aok = true;
-            SxlValue out = sxl_rt_unary((int)in->imm, f.ro[in->b], loc, &aok);
-            if (!aok) { *ok = false; goto done; }
-            frame_set_obj(&f, in->a, out);
-            pc++; break; }
-        case OP_TRUTHY: {
-            bool t = sxl_rt_truthy(f.ro[in->b]);
-            f.ri[in->a] = t ? 1 : 0;
-            pc++; break; }
-
-        /* ---- calls: a=dst, b=selector, c=argc, d=argbase ---- */
-        case OP_CALL_USER: {
-            IrFunc *callee = (in->b >= 0 && in->b < g_fn_count) ? g_funcs[in->b] : NULL;
-            if (!callee) { sxl_rt_error(loc, "call to unknown function, line %d", in->line); *ok = false; goto done; }
-            g_stat_vm_calls++;
-            bool cok = true;
-            SxlValue r = sxl_vm_call(callee, &f.ro[in->imm], in->c, globals, loc, &cok);
-            if (!cok) { *ok = false; goto done; }
-            frame_set_obj(&f, in->a, r);
-            pc++; break; }
-        case OP_CALL_BUILTIN: {
-            bool cok = true;
-            int cnt = in->c;
-            SxlValue *av = ARGV((s32)in->imm, cnt);
-            SxlValue r = fn->builtins[in->b].fn(benv, av, cnt, NULL, 0, &cok);
-            if (!cok) { *ok = false; goto done; }
-            frame_set_obj(&f, in->a, r);
-            pc++; break; }
-        case OP_CALL_GNAME: {
-            const char *nm = fn->names[in->b];
-            IrFunc *callee = sxl_vm_registry_lookup(nm);
-            bool cok = true;
-            SxlValue r;
-            if (callee) {
-                g_stat_vm_calls++;
-                r = sxl_vm_call(callee, &f.ro[in->imm], in->c, globals, loc, &cok);
-            } else {
-                g_stat_dyn_calls++;
-                SxlValue callee_v;
-                if (!sxl_rt_global_get(globals, nm, &callee_v)) {
-                    sxl_rt_error(loc, "Undefined variable: %s, line %d", nm, in->line);
-                    *ok = false; goto done;
-                }
-                int cnt = in->c;
-                SxlValue *av = ARGV((s32)in->imm, cnt);
-                r = sxl_rt_call_value(globals, callee_v, av, cnt, loc, &cok);
-                sxl_rt_release(callee_v);
-            }
-            if (!cok) { *ok = false; goto done; }
-            frame_set_obj(&f, in->a, r);
-            pc++; break; }
-        case OP_CALL_DYN: {
-            g_stat_dyn_calls++;
-            bool cok = true;
-            int cnt = in->c;
-            SxlValue *av = ARGV((s32)in->imm, cnt);
-            SxlValue r = sxl_rt_call_value(globals, f.ro[in->b], av, cnt, loc, &cok);
-            if (!cok) { *ok = false; goto done; }
-            frame_set_obj(&f, in->a, r);
-            pc++; break; }
-        case OP_APPEND:
-            sxl_rt_list_push(f.ro[in->a], f.ro[in->b]);
-            pc++; break;
-
-        /* ---- returns ---- */
-        case OP_RET:
-            if (in->k == IR_RET_NONE) { result.kind = VAL_NONE; }
-            else if (in->k == RK_F64) result = box_f(f.rf[in->a]);
-            else if (in->k == RK_I64) result = box_i(f.ri[in->a]);
-            else result = sxl_rt_retain(f.ro[in->a]);
-            goto done;
-
-        /* ---- globals ---- */
-        case OP_GET_GLOBAL: {
-            SxlValue v;
-            if (!sxl_rt_global_get(globals, fn->names[in->b], &v)) {
-                sxl_rt_error(loc, "Undefined variable: %s, line %d", fn->names[in->b], in->line);
-                *ok = false; goto done;
-            }
-            frame_set_obj(&f, in->a, sxl_rt_retain(v));
-            pc++; break; }
-        case OP_SET_GLOBAL:
-            sxl_rt_global_set(globals, fn->names[in->b], f.ro[in->a]);
-            pc++; break;
-
-        /* ---- typed list access ---- */
-        case OP_GET_LIST_I: case OP_GET_LIST_F: case OP_GET_LIST_O: {
-            SxlObject *o = f.ro[in->b].u.obj;
-            s64 idx = f.ri[in->c];
-            if (f.ro[in->b].kind != VAL_LIST && f.ro[in->b].kind != VAL_TUPLE) {
-                sxl_rt_error(loc, "not a list, line %d", in->line); *ok = false; goto done;
-            }
-            if (idx < 0) idx += (s64)o->list_count;
-            if (idx < 0 || (size_t)idx >= o->list_count) {
-                sxl_rt_error(loc, "List index out of range: %lld, line %d", (long long)idx, in->line);
-                *ok = false; goto done;
-            }
-            SxlValue el = o->list[idx];
-            if (in->op == OP_GET_LIST_I) { s64 v; if (!unbox_i(el, &v)) { sxl_rt_error(loc, "list element is not an integer, line %d", in->line); *ok = false; goto done; } f.ri[in->a] = v; }
-            else if (in->op == OP_GET_LIST_F) { f64 v; if (!unbox_f(el, &v)) { sxl_rt_error(loc, "list element is not a number, line %d", in->line); *ok = false; goto done; } f.rf[in->a] = v; }
-            else frame_set_obj(&f, in->a, sxl_rt_retain(el));
-            pc++; break; }
-        case OP_SET_LIST_I: case OP_SET_LIST_F: case OP_SET_LIST_O: {
-            SxlObject *o = f.ro[in->a].u.obj;
-            s64 idx = f.ri[in->b];
-            if (idx < 0) idx += (s64)o->list_count;
-            if (idx < 0 || (size_t)idx >= o->list_count) {
-                sxl_rt_error(loc, "List index out of range: %lld, line %d", (long long)idx, in->line);
-                *ok = false; goto done;
-            }
-            SxlValue nv;
-            if (in->op == OP_SET_LIST_I) nv = box_i(f.ri[in->c]);
-            else if (in->op == OP_SET_LIST_F) nv = box_f(f.rf[in->c]);
-            else nv = sxl_rt_retain(f.ro[in->c]);
-            sxl_rt_list_set(f.ro[in->a], idx, nv);
-            if (in->op != OP_SET_LIST_O) { /* boxed temp already owned by list_set */ }
-            else sxl_rt_release(nv);
-            pc++; break; }
-        case OP_GET_STRCHAR: {
-            SxlObject *o = f.ro[in->b].u.obj;
-            s64 idx = f.ri[in->c];
-            if (idx < 0) idx += (s64)o->str_len;
-            if (idx < 0 || (size_t)idx >= o->str_len) {
-                sxl_rt_error(loc, "String index out of range, line %d", in->line);
-                *ok = false; goto done;
-            }
-            char buf[2] = {o->str[idx], 0};
-            frame_set_obj(&f, in->a, sxl_rt_make_string(buf, 1));
-            pc++; break; }
-        case OP_LEN: {
-            SxlValue v = f.ro[in->b];
-            s64 n = 0;
-            if (v.kind == VAL_STRING) n = (s64)v.u.obj->str_len;
-            else if (v.kind == VAL_LIST || v.kind == VAL_TUPLE || v.kind == VAL_SET) n = (s64)v.u.obj->list_count;
-            else if (v.kind == VAL_DICT) n = (s64)v.u.obj->key_count;
-            else { sxl_rt_error(loc, "len() of unsupported value, line %d", in->line); *ok = false; goto done; }
-            f.ri[in->a] = n; pc++; break; }
-        case OP_INDEX_DYN: {
-            bool aok = true;
-            SxlValue out = sxl_rt_index(f.ro[in->b], f.ro[in->c], loc, &aok);
-            if (!aok) { *ok = false; goto done; }
-            frame_set_obj(&f, in->a, out);
-            pc++; break; }
-        case OP_SET_INDEX_DYN: {
-            bool aok = true;
-            sxl_rt_set_index(f.ro[in->a], f.ro[in->b], f.ro[in->c], loc, &aok);
-            if (!aok) { *ok = false; goto done; }
-            pc++; break; }
-        case OP_BUILD_LIST: {
-            SxlValue lst = sxl_rt_make_list();
-            for (s32 i = 0; i < in->c; i++) sxl_rt_list_push(lst, f.ro[in->b + i]);
-            frame_set_obj(&f, in->a, lst);
-            pc++; break; }
-        case OP_PRINT: {
-            char *out = NULL; size_t l = 0, c = 0;
-            sxl_value_str(f.ro[in->a], &out, &l, &c, false);
-            fwrite(out, 1, l, stdout);
-            fputc('\n', stdout);
-            free(out);
-            pc++; break; }
-
-        default:
-            sxl_rt_error(loc, "internal: unknown opcode %d", in->op);
-            *ok = false; goto done;
-        }
+        pc = vm_step(&f, fn, pc, globals, benv, &argbuf, &argbuf_cap,
+                     loc, ok, &result);
+        if (pc == SXL_VM_DONE || pc < 0) break;
     }
 
-done:
     free(argbuf);
     frame_free(&f, fn, base);
     return result;
+}
+
+/* ---- JIT per-op fallback (Phase 3 completion, v1.9.0) ----
+ * Runs exactly ONE instruction of `fn` at `pc` against the live frame the
+ * JIT'd code is executing on, and returns the next pc (-1 on error, with
+ * *ok false and the error reported - the JIT'd code then returns
+ * immediately). Argument order matches the registers the JIT's emitted
+ * fallback sequence sets up: rdi=frame, rsi=fn, rdx=globals, rcx=ok,
+ * r8=loc, r9=pc.
+ *
+ * The static argbuf mirrors what the interpreter loop passes to vm_step;
+ * the runtime is single-threaded, like the rest of the VM. */
+int sxl_jit_step(SxlVmFrame *frame, IrFunc *fn, SxlScope *globals,
+                 bool *ok, SxlLoc *loc, int pc) {
+    static SxlValue *argbuf = NULL;
+    static int argbuf_cap = 0;
+    if (pc < 0 || pc >= fn->n_code) { *ok = false; return -1; }
+    SxlValue result = {0}; result.kind = VAL_NONE;
+    g_stat_jit_helper_ops++;
+    int next = vm_step((VmFrame *)frame, fn, pc, globals,
+                       builtin_env(globals), &argbuf, &argbuf_cap,
+                       *loc, ok, &result);
+    /* A RET can never reach the fallback (it is always lowered natively),
+     * but if one ever did, stopping cleanly with the boxed result is not
+     * representable through the step interface - treat it as an error-free
+     * stop so the JIT returns to the VM. */
+    if (next == SXL_VM_DONE) return -1;
+    return next;
 }

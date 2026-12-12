@@ -41,7 +41,16 @@ The versioning policy is `MAJOR.MINOR.PATCH`:
 ## v2.0 — Native execution
 
 - AOT compilation to native machine code, producing standalone executables.
+  *(**Landed in v1.5.0**: `sxl build` emits C and compiles it with the
+  platform toolchain, no LLVM dependency.)*
 - A JIT mode that compiles hot functions in memory.
+  *(**Landed in v1.8.0 and completed in v1.9.0**: a real x86-64 backend in
+  `compiler/jit/jit.{h,c}` that lowers IR to machine code in mmap'd W^X
+  memory. v1.8.0 compiled only pure-numeric functions; v1.9.0 covers the
+  full IR - float math, integer division/modulo, calls and recursion natively,
+  remaining dynamic ops through a per-op step helper with exact interpreter
+  semantics - about 6x the register VM on the arithmetic + call-heavy
+  benchmark.)*
 - LLVM or Cranelift as the code-generation backend, accessed through a C
   API so the compiler stays in C.
 - Profile-guided optimisation as a follow-on capability.

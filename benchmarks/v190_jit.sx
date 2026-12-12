@@ -1,0 +1,41 @@
+# v1.9.0 Phase-3 benchmark workload - same methodology as the v1.8.0 table:
+# mix-hash 20M iterations (integer XOR/MUL wrap-around, memoryless hot loop)
+# + a 100k-iteration call loop (CALL_USER into a JIT'd callee)
+# + fib_iter(90) (loop with data dependency).
+
+def mix_hash(x: i64) -> i64:
+    h: i64 = 1469598103934665603
+    i: i64 = 0
+    while i < x:
+        h = (h ^ i) * 1099511628211
+        h = h & 9223372036854775807
+        i += 1
+    return h
+
+def twice(x: i64) -> i64:
+    return x * 2
+
+def call_loop(n: i64) -> i64:
+    s: i64 = 0
+    i: i64 = 0
+    while i < n:
+        s += twice(i)
+        i += 1
+    return s
+
+def fib_iter(n: i64) -> i64:
+    if n < 2:
+        return n
+    a: i64 = 0
+    b: i64 = 1
+    i: i64 = 2
+    while i <= n:
+        c: i64 = a + b
+        a = b
+        b = c
+        i += 1
+    return b
+
+print(mix_hash(20000000))
+print(call_loop(100000))
+print(fib_iter(90))

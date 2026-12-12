@@ -24,7 +24,11 @@ fib peak RSS: 925 MB (tree-walker) -> 12.6 MB (VM).
 - Rust sources are checked in but rustc is unavailable in the build
   environment; the row is omitted rather than estimated.
 - `sxl build` (native AOT) does not cover these benchmarks yet - they use
-  dynamic features the native subset rejects; Phase 3 work.
+  dynamic features the native subset rejects; future AOT-subset work.
+- JIT comparisons use `benchmarks/v190_jit.sx` (the v1.9.0 Phase-3
+  workload: mix-hash 20M + call loop + fib_iter(90)); VM, JIT and AOT
+  outputs are asserted byte-identical by the benchmark script before
+  timing.
 - Phase 2 passes (--opt=1..3, default 3): constant folding on
   prologue-constant registers, DCE, CSE in straight-line regions, strength
   reduction, small-function inlining. Measured deltas on the current suite

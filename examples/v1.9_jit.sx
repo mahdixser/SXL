@@ -1,0 +1,77 @@
+# v1.9.0 - Phase 3 completion: the JIT now covers the full IR.
+#
+# v1.8.0's JIT compiled only pure-numeric functions (any CALL, float
+# return, division or list access silently fell back to the interpreter).
+# In v1.9.0 the same file runs with every hot span natively: float math,
+# int division/modulo, function calls and recursion all compile to machine
+# code, and the handful of dynamic ops (list building, len, print) drop to
+# a per-op helper with exact interpreter semantics.
+#
+# `sxl run --jit` on this file, plus `--ir-stats`, shows which functions
+# went native. Interpreter, VM (opt=0..3), JIT and `sxl build` all produce
+# byte-identical output.
+
+# --- natively compiled in v1.9.0: float math with f64 returns ---
+
+def area(r: f64) -> f64:
+    return 3.14159 * r * r
+
+def hypot_sq(a: f64, b: f64) -> f64:
+    return a * a + b * b
+
+def dist(a: f64, b: f64) -> f64:
+    return hypot_sq(a, b)   # f64 -> f64 call through CALL_USER
+
+# --- natively compiled: integer division, floordiv, modulo (gcd!) ---
+
+def ratio(a: i64, b: i64) -> f64:
+    return a / b            # int / int -> float, native SSE division
+
+def gcd(a: i64, b: i64) -> i64:
+    while b != 0:
+        t: i64 = b
+        b = a % b           # native idiv + Python-style sign fixup
+        a = t
+    return a
+
+# --- natively compiled: calls and recursion ---
+
+def twice(x: i64) -> i64:
+    return x * 2
+
+def call_loop(n: i64) -> i64:
+    s: i64 = 0
+    i: i64 = 0
+    while i < n:
+        s += twice(i)      # the loop runs native; the call is one C call
+        i += 1
+    return s
+
+def fib_rec(n: i64) -> i64:
+    if n < 2:
+        return n
+    return fib_rec(n - 1) + fib_rec(n - 2)
+
+# --- mixed: numeric core native, dynamic ops through the step helper ---
+
+def summarize(n: i64) -> i64:
+    lst = []
+    i = 0
+    while i < n:
+        lst.append(twice(i) + 1)
+        i += 1
+    s = 0
+    j = 0
+    m = len(lst)
+    while j < m:
+        s += lst[j]
+        j += 1
+    return s
+
+print(area(2.0))            # 12.5664
+print(dist(3.0, 4.0))       # 25.0
+print(ratio(10, 4))         # 2.5
+print(gcd(1071, 462))       # 21
+print(call_loop(10))        # 90
+print(fib_rec(20))          # 6765
+print(summarize(5))         # (0*2+1)+(1*2+1)+(2*2+1)+(3*2+1)+(4*2+1) = 25

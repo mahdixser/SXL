@@ -4,6 +4,130 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.9.0] - 2026-12-12
+
+Phase 3 of the roadmap is now **complete**. The v1.8.0 JIT lowered only
+pure-typed numeric functions - any function containing a call, a float
+return, a division or a list access silently stayed on the interpreter,
+and five of its float code paths had never executed even once. v1.9.0
+closes the gap: the JIT compiles every IR function, the ops it does not
+lower natively become per-op calls into a shared single-instruction
+executor, and the new regression suite enforces byte-identical output
+across the evaluator, the VM (opt=0/opt=2) and the JIT on every `make
+test` run. On the arithmetic + call-heavy benchmark the JIT moves from
+**4.1x to about 6x** the VM.
+
+The work also flushed out and fixed two optimizer bugs of the same family
+as the v1.8.0 DCE fix: instruction deletion and insertion without jump
+target fixup.
+
+### Added
+
+- **Full-IR JIT coverage** (`compiler/jit/jit.c`). The v1.8.0
+  all-or-nothing pre-check is gone; only an internal size cap
+  (n_code > 8192) leaves a function wholly on the interpreter. New native
+  lowering, each mirroring the interpreter's exact semantics:
+  - `DIV_I` (int `/` int -> f64: cvtsi2sd both operands, SSE `divsd`,
+    zero divisor escapes to the step helper which raises exactly like the
+    VM), `FLOORDIV_I` (`cqo`/`idiv`, truncating like the VM) and `MOD_I`
+    (`idiv` + the Python-style sign fixup `r += y` when signs differ).
+  - `RET` with f64 (through `sxl_jit_box_f`) and OBJ returns (through a
+    retain helper) - v1.8.0 bailed on any function returning a float.
+  - `CALL_USER`: the callee pointer is resolved from the registry at
+    compile time and the call goes straight into `sxl_vm_call`, so a
+    JIT'd caller runs its loop natively and the callee (JIT'd or
+    interpreted) is one C call away. Recursion works unchanged.
+  - `MOV`/`LDC_OBJ`/`BOX`/`BOX_RELEASE` on OBJ registers through small C
+    helpers that replicate the interpreter's retain/release discipline,
+    so the VM's frame teardown stays exact.
+- **Per-op step fallback** (`sxl_jit_step` in `compiler/ir/vm.c`). The
+  interpreter's switch was extracted into a `vm_step()` function that
+  executes exactly one instruction; the interpreter loop and the JIT's
+  fallback both call it, so there is one semantics implementation, not
+  two. The JIT emits a call to `sxl_jit_step` for every op it does not
+  lower (builtins, dynamic calls, indexing, globals, print, ...); on
+  error the step reports through `ok` and the JIT'd code returns
+  immediately, giving interpreter-identical behaviour.
+- **Helper-op counter** in the `[jit]` stats line
+  (`compiled / fell back / code bytes / helper ops`) showing how many
+  instructions were executed via the fallback while running.
+- **`benchmarks/v190_jit.sx`** (the v1.8 methodology workload, checked in
+  so numbers are reproducible), **`tests/test_v190.sx`** (float math,
+  int div/floordiv/mod incl. negative operands, float comparisons,
+  calls/recursion, list/string/len mixes inside JIT'd functions,
+  wrap-around), **`tests/test_v190_zero.sx`** (divide-by-zero must still
+  raise - the Makefile asserts failure on both the interpreter and
+  `--jit`), and **`examples/v1.9_jit.sx`**. `make test` now diffs the
+  v1.9 test's output across the evaluator, VM opt=0, VM opt=2 and JIT:
+  all four must agree byte-for-byte.
+
+### Fixed
+
+- **SSE arithmetic computed into the wrong register (v1.8.0, latent).**
+  `ADDSD/SUBSD/MULSD` were assembled with destination = xmm1 but the
+  result was stored from xmm0, so a JIT'd float `a + b` produced just
+  `b`. Every float op now computes into xmm0 and stores xmm0.
+- **`NEG_F` stored the wrong register** (same family): `0 - a` was left
+  in xmm1, xmm0 (holding `a`) was stored.
+- **Float comparisons used signed SETcc after UCOMISD (v1.8.0, latent).**
+  UCOMISD clears SF/OF, so `setl/setg/setle/setge` never fire - every
+  JIT'd float comparison silently returned 0 for every input. The
+  comparisons now use `SETA`/`SETAE` (CF/ZF based, unordered-excluding)
+  with the operand order chosen per direction.
+- **`EQ_F`/`NE_F` branch offsets were mis-assembled (v1.8.0, latent)**:
+  the rel8 displacements landed inside the middle of instructions.
+  Rewritten with verified offsets.
+- **JIT entry ABI: `SxlLoc` was passed by value (v1.8.0, latent).** A
+  16-byte struct consumes two argument registers, so the prologue's
+  `ok`/`loc` slots held the wrong data - harmless in v1.8.0 only because
+  the fallback path was never executed. `SxlJitEntry` now takes
+  `SxlLoc *` and the prologue is rewritten accordingly (frame in r12,
+  `ok`/`&loc` as the two prologue stack slots).
+- **Emitted calls ran with a misaligned stack (v1.8.0, latent).** rsp was
+  8 mod 16 at every emitted `call`; the SysV ABI requires 0. All calls
+  now go through a `sub rsp,8`/`add rsp,8` wrapper (and the v1.8.0
+  boxing helpers were silently relying on GCC not to spill aligned SSE
+  in the callee).
+- **DCE deleted instructions without remapping jump targets (since
+  v1.6.0, severity: correctness).** Compaction shifts every later pc, so
+  when a dead instruction sat between a loop header and its exit jump,
+  `JMPIFNOT` landed one instruction off - e.g. `len()` executed on an
+  uninitialized register instead of the list MOV it was meant to skip
+  to, failing at opt>=2 on any function with a dead boxed literal before
+  a loop. DCE now builds an old-pc -> new-pc map and rewrites every
+  `JMP`/`JMPIF`/`JMPIFNOT`; a deleted target remaps to the next kept
+  instruction, which is safe because only pure ops are removable.
+- **The inliner had the same bug (opt=3):** inserting an inlined body
+  shifted every later instruction without fixing up later jumps. Jumps
+  with targets past the insertion point now shift by the inserted size.
+- **`--ir-dump` opcode name table was shifted by three** after
+  `CALL_METHOD` (it predated `APPEND`/`INDEX_DYN`/`SET_INDEX_DYN` being
+  inserted before `OP_RET`), printing `RET` for `APPEND` and so on -
+  which actively misled debugging of the bugs above. Table fixed.
+- `SXL_VERSION_MAJOR/MINOR/PATCH` were left at `1.7.0` while the string
+  said `1.8.0`; both now agree at `1.9.0`.
+
+### Performance
+
+`benchmarks/v190_jit.sx` (mix-hash 20M iterations + 100k-iteration call
+loop + fib_iter(90), mean of 5 runs, Linux x86-64, gcc -O2, same
+methodology as the v1.8.0 table):
+
+| Backend             | Time (mean of 5) | vs VM  |
+| ------------------- | ---------------: | -----: |
+| Register VM opt=3   |           1.046s |   1.0x |
+| Register VM opt=0   |           1.043s |   1.0x |
+| JIT x86-64          |           0.172s |   6.1x |
+| AOT native (cc -O2) |           0.029s |  36.5x |
+
+All backends produced byte-identical output on the benchmark workload
+(asserted by the benchmark script). The v1.8.0 JIT scored 4.1x on the
+same methodology; the delta is the natively-compiled call loop (the
+caller's loop body runs native, the call itself is one C call into
+`sxl_vm_call`, which enters the JIT'd callee directly) plus the natively
+compiled `mix_hash` (which already was native) seeing fewer interpreter
+round trips around it.
+
 ## [1.8.0] - 2026-12-12
 
 Phase 3 of the roadmap landed: a **real x86-64 JIT backend**. SXL no longer

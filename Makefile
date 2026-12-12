@@ -79,6 +79,27 @@ test: $(BIN)
 	./$(BIN) test tests/test_v180.sx
 	./$(BIN) run tests/test_v180.sx --opt=2
 	./$(BIN) run tests/test_v180.sx --jit
+	./$(BIN) test examples/v1.9_jit.sx
+	./$(BIN) test tests/test_v190.sx
+	# v1.9.0: the tree-walking evaluator, the VM (default/opt=0/opt=2) and
+	# the JIT must agree byte-for-byte on the Phase 3 completion test.
+	./$(BIN) run tests/test_v190.sx > /tmp/sxl_v190_eval.out
+	./$(BIN) run tests/test_v190.sx --no-vm > /tmp/sxl_v190_novm.out
+	./$(BIN) run tests/test_v190.sx --opt=0 > /tmp/sxl_v190_opt0.out
+	./$(BIN) run tests/test_v190.sx --opt=2 > /tmp/sxl_v190_opt2.out
+	./$(BIN) run tests/test_v190.sx --jit > /tmp/sxl_v190_jit.out
+	diff -q /tmp/sxl_v190_eval.out /tmp/sxl_v190_novm.out
+	diff -q /tmp/sxl_v190_eval.out /tmp/sxl_v190_opt0.out
+	diff -q /tmp/sxl_v190_eval.out /tmp/sxl_v190_opt2.out
+	diff -q /tmp/sxl_v190_eval.out /tmp/sxl_v190_jit.out
+	@echo "[PASS] backend agreement (evaluator/VM x3/JIT) on tests/test_v190.sx"
+	# v1.9.0: divide-by-zero must still raise through the JIT escape hatch.
+	@./$(BIN) run tests/test_v190_zero.sx --jit >/dev/null 2>&1 && \
+	    { echo "[FAIL] zero-div did not raise under --jit"; exit 1; } || \
+	    echo "[PASS] tests/test_v190_zero.sx raises under --jit"
+	@./$(BIN) run tests/test_v190_zero.sx >/dev/null 2>&1 && \
+	    { echo "[FAIL] zero-div did not raise (interp)"; exit 1; } || \
+	    echo "[PASS] tests/test_v190_zero.sx raises (interp)"
 
 clean:
 	rm -f $(BIN) $(OBJ)

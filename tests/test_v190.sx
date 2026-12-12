@@ -1,0 +1,121 @@
+# v1.9.0 regression test: Phase 3 completion - the JIT now covers the full IR.
+# `make test` runs this file on the evaluator, the VM (opt=0/opt=2) and the
+# JIT and diffs the outputs: every path must agree byte-for-byte.
+
+# (1) f64 returns and float arithmetic run natively now. v1.8.0 bailed on
+#     ANY function with a float return, so its float codegen (which stored
+#     ADD/SUB/MUL results from the wrong register) was never exercised.
+def area(r: f64) -> f64:
+    return 3.14159 * r * r
+print(area(2.0))            # 12.5664 (%g formatting)
+
+def fmath(a: f64, b: f64) -> f64:
+    d: f64 = -a             # NEG_F
+    return a * 2.5 + d - b  # MUL_F + ADD_F + SUB_F chain
+print(fmath(4.0, 1.0))      # 10 - 4 - 1 = 5.0
+
+# (2) `/` on two ints now compiles to native SSE division (result is f64);
+#     `//` and `%` compile to idiv, with `%` keeping Python sign semantics.
+#     v1.8.0 fell back to the interpreter for all three.
+def ratio(a: i64, b: i64) -> f64:
+    return a / b
+print(ratio(10, 4))         # 2.5
+print(ratio(9, 3))          # 3.0
+
+def floordivs(a: i64, b: i64) -> i64:
+    return a // b
+print(floordivs(7, 2))      # 3
+print(floordivs(-7, 2))     # -3 (truncating, like the VM)
+
+def mods(a: i64, b: i64) -> i64:
+    return a % b
+print(mods(7, 3))           # 1
+print(mods(-7, 3))          # 2  (sign follows the divisor)
+print(mods(7, -3))          # -2
+
+def gcd(a: i64, b: i64) -> i64:
+    while b != 0:
+        t: i64 = b
+        b = a % b             # natively compiled in v1.9.0 (fell back before)
+        a = t
+    return a
+print(gcd(1071, 462))       # 21
+
+# (3) float comparisons -> 0/1 with the same branch shapes as the VM
+def fcmps(a: f64, b: f64) -> i64:
+    r: i64 = 0
+    if a < b:
+        r += 1
+    if a > b:
+        r += 2
+    if a == b:
+        r += 4
+    if a != b:
+        r += 8
+    return r
+print(fcmps(1.0, 2.0))      # 1 + 8 = 9
+print(fcmps(2.0, 2.0))      # 4
+print(fcmps(3.0, 2.0))      # 2 + 8 = 10
+
+# (4) calls: a JIT'd caller runs its loop natively and the CALL_USER is one
+#     C call away. Recursion and f64->f64 calls both go through it.
+def twice(x: i64) -> i64:
+    return x * 2
+
+def call_loop(n: i64) -> i64:
+    s: i64 = 0
+    i: i64 = 0
+    while i < n:
+        s += twice(i)      # CALL_USER -> JIT'd callee
+        i += 1
+    return s
+print(call_loop(10))        # 90
+
+def fib_rec(n: i64) -> i64:
+    if n < 2:
+        return n
+    return fib_rec(n - 1) + fib_rec(n - 2)
+print(fib_rec(15))          # 610
+
+def hypot_sq(a: f64, b: f64) -> f64:
+    return a * a + b * b
+
+def dist(a: f64, b: f64) -> f64:
+    return hypot_sq(a, b)
+print(dist(3.0, 4.0))       # 25.0
+
+# (5) dynamic (OBJ) ops inside a JIT'd function run through the per-op step
+#     helper with exact interpreter semantics: list build/append/index,
+#     len(), string concat, OBJ params.
+def accumulate(n: i64) -> i64:
+    lst = []
+    i = 0
+    while i < n:
+        lst.append(i * 2)   # APPEND + MUL_I mix
+        i += 1
+    s = 0
+    j = 0
+    m = len(lst)            # LEN
+    while j < m:
+        s += lst[j]         # INDEX_DYN + BIN_DYN via step
+        j += 1
+    return s
+print(accumulate(5))        # 0+2+4+6+8 = 20
+
+def greet(who):
+    return "hi " + who      # string concat through the dynamic path
+print(greet("jit"))         # hi jit
+
+def name_len(s):
+    return len(s)
+print(name_len("sxl"))      # 3
+
+# (6) i64 wrap-around stays exact in the JIT (two's-complement semantics)
+def wrap_hash(x: i64) -> i64:
+    h: i64 = x
+    i: i64 = 0
+    while i < 5:
+        h = h * 6364136223846793005 + 1442695040888963407
+        i += 1
+    return h
+print(wrap_hash(12345))

@@ -1,5 +1,6 @@
 /*
- * SXL - x86-64 JIT backend implementation (Phase 3, v1.8.0).
+ * SXL - x86-64 JIT backend implementation (Phase 3: v1.8.0 base,
+ * v1.9.0 completion).
  *
  * See jit.h for the design. This file is a self-contained IR-to-x86-64
  * compiler. It emits machine bytes into a growable buffer, fixes up jump
@@ -9,24 +10,35 @@
  * Register allocation is deliberately trivial: every IR register lives at
  * a fixed offset in the VmFrame the caller passes in. We load the three
  * frame pointers (ri, rf, ro) into r13/r14/r15 at entry and use them as
- * base registers for all register accesses. rbx holds the globals pointer.
- * No spilling, no live ranges - the VmFrame IS the register file.
+ * base registers for all register accesses. rbx holds the globals pointer,
+ * r12 holds the frame pointer itself (needed to pass `frame` to C helper
+ * calls). No spilling, no live ranges - the VmFrame IS the register file.
  *
  * Calling convention (System V AMD64):
- *   entry args: rdi=frame, rsi=globals, rdx=loc(ptr), rcx=ok(ptr)
- *   we move:    frame's ri -> r13, rf -> r14, ro -> r15
- *               globals -> rbx
- *               ok -> [rsp+0] (stack slot, read by fallback path)
- *               loc -> [rsp+8] (stack slot)
- *   return:     rax = boxed SxlValue (the kind is in the low byte of rax,
- *               the value in rdx - matching the SxlValue struct layout
- *               { kind; union { i, f, obj }; } which is 16 bytes, returned
- *               in rax:rdx per the struct-return ABI).
+ *   entry args: rdi=frame, rsi=globals, rdx=&loc, rcx=ok
+ *   we keep:    frame -> r12, globals -> rbx,
+ *               ri -> r13, rf -> r14, ro -> r15
+ *               ok  -> [rsp+8], &loc -> [rsp+0]   (pushed in the prologue)
+ *   return:     the boxed SxlValue result, returned exactly as the C ABI
+ *               classifies our 16-byte { kind; union } struct (rax:rdx).
+ *               Every return path funnels through a C boxing helper, so
+ *               the classification is done by the compiler, not by hand.
  *
- * Fallback: any op we don't lower natively is emitted as a `call` to a
- * per-op C helper (jit_helper_*). The helper runs the single op via the
- * interpreter logic and returns. This keeps the JIT correct for the full
- * IR while still running the hot numeric inner loop natively.
+ * Stack alignment: at function entry rsp % 16 == 8 (the return address was
+ * just pushed). The prologue pushes 8 slots (64 bytes), so rsp % 16 is
+ * still 8 inside the body. The SysV ABI requires rsp % 16 == 0 IMMEDIATELY
+ * BEFORE a call instruction, so every emitted call is wrapped in a
+ * sub rsp,8 / add rsp,8 pair (see emit_call_addr). v1.8.0 skipped this for
+ * the boxing helpers; that worked only because the tiny helpers compiled
+ * without aligned SSE spills - it is not guaranteed, so the wrappers are
+ * mandatory now.
+ *
+ * Fallback: any op that is not lowered natively is emitted as a `call` to
+ * sxl_jit_step (vm.c), which executes exactly that one instruction with
+ * interpreter semantics against the live frame and returns the next pc.
+ * On error it returns -1 with *ok = false and the emitted code jumps to
+ * the per-function error epilogue. This keeps the JIT correct for the
+ * full IR while the hot numeric inner loop runs natively.
  */
 #include "jit.h"
 #include "../semantic/rt_bridge.h"
@@ -36,6 +48,11 @@
 #include <stdint.h>
 #include <sys/mman.h>
 #include <unistd.h>
+
+/* The IR function registry (vm.c) - CALL_USER's callee index resolves
+ * through it at compile time. */
+extern IrFunc **g_ir_registry;
+extern int      g_ir_registry_n;
 
 /* ---- emit buffer ---- */
 
@@ -133,6 +150,36 @@ static void mov_imm64(EmitBuf *e, int dst, uint64_t imm) {
     eb_byte(e, 0xB8 + (dst & 7));
     eb_qword(e, imm);
 }
+/* mov r32, imm32 (zero-extends into the full register) */
+static void mov_imm32(EmitBuf *e, int dst, uint32_t imm) {
+    if (dst >= 8) { rex(e, false, false, false, true); }
+    eb_byte(e, 0xB8 + (dst & 7));
+    eb_dword(e, imm);
+}
+
+/* ---- register-to-register moves used for helper-call arguments ---- */
+static void mov_rr(EmitBuf *e, int dst, int src) {
+    /* mov dst, src : opcode 89 /r, dst in rm field, src in reg field */
+    rex(e, true, src >= 8, false, dst >= 8);
+    eb_byte(e, 0x89);
+    modrm(e, 3, src & 7, dst & 7);
+}
+
+/* ---- stack slot access (prologue pushes: [rsp+0]=&loc, [rsp+8]=ok) ---- */
+static void ld_stack(EmitBuf *e, int dst, int off) {
+    rex(e, true, dst >= 8, false, false);
+    eb_byte(e, 0x8B);
+    modrm(e, 1, dst & 7, 4);       /* rm=4 -> SIB required */
+    sib(e, 0, 4, RSP);
+    eb_byte(e, (uint8_t)off);
+}
+static void st_stack(EmitBuf *e, int off, int src) {
+    rex(e, true, src >= 8, false, false);
+    eb_byte(e, 0x89);
+    modrm(e, 1, src & 7, 4);
+    sib(e, 0, 4, RSP);
+    eb_byte(e, (uint8_t)off);
+}
 
 /* ---- arithmetic helpers ----
  * We do all i64 arithmetic in RAX (load operands, op, store result). This
@@ -140,22 +187,23 @@ static void mov_imm64(EmitBuf *e, int dst, uint64_t imm) {
  * we only need one accumulator for these straight-line ops. */
 
 static void emit_prologue(EmitBuf *e) {
-    /* push callee-saved: rbp, rbx, r12, r13, r14, r15 (6 pushes) */
+    /* push callee-saved: rbp, rbx, r12, r13, r14, r15, then ok (rcx) and
+     * &loc (rdx) as two stack slots. Stack afterwards:
+     *   [rsp+0]  = &loc    (pushed last, on top)
+     *   [rsp+8]  = ok      */
     eb_byte(e, 0x55);                                  /* push rbp */
     eb_byte(e, 0x53);                                  /* push rbx */
     rex(e, false, false, false, true); eb_byte(e, 0x54); /* push r12 */
     rex(e, false, false, false, true); eb_byte(e, 0x55); /* push r13 */
     rex(e, false, false, false, true); eb_byte(e, 0x56); /* push r14 */
     rex(e, false, false, false, true); eb_byte(e, 0x57); /* push r15 */
-    /* mov rbx, rsi   ; globals  (dst=rbx<8, src=rsi<8; no REX.R/B needed) */
-    rex(e, true, false, false, false); eb_byte(e, 0x89); modrm(e, 3, RSI, RBX);
-    /* mov rax, rcx   ; save ok ptr temporarily (dst=rax, src=rcx) */
-    rex(e, true, false, false, false); eb_byte(e, 0x89); modrm(e, 3, RCX, RAX);
-    /* mov r12, rdx   ; save loc ptr (dst=r12>=8 so B=1; src=rdx<8) */
-    rex(e, true, false, false, true); eb_byte(e, 0x89); modrm(e, 3, RDX, R12 & 7);
+    eb_byte(e, 0x51);                                  /* push rcx (ok)  */
+    eb_byte(e, 0x52);                                  /* push rdx (&loc) */
+    mov_rr(e, R12, RDI);                               /* r12 = frame */
+    mov_rr(e, RBX, RSI);                               /* rbx = globals */
     /* r13 = [rdi+0]  (ri)   dst=r13>=8 so R=1; base rdi<8 so B=0.
      * rdi as rm=7 in mod=0 means [rdi] directly - no SIB needed (only
-     * rm=4 RSP and rm=5 RBP need SIB/disp trickery in mod=0). */
+     * rm=4 RSP/R12 and rm=5 RBP need SIB/disp trickery in mod=0). */
     rex(e, true, true, false, false); eb_byte(e, 0x8B); modrm(e, 0, R13 & 7, RDI);
     /* r14 = [rdi+8]  (rf)   dst=r14>=8 so R=1. mod=1 disp8=8. */
     rex(e, true, true, false, false); eb_byte(e, 0x8B);
@@ -163,13 +211,10 @@ static void emit_prologue(EmitBuf *e) {
     /* r15 = [rdi+16] (ro)   dst=r15>=8 so R=1. mod=1 disp8=16. */
     rex(e, true, true, false, false); eb_byte(e, 0x8B);
     modrm(e, 1, R15 & 7, RDI); eb_byte(e, 16);
-    /* Push ok (rax) and loc (r12) onto the stack for the fallback path. */
-    rex(e, true, false, false, false); eb_byte(e, 0x50); /* push rax (ok) */
-    rex(e, true, false, false, true);  eb_byte(e, 0x54); /* push r12 (loc) */
 }
 
 static void emit_epilogue(EmitBuf *e) {
-    /* Discard the two stack slots (ok, loc) we pushed in the prologue,
+    /* Discard the two stack slots (ok, &loc) we pushed in the prologue,
      * WITHOUT clobbering the return value (rax). `add rsp, 16` is safe.
      * Encoding: REX.W 83 /0  ModRM(3, 0, 4=RSP)  imm8=16
      * Note: mod=3 (register-direct) does NOT take a SIB byte even when
@@ -187,17 +232,25 @@ static void emit_epilogue(EmitBuf *e) {
 
 /* ---- jump fixup ----
  * We emit rel32 jumps with a placeholder 0 displacement, then in a second
- * pass walk the patch list and write the real displacement (target_offset
- * - (jump_end_offset)). */
-typedef struct { size_t patch_pos; size_t target_pos; int32_t target_pc; } Patch;
+ * pass walk the patch list and write the real displacement. Two kinds of
+ * patch targets:
+ *   - pc-relative: jump to the byte offset of IR instruction `target_pc`
+ *     (control flow: JMP/JMPIF/JMPIFNOT)
+ *   - absolute: jump to a byte offset inside the emitted code (the div-by-
+ *     zero escape hatch and the error epilogue). */
+typedef struct { size_t patch_pos; int32_t target_pc; size_t abs_off; bool is_abs; } Patch;
 typedef struct {
     Patch *items; size_t count, cap;
 } PatchList;
 
 static void pl_add(PatchList *p, size_t patch_pos, int32_t target_pc) {
     if (p->count >= p->cap) { p->cap = p->cap ? p->cap * 2 : 16; p->items = realloc(p->items, p->cap * sizeof(Patch)); }
-    p->items[p->count].patch_pos = patch_pos;
-    p->items[p->count].target_pc = target_pc;
+    p->items[p->count] = (Patch){ patch_pos, target_pc, 0, false };
+    p->count++;
+}
+static void pl_add_abs(PatchList *p, size_t patch_pos, size_t abs_off) {
+    if (p->count >= p->cap) { p->cap = p->cap ? p->cap * 2 : 16; p->items = realloc(p->items, p->cap * sizeof(Patch)); }
+    p->items[p->count] = (Patch){ patch_pos, 0, abs_off, true };
     p->count++;
 }
 
@@ -225,7 +278,8 @@ typedef struct {
     bool failed;
 } JitCompiler;
 
-/* Emit a 5-byte rel32 jmp/jcc. opcode is 0xE9 (jmp) or 0x0F 8x (jcc near). */
+/* Emit a 5-byte rel32 jmp/jcc. opcode is 0xE9 (jmp) or 0x0F 8x (jcc near).
+ * The target is the byte offset of IR instruction target_pc. */
 static void emit_jmp_rel32(JitCompiler *c, uint8_t opc1, uint8_t opc2, int32_t target_pc) {
     if (opc1) eb_byte(&c->code, opc1);
     if (opc2) eb_byte(&c->code, opc2);
@@ -234,41 +288,85 @@ static void emit_jmp_rel32(JitCompiler *c, uint8_t opc1, uint8_t opc2, int32_t t
     pl_add(&c->patches, patch, target_pc);
 }
 
+/* ---- call wrapper ----
+ * rsp % 16 == 8 at every point in the function body (entry 8, prologue
+ * pushes 64). The ABI requires rsp % 16 == 0 immediately before a call,
+ * so every emitted call goes through this: sub rsp,8 / mov rax,addr /
+ * call rax / add rsp,8. */
+static void emit_call_addr(EmitBuf *e, uint64_t addr) {
+    rex(e, true, false, false, false); eb_byte(e, 0x83);
+    modrm(e, 3, 5, RSP); eb_byte(e, 8);            /* sub rsp, 8 */
+    mov_imm64(e, RAX, addr);
+    rex(e, true, false, false, false); eb_byte(e, 0xFF);
+    modrm(e, 3, 2, RAX);                           /* call rax */
+    rex(e, true, false, false, false); eb_byte(e, 0x83);
+    modrm(e, 3, 0, RSP); eb_byte(e, 8);            /* add rsp, 8 */
+}
+
+/* ---- per-op fallback: sxl_jit_step ----
+ * Signature (in emitted-argument order rdi..r9):
+ *   int sxl_jit_step(SxlVmFrame *f, IrFunc *fn, SxlScope *globals,
+ *                    bool *ok, SxlLoc *loc, int pc);
+ * It runs exactly one instruction and returns the next pc, or -1 on
+ * error. Afterwards we branch to the error epilogue when it failed. */
+extern int sxl_jit_step(SxlVmFrame *f, IrFunc *fn, SxlScope *globals,
+                        bool *ok, SxlLoc *loc, int pc);
+
+/* Emit a call to sxl_jit_step for instruction `pc`, then propagate the
+ * error flag. Args: rdi=frame(r12), rsi=fn(imm64), rdx=globals(rbx),
+ * rcx=ok([rsp+8]), r8=&loc([rsp+0]), r9d=pc(imm32). */
+static void emit_fallback(JitCompiler *c, int pc) {
+    mov_rr(&c->code, RDI, R12);
+    mov_imm64(&c->code, RSI, (uint64_t)(uintptr_t)c->fn);
+    mov_rr(&c->code, RDX, RBX);
+    ld_stack(&c->code, RCX, 8);                    /* ok */
+    ld_stack(&c->code, R8, 0);                     /* &loc */
+    mov_imm32(&c->code, R9, (uint32_t)pc);
+    emit_call_addr(&c->code, (uint64_t)(uintptr_t)sxl_jit_step);
+    eb_byte(&c->code, 0x85); modrm(&c->code, 3, RAX, RAX);   /* test eax, eax */
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x88);        /* js rel32 */
+    size_t patch = eb_pos(&c->code);
+    eb_dword(&c->code, 0);
+    pl_add_abs(&c->patches, patch, 0);             /* abs_off filled later */
+}
+
 /* ---- return helpers ----
  * Rather than try to manually match the SXL ABI for returning a 16-byte
- * SxlValue { kind; union{ i, f, obj } } (which the SysV ABI classifies as
- * INTEGER + SSE because the union contains an f64, so it returns in
- * rax:xmm0, not rax:rdx), we call a small C helper that builds the SxlValue
- * and returns it. The helper is one `call` per return; the cost is
- * negligible compared to the loop body we just ran natively. */
+ * SxlValue { kind; union{ i, f, obj } }, we call a small C helper that
+ * builds the SxlValue and returns it. The helper is one `call` per return;
+ * the cost is negligible compared to the loop body we just ran natively.
+ * The helper's return registers are left untouched by the epilogue. */
 
 /* Implemented in jit.c (below the compile function). */
 SxlValue sxl_jit_box_i(s64 v);
 SxlValue sxl_jit_box_f(f64 v);
 SxlValue sxl_jit_box_none(void);
+SxlValue sxl_jit_ret_obj(SxlVmFrame *f, int src);
 
 static void emit_ret_i64(JitCompiler *c, int reg_with_value) {
-    /* mov rdi, <value> ; mov rax, box_i_addr ; call rax ; epilogue.
-     * box_i returns SxlValue in the ABI's return regs; we just leave them
-     * there and return. */
-    if (reg_with_value != RDI) {
-        rex(&c->code, true, reg_with_value >= 8, false, false);
-        eb_byte(&c->code, 0x89); modrm(&c->code, 3, reg_with_value, RDI);
-    }
-    mov_imm64(&c->code, RAX, (uint64_t)(uintptr_t)sxl_jit_box_i);
-    /* call rax: FF /2 with ModRM(3, 2, 0=RAX). No REX needed (rax<8). */
-    rex(&c->code, true, false, false, false); eb_byte(&c->code, 0xFF); modrm(&c->code, 3, 2, RAX);
+    if (reg_with_value != RDI) mov_rr(&c->code, RDI, reg_with_value);
+    emit_call_addr(&c->code, (uint64_t)(uintptr_t)sxl_jit_box_i);
+    emit_epilogue(&c->code);
+}
+static void emit_ret_f64(JitCompiler *c, int reg_idx) {
+    ld_f64(&c->code, 0, reg_idx);                  /* arg: xmm0 = rf[a] */
+    emit_call_addr(&c->code, (uint64_t)(uintptr_t)sxl_jit_box_f);
+    emit_epilogue(&c->code);
+}
+static void emit_ret_obj(JitCompiler *c, int reg_idx) {
+    mov_rr(&c->code, RDI, R12);                    /* arg1: frame */
+    mov_imm32(&c->code, RSI, (uint32_t)reg_idx);   /* arg2: src */
+    emit_call_addr(&c->code, (uint64_t)(uintptr_t)sxl_jit_ret_obj);
     emit_epilogue(&c->code);
 }
 static void emit_ret_none(JitCompiler *c) {
-    /* mov rax, box_none_addr ; call rax ; epilogue */
-    mov_imm64(&c->code, RAX, (uint64_t)(uintptr_t)sxl_jit_box_none);
-    rex(&c->code, true, false, false, false); eb_byte(&c->code, 0xFF); modrm(&c->code, 3, 2, RAX);
+    emit_call_addr(&c->code, (uint64_t)(uintptr_t)sxl_jit_box_none);
     emit_epilogue(&c->code);
 }
 
 /* Emit a comparison: load b,c into rax,rcx; cmp; setcc al; movzx eax, al;
- * store eax to ri[a]. cc is the SETcc opcode low byte (e.g. 0x94=SETE). */
+ * store eax to ri[a]. cc is the SETcc opcode low byte (e.g. 0x94=SETE).
+ * CMP rax, rcx computes rax - rcx, so SETcc reads as ri[b] <op> ri[c]. */
 static void emit_icmp(JitCompiler *c, uint8_t setcc, IrInstr *in) {
     ld_i64(&c->code, RAX, in->b);
     ld_i64(&c->code, RCX, in->c);
@@ -288,11 +386,8 @@ typedef enum {
 static void emit_iarith(JitCompiler *c, ArithOp op, IrInstr *in) {
     ld_i64(&c->code, RAX, in->b);
     ld_i64(&c->code, RCX, in->c);
-    /* All these are 0x01/0x29/0x.. forms: op rax, rcx.
-     * ADD: 01 c8 (add eax,ecx) -> REX.W 01 /r with rm=rax,reg=rcx => 01 C8
-     * We want "OP rax, rcx" which is encoded as REX.W <opcode> ModRM(3, rcx, rax).
-     * ADD=01, SUB=29, MUL=F7 /4 (but that's unary; for 2-operand imul use 0F AF),
-     * AND=21, OR=09, XOR=31. */
+    /* Two-operand form "OP rax, rcx": reg field = src (rcx), rm field =
+     * dst (rax), except IMUL which is "imul dst, src" (dst = reg field). */
     rex(&c->code, true, false, false, false);
     switch (op) {
         case AI_ADD: eb_byte(&c->code, 0x01); modrm(&c->code, 3, RCX, RAX); break;
@@ -305,124 +400,155 @@ static void emit_iarith(JitCompiler *c, ArithOp op, IrInstr *in) {
     st_i64(&c->code, in->a, RAX);
 }
 
-/* ---- fallback helpers (C) ----
- * These implement the ops the JIT doesn't lower natively. Each takes the
- * frame, fn, globals, ok ptr, loc ptr, and the current pc; it runs exactly
- * one interpreter instruction and returns the next pc (or -1 on error).
- * The JIT emits a call to the right helper for each unsupported op. */
-
-extern int sxl_jit_step(SxlVmFrame *f, IrFunc *fn, SxlScope *globals,
-                        SxlLoc loc, bool *ok, int pc);
-
-/* Emit a call to sxl_jit_step with pc in the last arg register (r8).
- * args: rdi=frame, rsi=fn, rdx=globals, rcx=ok, r8=loc, r9=pc
- * But we need fn and globals too. We have globals in rbx, fn is a constant.
- * frame: we can reconstruct from r13 (ri) - but ri is a pointer, not the
- * frame. We need the original frame pointer. Solution: stash it.
- *
- * Simplest: keep the original frame pointer (rdi at entry) in a callee-saved
- * register we haven't used. We used rbx(globals), r13(ri), r14(rf), r15(ro).
- * r12 is free (we used it for loc temporarily but popped). Let's keep frame
- * in r12 instead of discarding it.
- *
- * Actually, re-examining: SxlVmFrame is { ri, rf, ro }. We can RECONSTRUCT
- * a SxlVmFrame on the stack for the helper call. That's cleanest. */
-static void emit_fallback(JitCompiler *c, int pc) {
-    /* Build a SxlVmFrame on the stack: push ro, push rf, push ri -> but we
-     * need them in order ri, rf, ro at low addresses. Stack grows down, so
-     * push in reverse: ro, rf, ri. Then rsp points to ri. */
-    /* sub rsp, 24 */
-    rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x83);
-    modrm(&c->code, 3, 5, RSP); eb_byte(&c->code, 24);
-    /* mov [rsp+16], r15 (ro) */
-    rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x89);
-    modrm(&c->code, 1, R15, RSP); eb_byte(&c->code, 16);
-    /* mov [rsp+8], r14 (rf) */
-    rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x89);
-    modrm(&c->code, 1, R14, RSP); eb_byte(&c->code, 8);
-    /* mov [rsp], r13 (ri) */
-    rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x89);
-    modrm(&c->code, 0, R13, RSP);
-    /* mov rdi, rsp   ; frame arg */
-    rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x89);
-    modrm(&c->code, 3, RSP, RDI);
-    /* mov rsi, fn_imm64  ; fn arg */
-    mov_imm64(&c->code, RSI, (uint64_t)c->fn);
-    /* mov rdx, rbx   ; globals arg */
-    rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x89);
-    modrm(&c->code, 3, RBX, RDX);
-    /* mov rcx, [rsp+24+0]  ; ok (it's at [rsp+24] after the 24-byte frame,
-     *                      ; because we pushed ok then loc in prologue)
-     * Stack layout right now (top to bottom):
-     *   [rsp+0]   ri      (our built frame)
-     *   [rsp+8]   rf
-     *   [rsp+16]  ro
-     *   [rsp+24]  loc     (pushed in prologue, last)
-     *   [rsp+32]  ok      (pushed in prologue, before loc)
-     * So ok is at [rsp+32], loc at [rsp+24]. */
-    rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x8B);
-    modrm(&c->code, 1, RCX, RSP); eb_byte(&c->code, 32);
-    /* mov r8, [rsp+24]  ; loc arg */
-    rex(&c->code, true, true, false, false); eb_byte(&c->code, 0x8B);
-    modrm(&c->code, 1, R8, RSP); eb_byte(&c->code, 24);
-    /* mov r9, pc_imm32  ; pc arg */
-    rex(&c->code, true, false, false, true); eb_byte(&c->code, 0xB8 + (R9 & 7));
-    eb_dword(&c->code, (uint32_t)pc); eb_dword(&c->code, 0);
-    /* align stack to 16 (we pushed 24 bytes, plus 2x8 from prologue = 40,
-     * plus 6x8 callee-saved = 88; total 128, already 16-aligned). We need
-     * rsp 16-aligned at the call. 40+88=128 (aligned). Our 24-byte sub
-     * breaks it. So sub another 8 to realign. */
-    rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x83);
-    modrm(&c->code, 3, 5, RSP); eb_byte(&c->code, 8);
-    /* mov rax, step_addr ; call rax */
-    mov_imm64(&c->code, RAX, (uint64_t)(uintptr_t)sxl_jit_step);
-    rex(&c->code, true, false, false, true); eb_byte(&c->code, 0xFF); modrm(&c->code, 3, 2, RAX); /* call rax */
-    /* pop the 8 alignment + 24 frame = add rsp, 32 */
-    rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x83);
-    modrm(&c->code, 3, 0, RSP); eb_byte(&c->code, 32);
+/* ---- float helpers ----
+ * SSE operand order gotcha (this bit v1.8.0, which stored the result of
+ * ADDSD/SUBSD/MULSD from the wrong register): the DESTINATION of
+ * "0F 5x /r" is the reg field, so "addsd xmm0, xmm1" is ModRM(3, 0, 1).
+ * We always compute into xmm0 and store xmm0. */
+static void emit_farith(JitCompiler *c, uint8_t op, IrInstr *in) {
+    ld_f64(&c->code, 0, in->b); ld_f64(&c->code, 1, in->c);
+    eb_byte(&c->code, 0xF2); eb_byte(&c->code, 0x0F); eb_byte(&c->code, op);
+    modrm(&c->code, 3, 0, 1);                      /* op xmm0, xmm1 */
+    st_f64(&c->code, in->a, 0);
 }
 
-/* Emit a float comparison: ucomisd xmm0(b), xmm1(c); then setcc with
- * the right condition, handling the unordered (NaN) case per IEEE-754.
- * setcc codes: LT=0xC (setl), GT=0xF (setg), LE=0xE (setle), GE=0xD (setge).
- * For floats these need care: ucomisd sets CF=1/ZF=1/PF=1 on unordered,
- * so we must avoid setting the result true on NaN. The signed conditions
- * (setl/setg/setle/setge) already give 0 on unordered, which is what we
- * want for <, >, <=, >=. For == and != we handle NaN explicitly above. */
-static void emit_fcmp(JitCompiler *c, uint8_t setcc, IrInstr *in) {
-    ld_f64(&c->code, 0, in->b);
-    ld_f64(&c->code, 1, in->c);
-    eb_byte(&c->code, 0x66); eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x2E);
-    modrm(&c->code, 3, 1, 0);   /* ucomisd xmm0, xmm1 */
-    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x90 | (setcc & 0xf));
-    modrm(&c->code, 3, 0, RAX);  /* setcc al */
+/* Emit a float comparison for LT/GT/LE/GE.
+ *
+ * UCOMISD only sets ZF, PF and CF (SF/OF are cleared), so the signed
+ * SETcc forms (setl/setg/...) NEVER fire after it - v1.8.0 used them and
+ * its float comparisons silently returned 0 for every input. The correct
+ * forms read CF/ZF: SETA (0F 97, CF=0 && ZF=0) and SETAE (0F 93, CF=0).
+ * Both exclude the unordered case (CF=1 on NaN), which is exactly SXL's
+ * documented behaviour for <, >, <=, >=.
+ *
+ * Operand order picks the direction: UCOMISD first, second sets CF=1
+ * when first < second. So:
+ *   b <  c   -> UCOMISD xmm1(c), xmm0(b); SETA   (c > b, ordered)
+ *   b >  c   -> UCOMISD xmm0(b), xmm1(c); SETA   (b > c, ordered)
+ *   b <= c   -> UCOMISD xmm1(c), xmm0(b); SETAE  (c >= b, ordered)
+ *   b >= c   -> UCOMISD xmm0(b), xmm1(c); SETAE  (b >= c, ordered) */
+static void emit_fcmp(JitCompiler *c, bool reversed, uint8_t setcc, IrInstr *in) {
+    if (reversed) {
+        /* UCOMISD xmm1(c), xmm0(b) - flags describe c vs b */
+        ld_f64(&c->code, 1, in->c);
+        ld_f64(&c->code, 0, in->b);
+        eb_byte(&c->code, 0x66); eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x2E);
+        modrm(&c->code, 3, 1, 0);   /* ucomisd xmm1, xmm0 */
+    } else {
+        /* UCOMISD xmm0(b), xmm1(c) - flags describe b vs c */
+        ld_f64(&c->code, 0, in->b);
+        ld_f64(&c->code, 1, in->c);
+        eb_byte(&c->code, 0x66); eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x2E);
+        modrm(&c->code, 3, 0, 1);   /* ucomisd xmm0, xmm1 */
+    }
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, setcc);
+    modrm(&c->code, 3, 0, RAX);  /* seta / setae al */
     eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0xB6); modrm(&c->code, 3, 0, RAX); /* movzx eax, al */
     st_i64(&c->code, in->a, RAX);
 }
 
-/* ---- the main compile loop ---- */
-
-static bool op_is_jit_supported(u8 op) {
-    switch (op) {
-        case OP_LDC_I: case OP_LDC_F: case OP_MOV:
-        case OP_ADD_I: case OP_SUB_I: case OP_MUL_I:
-        case OP_AND_I: case OP_OR_I: case OP_XOR_I:
-        case OP_SHL_I: case OP_SHR_I:
-        case OP_NEG_I: case OP_BITNOT_I:
-        case OP_ADD_F: case OP_SUB_F: case OP_MUL_F:
-        case OP_NEG_F:
-        case OP_I2F: case OP_F2I:
-        case OP_EQ_I: case OP_NE_I: case OP_LT_I: case OP_GT_I:
-        case OP_LE_I: case OP_GE_I:
-        case OP_EQ_F: case OP_NE_F: case OP_LT_F: case OP_GT_F:
-        case OP_LE_F: case OP_GE_F:
-        case OP_JMP: case OP_JMPIF: case OP_JMPIFNOT:
-        case OP_RET:
-            return true;
-        default:
-            return false;
+/* EQ_F: 1 when b == c, 0 when unordered (NaN == anything -> 0).
+ * NE_F: 1 when b != c INCLUDING unordered (NaN != anything -> 1),
+ * matching the interpreter's C `!=` on doubles. */
+static void emit_feq(JitCompiler *c, bool eq, IrInstr *in) {
+    ld_f64(&c->code, 0, in->b);
+    ld_f64(&c->code, 1, in->c);
+    eb_byte(&c->code, 0x66); eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x2E);
+    modrm(&c->code, 3, 0, 1);                      /* ucomisd xmm0, xmm1 */
+    if (eq) {
+        eb_byte(&c->code, 0x7A); eb_byte(&c->code, 0x05);   /* jp +5 -> xor */
+        eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x94); modrm(&c->code, 3, 0, RAX); /* sete al */
+        eb_byte(&c->code, 0xEB); eb_byte(&c->code, 0x02);   /* jmp +2 -> movzx */
+        eb_byte(&c->code, 0x31); eb_byte(&c->code, 0xC0);   /* xor eax, eax */
+        eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0xB6); modrm(&c->code, 3, 0, RAX); /* movzx */
+    } else {
+        eb_byte(&c->code, 0x7A); eb_byte(&c->code, 0x05);   /* jp +5 -> mov al,1 */
+        eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x95); modrm(&c->code, 3, 0, RAX); /* setne al */
+        eb_byte(&c->code, 0xEB); eb_byte(&c->code, 0x02);   /* jmp +2 -> movzx */
+        eb_byte(&c->code, 0xB0); eb_byte(&c->code, 0x01);   /* mov al, 1 (unordered !=) */
+        eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0xB6); modrm(&c->code, 3, 0, RAX); /* movzx */
     }
+    st_i64(&c->code, in->a, RAX);
 }
+
+/* ---- C helpers the emitted code calls ----
+ * Each one mirrors the interpreter's exact semantics for one op class
+ * (vm.c's vm_step is the reference). Frame-register writes release the
+ * destination OBJ register first, exactly like frame_set_obj, so the VM's
+ * frame teardown stays correct. */
+
+void sxl_jit_mov_obj(SxlVmFrame *f, int dst, int src) {
+    sxl_rt_release(f->ro[dst]);
+    f->ro[dst] = sxl_rt_retain(f->ro[src]);
+}
+
+void sxl_jit_ldc_obj(SxlVmFrame *f, IrFunc *fn, int dst, int ci) {
+    sxl_rt_release(f->ro[dst]);
+    f->ro[dst] = sxl_rt_retain(fn->consts[ci]);
+}
+
+void sxl_jit_box_reg(SxlVmFrame *f, int dst, int src, int kind) {
+    SxlValue b = {0};
+    if (kind == RK_F64) { b.kind = VAL_FLOAT; b.u.f = f->rf[src]; }
+    else                { b.kind = VAL_INT;   b.u.i = f->ri[src]; }
+    sxl_rt_release(f->ro[dst]);
+    f->ro[dst] = b;
+}
+
+SxlValue sxl_jit_ret_obj(SxlVmFrame *f, int src) {
+    return sxl_rt_retain(f->ro[src]);
+}
+
+/* CALL_USER lowered natively: the caller's loop runs native and the call
+ * itself is one C call away - sxl_vm_call enters the callee (JIT'd code or
+ * interpreter). Returns 0 on success, -1 on error (*ok already false). */
+int sxl_jit_call_user(SxlVmFrame *f, int dst, IrFunc *callee, int argbase,
+                      int argc, SxlScope *globals, SxlLoc *loc, bool *ok) {
+    bool cok = true;
+    SxlValue r = sxl_vm_call(callee, &f->ro[argbase], argc, globals, *loc, &cok);
+    if (!cok) { *ok = false; sxl_rt_release(r); return -1; }
+    sxl_rt_release(f->ro[dst]);
+    f->ro[dst] = r;
+    return 0;
+}
+
+/* Emit CALL_USER:
+ *   sxl_jit_call_user(frame, dst, callee, argbase, argc, globals, &loc, ok)
+ * 8 args -> rdi frame(r12), esi dst(imm32), rdx callee(imm64, known at
+ * compile time from the registry), ecx argbase(imm32), r8d argc(imm32),
+ * r9 globals(rbx), stack: &loc, ok (copied from the prologue slots). */
+static void emit_call_user(JitCompiler *c, IrInstr *in, int pc) {
+    IrFunc *callee = (in->b >= 0 && in->b < g_ir_registry_n)
+                     ? g_ir_registry[in->b] : NULL;
+    if (!callee) { emit_fallback(c, pc); return; }  /* step raises the error */
+    mov_rr(&c->code, RDI, R12);
+    mov_imm32(&c->code, RSI, (uint32_t)in->a);
+    mov_imm64(&c->code, RDX, (uint64_t)(uintptr_t)callee);
+    mov_imm32(&c->code, RCX, (uint32_t)(int32_t)in->imm);
+    mov_imm32(&c->code, R8, (uint32_t)in->c);
+    mov_rr(&c->code, R9, RBX);
+    /* 7th/8th args on the stack. Current slots: [rsp+0]=&loc, [rsp+8]=ok.
+     * After sub rsp,8 they sit at [rsp+8]/[rsp+16]; copy to [rsp]/[rsp+8]
+     * as the call's stack arguments. */
+    rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x83);
+    modrm(&c->code, 3, 5, RSP); eb_byte(&c->code, 8);   /* sub rsp, 8 */
+    ld_stack(&c->code, RAX, 8);                          /* rax = &loc   */
+    st_stack(&c->code, 0, RAX);                          /* arg7 = &loc  */
+    ld_stack(&c->code, RAX, 16);                         /* rax = ok     */
+    st_stack(&c->code, 8, RAX);                          /* arg8 = ok    */
+    mov_imm64(&c->code, RAX, (uint64_t)(uintptr_t)sxl_jit_call_user);
+    rex(&c->code, true, false, false, false); eb_byte(&c->code, 0xFF);
+    modrm(&c->code, 3, 2, RAX);                          /* call rax */
+    rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x83);
+    modrm(&c->code, 3, 0, RSP); eb_byte(&c->code, 8);    /* add rsp, 8 */
+    eb_byte(&c->code, 0x85); modrm(&c->code, 3, RAX, RAX); /* test eax, eax */
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x88);      /* js rel32 */
+    size_t patch = eb_pos(&c->code);
+    eb_dword(&c->code, 0);
+    pl_add_abs(&c->patches, patch, 0);
+}
+
+/* ---- the main compile loop ---- */
 
 static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
     pom_add(&c->pc_off, pc, eb_pos(&c->code));
@@ -434,18 +560,49 @@ static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
         }
         case OP_LDC_F: {
             /* Load the 64-bit bit pattern of the double into rax, then
-             * movq xmm0, rax (via movq rax->xmm using 66 0F 6E). */
+             * movq rax -> xmm0. The GPR->XMM form of movq is 66 REX.W
+             * 0F 6E (REX.W widens the 32-bit movd to 64); without the
+             * REX.W this assembles as MOVD and loads only the low half. */
             mov_imm64(&c->code, RAX, *(uint64_t*)&in->fimm);
             eb_byte(&c->code, 0x66); rex(&c->code, true, false, false, false);
             eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x6E);
-            modrm(&c->code, 3, 0, RAX);   /* movd xmm0, rax */
+            modrm(&c->code, 3, 0, RAX);   /* movq xmm0, rax */
             st_f64(&c->code, in->a, 0);
+            return;
+        }
+        case OP_LDC_OBJ: {
+            /* sxl_jit_ldc_obj(frame, fn, dst, const_idx) - retained copy */
+            mov_rr(&c->code, RDI, R12);
+            mov_imm64(&c->code, RSI, (uint64_t)(uintptr_t)c->fn);
+            mov_imm32(&c->code, RDX, (uint32_t)in->a);   /* dst */
+            mov_imm32(&c->code, RCX, (uint32_t)in->b);   /* const idx */
+            emit_call_addr(&c->code, (uint64_t)(uintptr_t)sxl_jit_ldc_obj);
             return;
         }
         case OP_MOV: {
             if (in->k == RK_I64) { ld_i64(&c->code, RAX, in->b); st_i64(&c->code, in->a, RAX); }
             else if (in->k == RK_F64) { ld_f64(&c->code, 0, in->b); st_f64(&c->code, in->a, 0); }
-            else { emit_fallback(c, pc); }
+            else {
+                /* RK_OBJ: sxl_jit_mov_obj(frame, dst, src) */
+                mov_rr(&c->code, RDI, R12);
+                mov_imm32(&c->code, RSI, (uint32_t)in->a);
+                mov_imm32(&c->code, RDX, (uint32_t)in->b);
+                emit_call_addr(&c->code, (uint64_t)(uintptr_t)sxl_jit_mov_obj);
+            }
+            return;
+        }
+        case OP_BOX: case OP_BOX_RELEASE: {
+            if (in->k == RK_I64 || in->k == RK_F64) {
+                /* sxl_jit_box_reg(frame, dst, src, kind) - both opcodes
+                 * share the interpreter's box+store semantics. */
+                mov_rr(&c->code, RDI, R12);
+                mov_imm32(&c->code, RSI, (uint32_t)in->a);
+                mov_imm32(&c->code, RDX, (uint32_t)in->b);
+                mov_imm32(&c->code, RCX, (uint32_t)in->k);
+                emit_call_addr(&c->code, (uint64_t)(uintptr_t)sxl_jit_box_reg);
+            } else {
+                emit_fallback(c, pc);   /* OBJ->OBJ "box": retain via step */
+            }
             return;
         }
         case OP_ADD_I: emit_iarith(c, AI_ADD, in); return;
@@ -481,30 +638,95 @@ static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
             st_i64(&c->code, in->a, RAX);
             return;
         }
-        case OP_ADD_F: {
-            ld_f64(&c->code, 0, in->b); ld_f64(&c->code, 1, in->c);
-            eb_byte(&c->code, 0xF2); eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x58); modrm(&c->code, 3, 1, 0); /* addsd xmm0, xmm1 */
+        case OP_DIV_I: {
+            /* SXL's `/` on two ints produces a FLOAT (the interpreter
+             * stores (f64)b/(f64)c into rf[a]) with a divide-by-zero
+             * runtime error. Check the divisor, escape to the step helper
+             * on zero (which raises exactly like the VM), otherwise
+             * cvtsi2sd both operands and divsd. */
+            ld_i64(&c->code, RAX, in->b);
+            ld_i64(&c->code, RCX, in->c);
+            rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x85);
+            modrm(&c->code, 3, RCX, RCX);           /* test rcx, rcx */
+            eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x84);   /* jz rel32 */
+            size_t patch = eb_pos(&c->code);
+            eb_dword(&c->code, 0);
+            eb_byte(&c->code, 0xF2); rex(&c->code, true, false, false, false);
+            eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x2A); modrm(&c->code, 3, 0, RAX); /* cvtsi2sd xmm0, rax */
+            eb_byte(&c->code, 0xF2); rex(&c->code, true, false, false, false);
+            eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x2A); modrm(&c->code, 3, 1, RCX); /* cvtsi2sd xmm1, rcx */
+            eb_byte(&c->code, 0xF2); eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x5E);
+            modrm(&c->code, 3, 0, 1);               /* divsd xmm0, xmm1 */
             st_f64(&c->code, in->a, 0);
+            /* patch the jz to the fallback sequence (emitted right after) */
+            size_t fb_pos = eb_pos(&c->code);
+            pl_add_abs(&c->patches, patch, fb_pos);
+            emit_fallback(c, pc);                   /* zero path: VM error */
             return;
         }
-        case OP_SUB_F: {
-            ld_f64(&c->code, 0, in->b); ld_f64(&c->code, 1, in->c);
-            eb_byte(&c->code, 0xF2); eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x5C); modrm(&c->code, 3, 1, 0);
-            st_f64(&c->code, in->a, 0);
+        case OP_FLOORDIV_I: {
+            /* The interpreter uses C's `/` (truncating) - idiv matches. */
+            ld_i64(&c->code, RAX, in->b);
+            ld_i64(&c->code, RCX, in->c);
+            rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x85);
+            modrm(&c->code, 3, RCX, RCX);           /* test rcx, rcx */
+            eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x84);   /* jz rel32 */
+            size_t patch = eb_pos(&c->code);
+            eb_dword(&c->code, 0);
+            rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x99); /* cqo */
+            rex(&c->code, true, false, false, false); eb_byte(&c->code, 0xF7);
+            modrm(&c->code, 3, 7, RCX);             /* idiv rcx */
+            st_i64(&c->code, in->a, RAX);           /* quotient */
+            size_t fb_pos = eb_pos(&c->code);
+            pl_add_abs(&c->patches, patch, fb_pos);
+            emit_fallback(c, pc);
             return;
         }
-        case OP_MUL_F: {
-            ld_f64(&c->code, 0, in->b); ld_f64(&c->code, 1, in->c);
-            eb_byte(&c->code, 0xF2); eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x59); modrm(&c->code, 3, 1, 0);
-            st_f64(&c->code, in->a, 0);
+        case OP_MOD_I: {
+            /* Python-style modulo: r = b % y; if r != 0 and sign(r) !=
+             * sign(y), r += y. idiv gives the C remainder in rdx. */
+            ld_i64(&c->code, RAX, in->b);
+            ld_i64(&c->code, RCX, in->c);
+            rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x85);
+            modrm(&c->code, 3, RCX, RCX);           /* test rcx, rcx */
+            eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x84);   /* jz rel32 */
+            size_t patch = eb_pos(&c->code);
+            eb_dword(&c->code, 0);
+            rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x99); /* cqo */
+            rex(&c->code, true, false, false, false); eb_byte(&c->code, 0xF7);
+            modrm(&c->code, 3, 7, RCX);             /* idiv rcx -> rdx = rem */
+            rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x85);
+            modrm(&c->code, 3, RDX, RDX);           /* test rdx, rdx */
+            eb_byte(&c->code, 0x74); eb_byte(&c->code, 0x0B);   /* jz +11 -> store */
+            rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x89);
+            modrm(&c->code, 3, RDX, RAX);           /* mov rax, rdx */
+            rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x31);
+            modrm(&c->code, 3, RCX, RAX);           /* xor rax, rcx */
+            eb_byte(&c->code, 0x79); eb_byte(&c->code, 0x03);   /* jns +3 -> store */
+            rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x01);
+            modrm(&c->code, 3, RCX, RDX);           /* add rdx, rcx */
+            /* store: rdx already holds the result */
+            st_i64(&c->code, in->a, RDX);
+            size_t fallback_pos = eb_pos(&c->code);
+            pl_add_abs(&c->patches, patch, fallback_pos);
+            emit_fallback(c, pc);
             return;
         }
+        case OP_ADD_F: emit_farith(c, 0x58, in); return;
+        case OP_SUB_F: emit_farith(c, 0x5C, in); return;
+        case OP_MUL_F: emit_farith(c, 0x59, in); return;
+        case OP_DIV_F:
+            /* The VM raises on a 0.0 divisor, so plain divsd (which would
+             * give inf) is not faithful - run it through the step helper. */
+            emit_fallback(c, pc);
+            return;
         case OP_NEG_F: {
             ld_f64(&c->code, 0, in->b);
-            /* xorpd xmm1, xmm1; subsd xmm0, xmm1 */
-            eb_byte(&c->code, 0x66); eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x57); modrm(&c->code, 3, 1, 1);
-            eb_byte(&c->code, 0xF2); eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x5C); modrm(&c->code, 3, 1, 0);
-            st_f64(&c->code, in->a, 0);
+            eb_byte(&c->code, 0x66); eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x57);
+            modrm(&c->code, 3, 1, 1);               /* xorpd xmm1, xmm1 */
+            eb_byte(&c->code, 0xF2); eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x5C);
+            modrm(&c->code, 3, 1, 0);               /* subsd xmm1, xmm0 -> -b */
+            st_f64(&c->code, in->a, 1);             /* store xmm1 (v1.8.0 stored xmm0) */
             return;
         }
         case OP_I2F: {
@@ -529,34 +751,12 @@ static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
         case OP_GT_I: emit_icmp(c, 0xF, in); return;  /* setg */
         case OP_LE_I: emit_icmp(c, 0xE, in); return;  /* setle */
         case OP_GE_I: emit_icmp(c, 0xD, in); return;  /* setge */
-        case OP_EQ_F: {
-            ld_f64(&c->code, 0, in->b); ld_f64(&c->code, 1, in->c);
-            eb_byte(&c->code, 0x66); eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x2E); modrm(&c->code, 3, 1, 0); /* ucomisd xmm0, xmm1 */
-            eb_byte(&c->code, 0x7A); eb_byte(&c->code, 0x06); /* jp +6 (skip to 0 if unordered) */
-            eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x94); modrm(&c->code, 3, 0, RAX); /* sete al */
-            eb_byte(&c->code, 0xEB); eb_byte(&c->code, 0x02); /* jmp +2 */
-            eb_byte(&c->code, 0x31); eb_byte(&c->code, 0xC0); /* xor eax, eax (unordered -> 0) */
-            eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0xB6); modrm(&c->code, 3, 0, RAX); /* movzx eax, al */
-            st_i64(&c->code, in->a, RAX);
-            return;
-        }
-        case OP_NE_F: {
-            ld_f64(&c->code, 0, in->b); ld_f64(&c->code, 1, in->c);
-            eb_byte(&c->code, 0x66); eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x2E); modrm(&c->code, 3, 1, 0);
-            eb_byte(&c->code, 0x7A); eb_byte(&c->code, 0x07); /* jp +7 -> set al=1 (unordered !=) */
-            eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x95); modrm(&c->code, 3, 0, RAX); /* setne al */
-            eb_byte(&c->code, 0xEB); eb_byte(&c->code, 0x03); /* jmp +3 */
-            eb_byte(&c->code, 0xB0); eb_byte(&c->code, 0x01); /* mov al, 1 */
-            eb_byte(&c->code, 0x90); /* nop (pad to match jmp +3) */
-            eb_byte(&c->code, 0x90);
-            eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0xB6); modrm(&c->code, 3, 0, RAX);
-            st_i64(&c->code, in->a, RAX);
-            return;
-        }
-        case OP_LT_F: emit_fcmp(c, 0xC, in); return;  /* setl (0 on unordered) */
-        case OP_GT_F: emit_fcmp(c, 0xF, in); return;  /* setg */
-        case OP_LE_F: emit_fcmp(c, 0xE, in); return;  /* setle */
-        case OP_GE_F: emit_fcmp(c, 0xD, in); return;  /* setge */
+        case OP_EQ_F: emit_feq(c, true, in); return;
+        case OP_NE_F: emit_feq(c, false, in); return;
+        case OP_LT_F: emit_fcmp(c, true, 0x97, in); return;   /* seta on reversed = b < c */
+        case OP_GT_F: emit_fcmp(c, false, 0x97, in); return;  /* seta = b > c */
+        case OP_LE_F: emit_fcmp(c, true, 0x93, in); return;   /* setae on reversed = b <= c */
+        case OP_GE_F: emit_fcmp(c, false, 0x93, in); return;  /* setae = b >= c */
         case OP_JMP: {
             emit_jmp_rel32(c, 0xE9, 0, (int32_t)in->imm);
             return;
@@ -573,16 +773,16 @@ static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
             emit_jmp_rel32(c, 0x0F, 0x84, (int32_t)in->imm); /* je rel32 */
             return;
         }
+        case OP_CALL_USER: {
+            emit_call_user(c, in, pc);
+            return;
+        }
         case OP_RET: {
             if (in->k == IR_RET_NONE) { emit_ret_none(c); return; }
             if (in->k == RK_I64) { ld_i64(&c->code, RAX, in->a); emit_ret_i64(c, RAX); return; }
-            if (in->k == RK_F64) {
-                /* Box the float via a helper. For now, fall back. */
-                emit_fallback(c, pc);
-                return;
-            }
-            /* OBJ return - fall back to the interpreter for now. */
-            emit_fallback(c, pc);
+            if (in->k == RK_F64) { emit_ret_f64(c, in->a); return; }
+            /* OBJ return: retain through a helper, ABI returns the box. */
+            emit_ret_obj(c, in->a);
             return;
         }
         default:
@@ -625,35 +825,11 @@ void sxl_jit_stats(const SxlJitCtx *ctx, SxlJitStats *out) { *out = ctx->stats; 
 void sxl_jit_stats_reset(SxlJitCtx *ctx) { memset(&ctx->stats, 0, sizeof(ctx->stats)); }
 
 bool sxl_jit_compile(SxlJitCtx *ctx, IrFunc *fn) {
-    /* Pre-check: every op in the body must be JIT-supported. If even one
-     * op is unsupported, we bail and let the interpreter run the whole
-     * function. This "all-or-nothing" policy is simpler and safer than
-     * emitting per-op fallback calls: the interpreter is already fast for
-     * the mixed numeric/object case, and the win from JIT only materializes
-     * when the hot inner loop is purely numeric (which is exactly the case
-     * where every op IS supported). */
-    if (fn->n_code == 0 || fn->n_code > 4096) { ctx->stats.fell_back++; return false; }
-    for (s32 pc = 0; pc < fn->n_code; pc++) {
-        if (!op_is_jit_supported(fn->code[pc].op)) {
-            ctx->stats.fell_back++;
-            return false;
-        }
-        /* OP_MOV with RK_OBJ also unsupported (we only do i64/f64 MOV). */
-        if (fn->code[pc].op == OP_MOV && fn->code[pc].k == RK_OBJ) {
-            ctx->stats.fell_back++;
-            return false;
-        }
-        /* OP_RET with RK_OBJ unsupported (we only box i64 returns). */
-        if (fn->code[pc].op == OP_RET && fn->code[pc].k == RK_OBJ) {
-            ctx->stats.fell_back++;
-            return false;
-        }
-        /* OP_RET with RK_F64 needs a box helper - bail for now. */
-        if (fn->code[pc].op == OP_RET && fn->code[pc].k == RK_F64) {
-            ctx->stats.fell_back++;
-            return false;
-        }
-    }
+    /* v1.9.0: the JIT covers the full IR - every op either lowers natively
+     * or becomes a per-op call to sxl_jit_step (exact interpreter
+     * semantics). The v1.8.0 all-or-nothing pre-check is gone; only an
+     * internal size cap keeps pathological bodies on the interpreter. */
+    if (fn->n_code == 0 || fn->n_code > 8192) { ctx->stats.fell_back++; return false; }
 
     JitCompiler c = {0};
     c.fn = fn;
@@ -670,15 +846,35 @@ bool sxl_jit_compile(SxlJitCtx *ctx, IrFunc *fn) {
         emit_ret_none(&c);
     }
 
+    /* Error epilogue: reached from every js (step/call failure) and the
+     * div/mod-by-zero escape hatches. Returns None with *ok already
+     * false; the VM's jit-entry teardown releases the frame. */
+    size_t err_off = eb_pos(&c.code);
+    emit_ret_none(&c);
+
     /* Fix up jumps. */
     for (size_t i = 0; i < c.patches.count; i++) {
         Patch *p = &c.patches.items[i];
-        size_t target_off = pom_lookup(&c.pc_off, p->target_pc);
+        if (p->is_abs && p->abs_off == 0) continue;  /* error epilogue, below */
+        size_t target_off = p->is_abs ? p->abs_off
+                                      : pom_lookup(&c.pc_off, p->target_pc);
         int32_t disp = (int32_t)(target_off - (p->patch_pos + 4));
         c.code.buf[p->patch_pos + 0] = disp & 0xff;
         c.code.buf[p->patch_pos + 1] = (disp >> 8) & 0xff;
         c.code.buf[p->patch_pos + 2] = (disp >> 16) & 0xff;
         c.code.buf[p->patch_pos + 3] = (disp >> 24) & 0xff;
+    }
+    /* The abs patches registered with abs_off == 0 point at the error
+     * epilogue (js from emit_fallback / emit_call_user). */
+    for (size_t i = 0; i < c.patches.count; i++) {
+        Patch *p = &c.patches.items[i];
+        if (p->is_abs && p->abs_off == 0) {
+            int32_t disp = (int32_t)(err_off - (p->patch_pos + 4));
+            c.code.buf[p->patch_pos + 0] = disp & 0xff;
+            c.code.buf[p->patch_pos + 1] = (disp >> 8) & 0xff;
+            c.code.buf[p->patch_pos + 2] = (disp >> 16) & 0xff;
+            c.code.buf[p->patch_pos + 3] = (disp >> 24) & 0xff;
+        }
     }
 
     /* Copy into mmap'd exec memory. */
@@ -724,8 +920,10 @@ bool sxl_jit_compile(SxlJitCtx *ctx, IrFunc *fn) {
 /* ---- box helpers (C) ----
  * These build a boxed SxlValue from an unboxed scalar and return it via
  * the normal C ABI. The JIT calls them at every RET so we don't have to
- * reproduce the ABI's struct-return classification (which is INTEGER+SSE
- * for our 16-byte { kind; union{ i64; f64; obj } }). */
+ * reproduce the ABI's struct-return classification (which is INTEGER+
+ * INTEGER for our 16-byte { kind; union{ i64; f64; obj } } - the union
+ * classifies as INTEGER, so results travel in rax:rdx and the epilogue
+ * must not touch either register). */
 
 SxlValue sxl_jit_box_i(s64 v) {
     SxlValue x = {0};
@@ -743,13 +941,4 @@ SxlValue sxl_jit_box_none(void) {
     SxlValue x = {0};
     x.kind = VAL_NONE;
     return x;
-}
-
-/* The fallback helper is never called now (we bail at compile time instead),
- * but we keep a stub so the `extern` declaration in the fallback emit path
- * resolves. It just returns the next pc. */
-int sxl_jit_step(SxlVmFrame *f, IrFunc *fn, SxlScope *globals,
-                 SxlLoc loc, bool *ok, int pc) {
-    (void)f; (void)fn; (void)globals; (void)loc; (void)ok;
-    return pc + 1;
 }

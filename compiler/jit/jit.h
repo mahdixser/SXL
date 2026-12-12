@@ -8,27 +8,33 @@
  * NOT go through a C compiler (that's the AOT c_emit path, Phase 4); it
  * emits machine bytes directly and jumps to them.
  *
- * What it compiles natively (the hot inner loop of numeric programs):
+ * What it compiles natively (v1.9.0, Phase 3 completion):
  *   - i64 and f64 register file (mapped to a single VmFrame: ri[], rf[], ro[])
- *   - integer arithmetic: ADD/SUB/MUL/AND/OR/XOR/SHL/SHR/NEG/BITNOT
+ *   - integer arithmetic: ADD/SUB/MUL/DIV (-> f64)/FLOORDIV/MOD (Python
+ *     sign-adjusted)/AND/OR/XOR/SHL/SHR/NEG/BITNOT; DIV/FLOORDIV/MOD check
+ *     for a zero divisor and raise through the step path like the VM
  *   - integer comparisons -> 0/1 (SETcc)
- *   - float arithmetic: ADD/SUB/MUL/DIV/NEG (SSE2)
- *   - float comparisons -> 0/1 (UCOMISS+SETcc)
+ *   - float arithmetic: ADD/SUB/MUL/NEG (SSE2)
+ *   - float comparisons -> 0/1 (UCOMISD+SETcc with IEEE-754 NaN rules)
  *   - I2F / F2I conversions
- *   - LDC_I / LDC_F / MOV (same-kind) / OP_BOX_RELEASE (i64/f64 -> obj)
+ *   - LDC_I / LDC_F / LDC_OBJ / MOV (all kinds) / BOX / BOX_RELEASE
  *   - control flow: JMP / JMPIF / JMPIFNOT (rel32 jumps, patched after emit)
- *   - RET (i64/f64/none) - writes boxed result and returns
+ *   - CALL_USER: direct call into sxl_vm_call, so a JIT'd caller runs its
+ *     loop natively and the callee (JIT'd or interpreted) is one C call away
+ *   - RET: i64 (box_i), f64 (box_f), OBJ (retain helper) or none
  *
- * What falls back to a C helper call (emitted as a single `call rel32`):
- *   - anything touching OBJ registers (lists, dicts, strings, calls)
- *   - division/modulo (need runtime error on divide-by-zero)
- *   - OP_UNBOX (type-check failure is a runtime error)
- *   - all CALL_* opcodes (the call goes through the normal VM dispatch)
+ * Every other op (builtins, dynamic calls, indexing, globals, print, ...)
+ * is emitted as a single `call` to sxl_jit_step, which executes exactly
+ * that one instruction with the interpreter's semantics against the live
+ * frame and returns the next pc. On an error the step reports it through
+ * `ok` and the JIT'd code returns immediately, so behaviour is identical
+ * to the interpreter everywhere.
  *
- * The JIT is opt-in (`sxl run --jit` or `sxl jit <file>`). When a function
- * cannot be JIT-compiled (uses unsupported ops, or is too large), it is
- * silently left on the interpreter - the program keeps its exact
- * semantics. This matches the IR VM's existing fallback philosophy.
+ * The JIT is opt-in (`sxl run --jit` or `sxl jit <file>`). The
+ * all-or-nothing pre-check of v1.8.0 is gone: only an internal size cap
+ * (n_code > 8192) leaves a function wholly on the interpreter, and the
+ * `[jit]` stats line reports how many ops were executed via the step
+ * helper so you can see how native a program really ran.
  *
  * Safety:
  *   - exec memory is allocated RW, written, then mprotect'd to R-X. Never
@@ -75,10 +81,13 @@ void sxl_jit_stats_reset(SxlJitCtx *ctx);
 /* The JIT entry point signature. Matches what sxl_vm_call passes in,
  * minus the IrFunc* (the JIT'd code already knows its own fn). The frame
  * is pre-populated with parameters and constants by the VM prologue, the
- * same way the interpreter expects it. */
+ * same way the interpreter expects it. `loc` is a pointer to the caller's
+ * SxlLoc: SxlLoc is a 16-byte struct and passing it by value would
+ * consume a second argument register (v1.8.0's prologue misaccounted for
+ * this; the pointer form keeps rdi/rsi/rdx/rcx = frame/globals/loc/ok). */
 typedef SxlValue (*SxlJitEntry)(void *frame,     /* VmFrame*  */
                                 SxlScope *globals,
-                                SxlLoc loc,
+                                SxlLoc *loc,
                                 bool *ok);
 
 #endif /* SXL_JIT_H */

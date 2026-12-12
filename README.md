@@ -168,16 +168,18 @@ sxl --version
 sxl --help
 ```
 
-### Execution paths (v1.8.0)
+### Execution paths (v1.9.0)
 
 The same program runs through three backends with byte-identical output:
 
 - **Interpreter / register VM** (default). Typed functions lower to a
   register IR (`--ir-dump` to inspect); everything else tree-walks.
-- **x86-64 JIT** (`--jit`). Pure-typed numeric functions are compiled to
-  machine code at load time - about 4x faster than the VM on
-  arithmetic-heavy loops. Functions the JIT cannot lower (dynamic data,
-  calls) transparently stay on the VM.
+- **x86-64 JIT** (`--jit`). Since v1.9.0 the JIT covers the full IR:
+  float math, integer division/modulo, function calls and recursion all
+  compile to machine code at load time, and the remaining dynamic ops
+  (list building, `len`, print, ...) drop to a per-op helper that runs
+  the exact interpreter semantics. About 6x faster than the VM on the
+  arithmetic + call-heavy workload.
 - **AOT native** (`sxl build`). Emits C and compiles it with
   `cc -O2 -fwrapv`; roughly 27x faster than the VM on the same workload.
 

@@ -228,8 +228,18 @@ static void pass_dce(IrFunc *fn) {
         for (int k = 0; k < 4; k++)
             if (u[k] >= 0 && u[k] <= G) used[u[k]] = 1;
     }
+    /* v1.9.0 fix: compacting the array shifts every later instruction, so
+     * each jump target must be remapped through an old-pc -> new-pc map.
+     * The v1.6-v1.8 DCE deleted instructions and left JMPIF/JMP targets
+     * pointing one instruction off (e.g. at a CALL_B instead of the MOV
+     * that loaded its argument) whenever the deleted instruction sat
+     * between a loop header and its exit jump. Remapping a deleted target
+     * to the next kept instruction is safe: only pure ops are removable. */
+    s32 old_n = fn->n_code;
+    s32 *map = malloc((old_n + 1) * sizeof(s32));
     s32 w = 0;
     for (s32 pc = 0; pc < fn->n_code; pc++) {
+        map[pc] = w;
         IrInstr *in = &fn->code[pc];
         bool removable = false;
         switch (in->op) {
@@ -252,7 +262,18 @@ static void pass_dce(IrFunc *fn) {
         }
         if (!removable) fn->code[w++] = *in;
     }
+    map[old_n] = w;
     fn->n_code = w;
+    for (s32 pc = 0; pc < fn->n_code; pc++) {
+        IrInstr *in = &fn->code[pc];
+        if (in->op != OP_JMP && in->op != OP_JMPIF && in->op != OP_JMPIFNOT)
+            continue;
+        s32 t = (s32)in->imm;
+        if (t < 0) t = 0;
+        if (t > old_n) t = old_n;
+        in->imm = map[t];
+    }
+    free(map);
     free(used);
 }
 
@@ -402,6 +423,17 @@ static void pass_inline(IrFunc *fn) {
         memcpy(&fn->code[pc], body, total * sizeof(IrInstr));
         fn->n_code += total - 1;
         free(body);
+        /* v1.9.0 fix: inserting the body shifts every later instruction,
+         * so jumps with targets past the call site must shift too. The
+         * inlined body itself never jumps (fn_is_inlineable rejects that),
+         * and a target equal to the call site lands on the first body
+         * instruction - which is the same pc - so only targets > pc move. */
+        for (s32 q = 0; q < fn->n_code; q++) {
+            IrInstr *j = &fn->code[q];
+            if (j->op != OP_JMP && j->op != OP_JMPIF && j->op != OP_JMPIFNOT)
+                continue;
+            if ((s32)j->imm > pc) j->imm += total - 1;
+        }
         pc += total - 1;
     }
 }

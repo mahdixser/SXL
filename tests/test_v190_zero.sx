@@ -1,0 +1,14 @@
+# v1.9.0 negative test: divide-by-zero must still raise - on every path.
+# `make test` asserts that this file FAILS to run, both on the interpreter
+# and under --jit: the JIT'd DIV_I/FLOORDIV_I/MOD_I check for a zero divisor
+# and escape to the step helper, which raises exactly like the VM. If the
+# escape hatch ever breaks, the JIT would print inf/0 instead of raising.
+
+def boom_div(a: i64, b: i64) -> f64:
+    return a / b
+print(boom_div(1, 0))
+print("NOT REACHED")
+
+def boom_mod(a: i64, b: i64) -> i64:
+    return a % b
+print(boom_mod(5, 0))
