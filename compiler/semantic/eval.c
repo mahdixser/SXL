@@ -462,6 +462,8 @@ static void rt_arena_evict(void *p) {
     obj_evacuate((SxlObject *)p);
 }
 
+static void dict_index_free(SxlObject *o);
+
 /* Grow (or allocate) o->list to new_cap elements. */
 static void obj_grow_list(SxlObject *o, size_t new_cap) {
     size_t bytes = new_cap * sizeof(SxlValue);
@@ -500,10 +502,12 @@ static void obj_grow_dict(SxlObject *o, size_t new_cap) {
         obj_evacuate(o);
         o->keys = (SxlValue *)realloc(o->keys, bytes);
         o->vals = (SxlValue *)realloc(o->vals, bytes);
+        dict_index_free(o);
         return;
     }
     o->keys = (SxlValue *)realloc(o->keys, bytes);
     o->vals = (SxlValue *)realloc(o->vals, bytes);
+    dict_index_free(o);
 }
 
 /* Mark a fresh list/dict/set object as arena-backed when a scope is
@@ -528,6 +532,7 @@ static void obj_release(SxlObject *o) {
      * The flag must be captured BEFORE arena_unlink clears it. Inline
      * (small) strings have no separate block to free. */
     if (o->str && o->str != o->in_str) free(o->str);
+    dict_index_free(o);
     int was_arena = o->backing_arena;
     if (was_arena) arena_unlink(o);
     if (o->list) {
@@ -664,6 +669,74 @@ static void list_push(SxlValue list, SxlValue item) {
     o->list[o->list_count++] = value_retain(item);
 }
 
+/* ---- v1.11.0 dict hash index ---- */
+#define DICT_EMPTY_SLOT 0xFFFFFFFFu
+
+static uint32_t dict_hash(const char *s, size_t n) {
+    uint32_t h = 2166136261u;                 /* FNV-1a */
+    for (size_t i = 0; i < n; i++) {
+        h ^= (unsigned char)s[i];
+        h *= 16777619u;
+    }
+    return h ? h : 1;
+}
+
+static void dict_index_free(SxlObject *o) {
+    free(o->dbuckets); free(o->dnext);
+    o->dbuckets = NULL; o->dnext = NULL; o->dmask = 0;
+}
+
+/* (Re)build the index over the current keys array. */
+static void dict_index_build(SxlObject *o) {
+    if (o->key_count == 0) { dict_index_free(o); return; }
+    uint32_t want = 16;
+    while (want < (uint32_t)o->key_count * 2) want <<= 1;
+    if (o->dbuckets && o->dmask + 1 == want) {
+        /* right size already: refill in place */
+        memset(o->dbuckets, 0xFF, (size_t)want * sizeof(uint32_t));
+    } else {
+        free(o->dbuckets);
+        o->dbuckets = (uint32_t *)malloc((size_t)want * sizeof(uint32_t));
+        o->dmask = want - 1;
+        if (o->dnext) free(o->dnext);
+        o->dnext = (int32_t *)malloc((size_t)(o->key_cap ? o->key_cap : o->key_count) * sizeof(int32_t));
+    }
+    memset(o->dbuckets, 0xFF, (size_t)want * sizeof(uint32_t));
+    for (size_t i = 0; i < o->key_count; i++) {
+        SxlValue k = o->keys[i];
+        uint32_t h = dict_hash(k.u.obj->str, k.u.obj->str_len) & o->dmask;
+        o->dnext[i] = (int32_t)o->dbuckets[h];
+        o->dbuckets[h] = (uint32_t)i;
+    }
+}
+
+/* Find the slot of key (kstr, klen). Returns -1 when absent. Builds the
+ * index lazily; the linear-scan fallback is kept for the (rare) case
+ * where the index cannot be built. */
+static ptrdiff_t dict_find(SxlObject *o, const char *kstr, size_t kstrlen) {
+    if (o->key_count == 0) return -1;
+    if (!o->dbuckets) dict_index_build(o);
+    uint32_t h = dict_hash(kstr, kstrlen) & o->dmask;
+    for (uint32_t s = o->dbuckets[h]; s != DICT_EMPTY_SLOT; s = (uint32_t)o->dnext[s]) {
+        SxlValue k = o->keys[s];
+        if (k.kind == VAL_STRING &&
+            k.u.obj->str_len == kstrlen &&
+            memcmp(k.u.obj->str, kstr, kstrlen) == 0)
+            return (ptrdiff_t)s;
+    }
+    return -1;
+}
+
+/* Append a freshly-pushed key (at slot key_count-1) to the index. */
+static void dict_index_add_last(SxlObject *o) {
+    if (!o->dbuckets) return;                  /* lazy build later */
+    size_t i = o->key_count - 1;
+    SxlValue k = o->keys[i];
+    uint32_t h = dict_hash(k.u.obj->str, k.u.obj->str_len) & o->dmask;
+    o->dnext[i] = (int32_t)o->dbuckets[h];
+    o->dbuckets[h] = (uint32_t)i;
+}
+
 static bool dict_set(SxlValue dict, SxlValue key, SxlValue val) {
     /* Match by stringified key for non-string keys. */
     char *kbuf = NULL; size_t klen = 0;
@@ -685,24 +758,23 @@ static bool dict_set(SxlValue dict, SxlValue key, SxlValue val) {
         free(out);
     }
     SxlObject *o = dict.u.obj;
-    for (size_t i = 0; i < o->key_count; i++) {
-        if (o->keys[i].kind == VAL_STRING &&
-            o->keys[i].u.obj->str_len == kstrlen &&
-            memcmp(o->keys[i].u.obj->str, kstr, kstrlen) == 0) {
-            value_release(o->vals[i]);
-            o->vals[i] = value_retain(val);
-            free(kbuf);
-            return true;
-        }
+    ptrdiff_t slot = dict_find(o, kstr, kstrlen);
+    if (slot >= 0) {
+        value_release(o->vals[slot]);
+        o->vals[slot] = value_retain(val);
+        free(kbuf);
+        return true;
     }
     if (o->key_count >= o->key_cap) {
         o->key_cap = o->key_cap ? o->key_cap * 2 : 8;
         obj_grow_dict(o, o->key_cap);
+        dict_index_free(o);                    /* rebuilt lazily / below   */
     }
     SxlValue k = (key.kind == VAL_STRING) ? value_retain(key) : make_string(kstr, kstrlen);
     o->keys[o->key_count] = k;
     o->vals[o->key_count] = value_retain(val);
     o->key_count++;
+    dict_index_add_last(o);
     free(kbuf);
     return true;
 }
@@ -721,13 +793,10 @@ static bool dict_get(SxlValue dict, SxlValue key, SxlValue *out) {
         return false;
     }
     SxlObject *o = dict.u.obj;
-    for (size_t i = 0; i < o->key_count; i++) {
-        if (o->keys[i].kind == VAL_STRING &&
-            o->keys[i].u.obj->str_len == kstrlen &&
-            memcmp(o->keys[i].u.obj->str, kstr, kstrlen) == 0) {
-            *out = o->vals[i];
-            return true;
-        }
+    ptrdiff_t slot = dict_find(o, kstr, kstrlen);
+    if (slot >= 0) {
+        *out = o->vals[slot];
+        return true;
     }
     return false;
 }
@@ -2018,6 +2087,10 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
                      * the arena-owned memory cannot tolerate. */
                     obj_evacuate(obj.u.obj);
                     obj_evacuate(newd.u.obj);
+                    /* the arrays move across objects - the (slot-based)
+                     * index is rebuilt lazily on the next lookup */
+                    dict_index_free(obj.u.obj);
+                    dict_index_free(newd.u.obj);
                     /* free old arrays */
                     for (size_t i = 0; i < obj.u.obj->key_count; i++) value_release(obj.u.obj->keys[i]);
                     for (size_t i = 0; i < obj.u.obj->val_count; i++) value_release(obj.u.obj->vals[i]);

@@ -71,6 +71,16 @@ struct SxlObject {
     /* IR fast path (Phase 1): when this function's body lowered to typed
      * register IR, calls come through the VM instead of the tree-walker. */
     void *ir_func;
+    /* v1.11.0 dict hash index: chains over the insertion-ordered keys
+     * array so lookups are O(1) instead of a linear memcmp scan, while
+     * iteration order stays exactly insertion order. dbuckets is a
+     * pow2-sized table of chain heads (uint32 slot index or EMPTY_SLOT),
+     * dnext[i] is the next slot in bucket of key i. NULL when absent -
+     * rebuilt lazily on the next lookup, maintained incrementally on
+     * insert, dropped on growth/removal. */
+    uint32_t *dbuckets;
+    int32_t  *dnext;
+    uint32_t  dmask;
     /* v1.11.0 small-string optimisation: strings of up to 23 bytes live
      * inline in the object (str points at in_str) instead of a separate
      * heap block - short strings dominate dynamic workloads (string
