@@ -418,7 +418,13 @@ static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
         if (in->k == IR_RET_NONE) { result->kind = VAL_NONE; }
         else if (in->k == RK_F64) *result = box_f(f->rf[in->a]);
         else if (in->k == RK_I64) *result = box_i(f->ri[in->a]);
-        else *result = sxl_rt_retain(f->ro[in->a]);
+        /* OBJ return: ownership transfer (Phase 4 native refcounting).
+         * The frame's own reference becomes the result - the register is
+         * cleared to NONE so frame_free's release becomes a no-op. Saves
+         * one retain+release pair per object return; the refcount is
+         * unchanged, only its ownership moves from the frame to the
+         * caller. */
+        else { *result = f->ro[in->a]; f->ro[in->a].kind = VAL_NONE; }
         return SXL_VM_DONE;
 
     /* ---- globals ---- */

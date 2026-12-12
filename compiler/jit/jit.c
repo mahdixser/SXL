@@ -495,8 +495,14 @@ void sxl_jit_box_reg(SxlVmFrame *f, int dst, int src, int kind) {
     f->ro[dst] = b;
 }
 
+/* OBJ return: ownership transfer (Phase 4 native refcounting) - the
+ * frame's reference becomes the result; the register is cleared to NONE so
+ * the post-JIT teardown release becomes a no-op. One retain+release pair
+ * saved per object return. */
 SxlValue sxl_jit_ret_obj(SxlVmFrame *f, int src) {
-    return sxl_rt_retain(f->ro[src]);
+    SxlValue r = f->ro[src];
+    f->ro[src].kind = VAL_NONE;
+    return r;
 }
 
 /* CALL_USER lowered natively: the caller's loop runs native and the call
