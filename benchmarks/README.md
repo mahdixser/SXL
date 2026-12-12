@@ -6,13 +6,19 @@ Every claim in CHANGELOG/ROADMAP must have a row in results.csv.
 
 ## Baseline vs current (mean of 3 runs, this machine, gcc -O2 / python3)
 
-| benchmark  | C      | CPython | tree-walker (v1.5.0) | IR VM + opt (current) | VM vs walker | VM vs CPython |
-|----------- |-------:|--------:|---------------------:|----------------------:|-------------:|--------------:|
-| fib(35)    | 0.014s | 1.43s   | 8.34s                | 1.40s                 | 5.9x         | ~1.0x         |
-| loop_sum   | 0.141s | 26.2s   | 12.84s               | 4.75s                 | 2.7x         | 5.6x faster   |
-| matmul 512 | 0.117s | 28.6s   | 31.30s               | 12.65s                | 2.5x         | 2.2x faster   |
-| tokenize   | 0.008s | 0.232s  | 0.588s               | 0.21s                 | 2.8x         | ~1.1x faster  |
-| bintree    | 0.006s | 0.069s  | 0.201s               | 0.10s                 | 2.0x         | ~0.8x         |
+| benchmark  | C      | CPython | tree-walker (v1.5.0) | IR VM + opt (v1.10) | JIT default (v1.11) | v1.11 vs CPython |
+|----------- |-------:|--------:|---------------------:|--------------------:|--------------------:|-----------------:|
+| fib(35)    | 0.014s | 1.43s   | 8.34s                | 1.40s               | ~1.13s              | 1.3x faster      |
+| loop_sum   | 0.141s | 26.2s   | 12.84s               | 4.75s               | ~0.94s              | ~29x faster      |
+| matmul 512 | 0.117s | 28.6s   | 31.30s               | 12.65s              | ~7.1s               | ~3.8x faster     |
+| tokenize   | 0.008s | 0.232s  | 0.588s               | 0.21s               | ~0.10s              | ~2.2x faster     |
+| bintree    | 0.006s | 0.069s  | 0.201s               | 0.10s               | see results.csv     | -                |
+
+v1.11.0 notes: the default `sxl run` is the x86-64 JIT with fully-native
+container reads and dynamic-int arithmetic; dict lookups are O(1) and
+short strings are inline, so allocation-heavy workloads moved too (the
+100k-entry insert+lookup dict workload dropped from 90.3s to ~0.05s).
+`--no-jit` runs the flattened register VM.
 
 fib peak RSS: 925 MB (tree-walker) -> 12.6 MB (VM).
 

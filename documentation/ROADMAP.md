@@ -24,8 +24,11 @@ complete as of v1.10.0:
 - Phase 1: typed register IR + bytecode VM (`compiler/ir/`).
 - Phase 2: IR optimisation - constant folding/propagation, copy
   propagation, DCE, CSE, strength reduction, LICM, inlining (`--opt`).
-- Phase 3: x86-64 JIT (`compiler/jit/`, `--jit`), full-IR coverage with
-  a shared per-op step fallback; byte-identical output enforced in CI.
+- Phase 3: x86-64 JIT (`compiler/jit/`), full-IR coverage; since v1.11.0
+  the JIT is the DEFAULT backend (`--no-jit` opts out) with fully-native
+  typed list reads and dynamic int arithmetic, byte-identical output
+  enforced in CI. The remaining per-op step fallback covers the rare
+  dynamic shapes (dicts, strings, floats pow/mod, dynamic calls).
 - Phase 4: ownership/borrow checking with interprocedural contracts,
   arena-backed container storage, native ownership transfer at returns.
 

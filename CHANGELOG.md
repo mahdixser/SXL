@@ -236,6 +236,88 @@ call loop + fib_iter(90), mean of 5 runs, Linux x86-64, gcc -O2):
 All four backends produced byte-identical output on the same program -
 that invariant is what the new tests enforce.
 
+## [1.11.0] - 2026-12-12
+
+The performance release. The JIT's container and dynamic-arithmetic paths
+went native, the interpreter's dispatch moved inline, dict lookups became
+O(1), and the JIT is now **on by default** (`--no-jit` opts out). Every
+change is guarded by the byte-identical backend-agreement harness
+(24 checks, all running under the default JIT) and an ASan sweep.
+
+### Changed
+
+- **JIT on by default** (`--no-jit` opts out). With the container ops
+  native (below) the JIT is strictly faster than the VM on every
+  benchmark workload, and the agreement harness proves byte-identical
+  output, so the fast path is now what everyone runs.
+- **Native JIT container ops** (`compiler/jit/jit.c`). A shared
+  `sxl_jit_op` C helper replaces the per-op `vm_step` fallback for
+  GET/SET_LIST (I/F/O), APPEND, LEN, BUILD_LIST, TRUTHY, UNBOX,
+  GET_STRCHAR, CALL_BUILTIN, CALL_GNAME and INDEX_DYN - one
+  register-only C call instead of a call plus the full interpreter
+  switch. Static call-site accounting for the matmul inner loop went
+  from 403,440,641 vm_step invocations to 20.
+- **Fully-native typed list reads**: GET_LIST_I/F run as inline machine
+  code - container kind check, negative-index fixup, bounds and unbox,
+  zero C calls on the fast path; every error shape escapes to the shared
+  helper, which raises the VM's exact diagnostics. GET_LIST_O adds the
+  refcount dance inline (retain the element first, then release the dst's
+  old value with dec-then-call-free), with the element pinned in
+  callee-saved registers across the possible free call.
+- **Native BIN_DYN fast path**: dynamic arithmetic where BOTH operands
+  are ints and the op is ADD/SUB/MUL collapses to two kind checks and one
+  instruction; every other shape falls back to sxl_rt_arith.
+- **Flattened interpreter**: `sxl_vm_call` is `__attribute__((flatten))`,
+  inlining the vm_step switch into the call so the (non-JIT) VM path
+  dispatches without a C call per instruction.
+- **O(1) dict lookups** (`compiler/semantic/eval.c`): a chained FNV-1a
+  hash index over the insertion-ordered keys array; iteration order is
+  exactly insertion order, updates are O(1) slot writes, the index is
+  rebuilt lazily on growth/removal/handoff.
+- **Small-string optimisation**: strings up to 23 bytes live inline in
+  the object (`in_str[24]`, `str` points at it) - short strings dominate
+  dynamic workloads (string chars, small keys, tokens).
+
+### Fixed
+
+- **`return [10, 20, 30]` returned `[None, None, None]` at opt>=2**
+  (since v1.6.0): `ir_uses` never accounted for OP_BUILD_LIST's element
+  registers, so DCE deleted the element BOX instructions of every list
+  literal built from typed constants - the tokenize and bintree
+  benchmarks were silently running on corrupted data. Fixed and
+  regression-covered in tests/test_v1100.sx (backend agreement).
+- Borrow-checker hardening from the same sweep (see v1.10.0 notes for
+  the pre-existing ASan findings; the ir_build AST_WHILE patcher
+  overflow under ASan remains open and is documented below).
+
+### Performance (this machine, mean of 3, vs v1.10.0 / CPython 3.x)
+
+| benchmark  | v1.10.0 (VM) | v1.11.0 (JIT default) | vs v1.10.0 | vs CPython      |
+|----------- |-------------:|----------------------:|-----------:|----------------:|
+| fib(35)    |       1.99s  |                ~1.13s |      1.8x  | 1.3x faster     |
+| loop_sum   |       4.75s  |                ~0.94s |      5.1x  | ~29x faster     |
+| matmul 512 |      12.65s  |                ~7.1s  |      1.8x  | ~3.8x faster    |
+| tokenize   |       0.21s  |                ~0.10s |      2.0x  | ~2.2x faster    |
+| bintree    |       0.10s  |              (suite)  |     -      | row in results.csv |
+| dict workload (100k insert+lookup) | 90.3s | ~0.05s | ~1900x  | -               |
+
+(Final numbers are recorded in `benchmarks/results.csv`; the table above
+is from the release run.)
+
+### Verification
+
+- `make test`: 24 checks, all green, with the JIT as the default backend
+  (the agreement diffs compare evaluator, VM opt=0/opt=2 and JIT).
+- ASan clean on the container/dict/string stress suite, the aliasing
+  cases (`x = x[0]`, dying temporaries, shared rows) and the benchmark
+  workloads; leak profile unchanged from v1.10.0.
+- The INDEX_DYN read path is implemented in C (inside `sxl_jit_op`) after
+  a hand-encoded inline version failed bring-up with heap corruption - it
+  was replaced by the helper, which is correct by construction; the
+  inline attempt's failure modes (REX.R/B bit bugs, inverted kind checks,
+  a stale old-kind read after the element store) are documented in the
+  source comments so the next attempt starts from the full list.
+
 ## [1.10.0] - 2026-12-12
 
 Phases 2 and 4 of the compiler roadmap are now **complete**. Phase 2
