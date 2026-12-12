@@ -236,6 +236,105 @@ call loop + fib_iter(90), mean of 5 runs, Linux x86-64, gcc -O2):
 All four backends produced byte-identical output on the same program -
 that invariant is what the new tests enforce.
 
+## [1.13.0] - 2026-12-12
+
+### Phase B — the AOT coverage gap closed for the common language
+
+`sxl build` now compiles the constructs that previously forced a
+compile-time rejection, with semantics proven byte-identical to the
+tree-walking evaluator on every affected test and benchmark:
+
+- **Module-level globals**: module-statement assignments lower to
+  OP_SET_GLOBAL and reads to OP_GET_GLOBAL (exact evaluator semantics -
+  in-function assignment still creates a new local, so nothing diverges).
+  A module-global name set is collected by the program scan; references
+  to anything outside it keep bailing (closure captures must never
+  silently compile to a wrong global read).
+- **Attribute access**: OP_GET_ATTR / OP_SET_ATTR (instances, classes,
+  modules, dict attribute-style access) and OP_CALL_METHOD for
+  `recv.name(args)` - instance callables route through the same dynamic
+  call machinery as the evaluator, core-type builtin methods (str
+  split/join/upper/lower/strip/replace/find/contains/startswith/endswith,
+  list len/pop/extend/index/count/contains/reverse, dict keys/values/get)
+  dispatch through sxl_rt_core_method, a value-args twin of the
+  evaluator's inline branches.
+- **List/tuple/string iteration**: `for v in xs:` lowers to
+  OP_LEN + OP_INDEX_DYN (dict/set iteration still rejects rather than
+  diverge).
+
+Every new op is implemented in vm_step (exact interpreter semantics) and
+the JIT's compile_instr default routes it through sxl_jit_step, so run
+and AOT share one implementation by construction.
+
+### Fixed — three real bugs the new coverage + sweeps exposed
+
+- **DCE dropped list-literal elements past the fourth** (latent since
+  the v1.9.0 use[4] fix): ir_uses marks only 4 slots, so a 20-element
+  literal lost elements 4.. to dead-code elimination under opt>=2.
+  pass_dce now marks the full BUILD_LIST window.
+- **Liveness for OP_CALL_METHOD**: its imm packs (name_idx<<20|argbase);
+  reading it raw marked a register far beyond the frame and DCE deleted
+  the argument setup ("split separator must be string"). Decoded now.
+- **Saved-R15 clobber on user calls** (latent since v1.12.0): the
+  call_user stack-arg write at [rsp+8] overlapped the last pushed
+  register slot under the 6-push prologue, corrupting the caller's r15
+  and with it sxl_vm_call's locals. The arg window is now 16 bytes with
+  8 bytes of alignment padding (sub/add rsp,24; rsp%%16==0 at the call).
+- LICM/CSE purity: OP_GET_ATTR/OP_SET_ATTR added to op_impure - attribute
+  ops are never hoisted out of loops or merged across.
+
+### Phase D — tiering built, measured, honestly reverted
+
+A tiered execution mode (interpret first, promote to native after
+SXL_JIT_HOT_CALLS=48 calls or loop back-edges at weight 8) was fully
+implemented and verified, then **reverted**: without on-stack replacement
+a once-called function with a hot loop (sum(n): 50M iterations inside one
+call) stays interpreted for the whole loop - 6.4x on benchmarks/loop_sum.
+The ~10ms startup win on script-shaped workloads does not justify that.
+The plumbing (fn->hot_calls, back-edge counting in vm_step) remains;
+on-stack replacement is the follow-up that would make tiering safe.
+Startup latency work continues under the same constraint.
+
+### Phase C — codegen
+
+- **Peephole**: constants fitting a sign-extended int32 take the 7-byte
+  MOV r/m64,imm32 form instead of the 10-byte movabs (LDC_I-heavy code
+  shrinks ~30%%); same-register MOVs are eliminated.
+- **Encoding unit tests** (tests/encoding_test.c): exact byte assertions
+  against hand-verified references for every encoding added by the
+  backend work - C7/0 forms, the frame SIB+disp32 loads, mov_rr
+  elimination (objdump-decoded REX bytes).
+- Register allocation, instruction scheduling and SIMD auto-vectorization
+  remain open (the codegen keeps the IR's register files with fixed
+  scratch registers); recorded below.
+
+### Verification
+
+- `make test`: 36 checks including the encoding tests.
+- Every test file and benchmark the AOT backend compiles (now 9 of 14
+  sources; tokenize newly covered) runs byte-identical to the evaluator.
+- ASan/UBSan clean on all 9 AOT binaries and the --jit run path.
+- Debug aids kept and documented: SXL_SKIP_PASS, SXL_OPT_TRACE,
+  SXL_NO_OPT, SXL_AOT_VERBOSE, SXL_AOT_CODEDump, SXL_AOT_IRDump.
+
+### Benchmarks (mean of 3; parity with v1.12.0, AOT coverage extended)
+
+| benchmark  | run    | AOT    | note                                  |
+|----------- |-------:|-------:|---------------------------------------|
+| fib(35)    | ~1.7s  | ~1.7s  | machine band; run == AOT              |
+| loop_sum   | 0.730s | 0.722s | parity                                |
+| matmul 512 | 7.02s  | 7.05s  | parity                                |
+| tokenize   | 0.111s | 0.112s | NEW: AOT now compiles it (was reject) |
+| bintree    | 0.088s | 0.088s | parity                                |
+
+### Open (next release)
+
+- C1/C2/C4/C5: register allocation, scheduling, codegen-boundary
+  inlining, SIMD auto-vectorization.
+- D: on-stack replacement (makes tiering safe), JIT disk cache.
+- AOT rejects remain: closures, classes, borrow/move expressions,
+  dict/set iteration.
+
 ## [1.12.0] - 2026-12-12
 
 ### Phase A — one native codegen core; the C transpilation path is gone

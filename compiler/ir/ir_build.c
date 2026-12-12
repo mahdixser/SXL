@@ -65,6 +65,11 @@ typedef struct {
     bool have_types;
     /* memoized literal registers (hoisted out of loops for free) */
     struct { s64 v; s32 r; } *ic; s32 n_ic, cap_ic;
+    /* v1.13.0 Phase B: top-level lowering. The tree-walking evaluator runs
+     * module statements with locals == globals, so assignments made at the
+     * top level must land in the globals scope for functions (and other
+     * backends) to see them; __top__ sets this flag. */
+    bool is_top;
 } Builder;
 
 
@@ -245,10 +250,18 @@ static void pin_local(Builder *b, const char *name, IrRegKind k, s8 elem) {
     else if (s->elem >= 0 && s->elem != elem) s->elem = -1;
     else if (s->elem < 0) s->elem = elem;
 }
+/* v1.13.0 Phase B: does this for-loop iterate range(...)? */
+static bool for_is_range(AstNode *s) {
+    AstNode *iter = s->u.for_stmt.iterable;
+    return iter->kind == AST_CALL && iter->u.call.callee->kind == AST_NAME &&
+           strcmp(iter->u.call.callee->u.name.name, "range") == 0;
+}
+
 static void collect_stmt(Builder *b, AstNode *s) {
     if (!s || b->failed) return;
     switch (s->kind) {
         case AST_ASSIGN: {
+            if (b->is_top) break;   /* top-level names are globals, not slots */
             if (s->u.assign.target->kind != AST_NAME) break;
             IrRegKind k; s8 el = -1;
             if (s->u.assign.annotation) {
@@ -259,12 +272,14 @@ static void collect_stmt(Builder *b, AstNode *s) {
             pin_local(b, s->u.assign.target->u.name.name, k, el);
             break; }
         case AST_AUGASSIGN:
+            if (b->is_top) break;
             if (s->u.augassign.target->kind == AST_NAME)
                 pin_local(b, s->u.augassign.target->u.name.name, infer_expr(b, s->u.augassign.value, NULL), -1);
             break;
         case AST_FOR:
             if (s->u.for_stmt.target->kind == AST_NAME)
-                pin_local(b, s->u.for_stmt.target->u.name.name, RK_I64, -1);
+                pin_local(b, s->u.for_stmt.target->u.name.name,
+                          for_is_range(s) ? RK_I64 : RK_OBJ, -1);
             collect_block(b, s->u.for_stmt.body);
             break;
         case AST_WHILE:
@@ -357,7 +372,18 @@ static V emit_expr(Builder *b, AstNode *e) {
             return out; }
         case AST_NAME: {
             Slot *s = slot_of(b, e->u.name.name);
-            if (!s) { BAIL(b, "reference to non-local name in expression"); return (V){ RK_OBJ, 0 }; }
+            if (!s) {
+                /* v1.13.0 Phase B: a MODULE-level binding -> OP_GET_GLOBAL
+                 * (exact VM semantics, lowered through the shared JIT
+                 * helper path). Anything else is a closure capture and
+                 * keeps bailing - silently wrong output is never an
+                 * option. */
+                if (!sxl_ir_name_is_global(e->u.name.name)) { BAIL(b, "reference to non-local name in expression"); return (V){ RK_OBJ, 0 }; }
+                s32 ni = intern_name(b, e->u.name.name);
+                V out = tempv(b, RK_OBJ);
+                emit(b, OP_GET_GLOBAL, RK_OBJ, out.r, ni, 0, 0, 0, e->loc.line);
+                return out;
+            }
             return (V){ s->k, s->idx };
         }
         case AST_BINOP: {
@@ -525,6 +551,15 @@ static V emit_expr(Builder *b, AstNode *e) {
               emit(b, OP_INDEX_DYN, RK_OBJ, o.r, obj.r, io, 0, 0, e->loc.line);
               return o; }
             }
+        case AST_ATTR: {
+            /* v1.13.0 Phase B: attribute read - exact evaluator semantics */
+            V recv = emit_expr(b, e->u.attr.obj);
+            if (recv.k != RK_OBJ) { BAIL(b, "attribute receiver is not an object"); return (V){ RK_OBJ, 0 }; }
+            s32 mi = intern_name(b, e->u.attr.attr);
+            V out = tempv(b, RK_OBJ);
+            emit(b, OP_GET_ATTR, RK_OBJ, out.r, recv.r, mi, 0, 0, e->loc.line);
+            return out;
+        }
         default:
             BAIL(b, "unsupported expression kind");
             return (V){ RK_OBJ, 0 };
@@ -622,9 +657,11 @@ static V emit_call(Builder *b, AstNode *e) {
     }
 
     if (callee->kind == AST_ATTR) {
-        /* list.append(v) is the one method the IR supports natively; every
-         * other attribute call bails the function to the interpreter so
-         * semantics can never drift. */
+        /* list.append(v) keeps its dedicated fast path; every other
+         * attribute call lowers to GET_ATTR + CALL_DYN, which route
+         * through the exact dynamic-call machinery the evaluator uses
+         * (sxl_rt_call_value handles bound methods, self prepending,
+         * classes and builtins identically). */
         if (strcmp(callee->u.attr.attr, "append") == 0 && e->u.call.arg_count == 1) {
             V recv = emit_expr(b, callee->u.attr.obj);
             if (recv.k != RK_OBJ) { BAIL(b, "append receiver is not an object"); return (V){ RK_OBJ, 0 }; }
@@ -638,8 +675,31 @@ static V emit_call(Builder *b, AstNode *e) {
             emit(b, OP_LDC_OBJ, RK_OBJ, out.r, c, 0, 0, 0, line);
             return out;
         }
-        BAIL(b, "attribute call other than list.append");
-        return (V){ RK_OBJ, 0 };
+        V recv = emit_expr(b, callee->u.attr.obj);
+        if (recv.k != RK_OBJ) { BAIL(b, "attribute call receiver is not an object"); return (V){ RK_OBJ, 0 }; }
+        s32 mi = intern_name(b, callee->u.attr.attr);
+        /* reserve the consecutive objreg window FIRST so argument
+         * evaluation (which bumps the temp counters) can never collide
+         * with the call's argbase region */
+        s32 argc = (s32)e->u.call.arg_count;
+        if (argc > 32) { BAIL(b, "too many call arguments"); return (V){ RK_OBJ, 0 }; }
+        s32 argbase = b->n_o;
+        b->n_o += argc;
+        for (s32 i = 0; i < argc; i++) {
+            V av = emit_expr(b, e->u.call.args[i]);
+            s32 vo = av.r;
+            if (av.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)av.k, t, av.r, 0, 0, 0, line); vo = t; }
+            if (vo != argbase + i) {
+                V srcv = { RK_OBJ, vo }, dstv = { RK_OBJ, argbase + i };
+                emit(b, OP_MOV, RK_OBJ, dstv.r, srcv.r, 0, 0, 0, line);
+            }
+        }
+        /* OP_CALL_METHOD: exact evaluator dispatch (instance callables via
+         * sxl_rt_call_value, core-type builtins via sxl_rt_core_method) */
+        s64 packed = ((s64)mi << 20) | (s64)argbase;
+        V out = tempv(b, RK_OBJ);
+        emit(b, OP_CALL_METHOD, RK_OBJ, out.r, recv.r, argc, packed, 0, line);
+        return out;
     }
 
     BAIL(b, "unsupported call form");
@@ -652,9 +712,32 @@ static void emit_block_stmts(Builder *b, AstBlock *blk);
 static void emit_assign_to(Builder *b, AstNode *target, V val, int line) {
     if (target->kind == AST_NAME) {
         Slot *s = slot_of(b, target->u.name.name);
-        if (!s) { BAIL(b, "assignment to unknown local"); return; }
+        if (!s) {
+            /* v1.13.0 Phase B: only module-level statements bind globals.
+             * Inside a function the evaluator creates a NEW local on
+             * assignment to an unbound name; we cannot add named slots
+             * after register assignment, so that shape keeps bailing
+             * rather than silently diverging. */
+            if (!b->is_top || !sxl_ir_name_is_global(target->u.name.name)) { BAIL(b, "assignment to unknown local"); return; }
+            s32 ni = intern_name(b, target->u.name.name);
+            s32 vo = val.r;
+            if (val.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)val.k, t, val.r, 0, 0, 0, line); vo = t; }
+            /* OP_SET_GLOBAL: a = value register, b = name index */
+            emit(b, OP_SET_GLOBAL, RK_OBJ, vo, ni, 0, 0, 0, line);
+            return;
+        }
         V dst = { s->k, s->idx };
         emit_copy(b, dst, val, line);
+        return;
+    }
+    if (target->kind == AST_ATTR) {
+        /* v1.13.0 Phase B: obj.attr = v - instances only, like the evaluator */
+        V obj = emit_expr(b, target->u.attr.obj);
+        if (obj.k != RK_OBJ) { BAIL(b, "attribute assignment receiver is not an object"); return; }
+        s32 mi = intern_name(b, target->u.attr.attr);
+        s32 vo = val.r;
+        if (val.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)val.k, t, val.r, 0, 0, 0, line); vo = t; }
+        emit(b, OP_SET_ATTR, RK_OBJ, obj.r, mi, vo, 0, 0, line);
         return;
     }
     if (target->kind == AST_INDEX && !target->u.index.is_slice) {
@@ -719,7 +802,22 @@ static void emit_stmt(Builder *b, AstNode *s) {
             AstNode *tgt = s->u.augassign.target;
             if (tgt->kind == AST_NAME) {
                 Slot *sl = slot_of(b, tgt->u.name.name);
-                if (!sl) { BAIL(b, "compound assign to unknown local"); return; }
+                if (!sl) {
+                    /* v1.13.0 Phase B: x += v on a module-level binding,
+                     * module statements only (see emit_assign_to). */
+                    if (!b->is_top || !sxl_ir_name_is_global(tgt->u.name.name)) { BAIL(b, "compound assign to unknown local"); return; }
+                    s32 ni = intern_name(b, tgt->u.name.name);
+                    V gv = tempv(b, RK_OBJ);
+                    emit(b, OP_GET_GLOBAL, RK_OBJ, gv.r, ni, 0, 0, 0, s->loc.line);
+                    V rhs = emit_expr(b, s->u.augassign.value);
+                    s32 ro = rhs.r;
+                    if (rhs.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)rhs.k, t, rhs.r, 0, 0, 0, s->loc.line); ro = t; }
+                    V out = tempv(b, RK_OBJ);
+                    emit(b, OP_BIN_DYN, RK_OBJ, out.r, gv.r, ro, op, 0, s->loc.line);
+                    /* OP_SET_GLOBAL: a = value register, b = name index */
+                    emit(b, OP_SET_GLOBAL, RK_OBJ, out.r, ni, 0, 0, 0, s->loc.line);
+                    return;
+                }
                 V cur = { sl->k, sl->idx };
                 V rhs = emit_expr(b, s->u.augassign.value);
                 if (cur.k == RK_OBJ || rhs.k == RK_OBJ) {
@@ -791,6 +889,42 @@ static void emit_stmt(Builder *b, AstNode *s) {
         case AST_FOR: {
             /* for i in range(a, b[, step]) over typed i64 slots */
             AstNode *iter = s->u.for_stmt.iterable;
+            if (!for_is_range(s) && s->u.for_stmt.target->kind == AST_NAME && !s->u.for_stmt.else_branch) {
+                /* v1.13.0 Phase B: for v in <list/tuple/string> - lowered
+                 * with OP_LEN + OP_INDEX_DYN, which carry the exact
+                 * element-access semantics of the evaluator's iterator
+                 * for those three kinds (dict/set iteration keeps
+                 * bailing rather than silently diverging). */
+                Slot *ti = slot_of(b, s->u.for_stmt.target->u.name.name);
+                if (!ti || ti->k != RK_OBJ) { BAIL(b, "for target is not an object local"); return; }
+                V src = emit_expr(b, iter);
+                if (src.k != RK_OBJ) { BAIL(b, "for-in source is not an object"); return; }
+                s32 lenr = tempv(b, RK_I64).r;
+                emit(b, OP_LEN, RK_I64, lenr, src.r, 0, 0, 0, s->loc.line);
+                s32 idxr = tempv(b, RK_I64).r;
+                emit(b, OP_LDC_I, RK_I64, idxr, 0, 0, 0, 0, s->loc.line);
+                s32 cond_pc = fn_code(b)->n_code;
+                s32 cmp = tempv(b, RK_I64).r;
+                emit(b, OP_LT_I, RK_I64, cmp, idxr, lenr, 0, 0, s->loc.line);
+                s32 jend = emit(b, OP_JMPIFNOT, RK_I64, cmp, 0, 0, 0, 0, s->loc.line);
+                push_loop(b);
+                s32 ib = tempv(b, RK_OBJ).r;
+                emit(b, OP_BOX, RK_I64, ib, idxr, 0, 0, 0, s->loc.line);
+                s32 el = tempv(b, RK_OBJ).r;
+                emit(b, OP_INDEX_DYN, RK_OBJ, el, src.r, ib, 0, 0, s->loc.line);
+                V tdst = { RK_OBJ, ti->idx }, tsrc = { RK_OBJ, el };
+                emit_copy(b, tdst, tsrc, s->loc.line);
+                emit_block_stmts(b, s->u.for_stmt.body);
+                s32 incr = fn_code(b)->n_code;      /* continue lands here */
+                s32 one = tempv(b, RK_I64).r;
+                emit(b, OP_LDC_I, RK_I64, one, 0, 0, 1, 0, s->loc.line);
+                emit(b, OP_ADD_I, RK_I64, idxr, idxr, one, 0, 0, s->loc.line);
+                emit(b, OP_JMP, RK_I64, 0, 0, 0, cond_pc, 0, s->loc.line);
+                s32 end_pc = fn_code(b)->n_code;
+                fn_code(b)->code[jend].imm = end_pc;
+                pop_loop(b, end_pc, incr);
+                break;
+            }
             if (iter->kind != AST_CALL || iter->u.call.callee->kind != AST_NAME ||
                 strcmp(iter->u.call.callee->u.name.name, "range") != 0 ||
                 s->u.for_stmt.else_branch || s->u.for_stmt.target->kind != AST_NAME ||
@@ -860,9 +994,57 @@ static void emit_block_stmts(Builder *b, AstBlock *blk) {
 }
 
 /* ---- entry ---- */
+/* v1.13.0 Phase B: names bound at MODULE level. The evaluator runs
+ * module statements with locals == globals, so these names (and only
+ * these) are safe to lower to OP_GET_GLOBAL / OP_SET_GLOBAL; a function
+ * referencing anything else is a closure capture and must keep bailing -
+ * silently wrong output is worse than an honest rejection. */
+static char **g_mod_globals; static int g_mod_gn, g_mod_gcap;
+static void mod_global_add(const char *name) {
+    for (int i = 0; i < g_mod_gn; i++) if (strcmp(g_mod_globals[i], name) == 0) return;
+    if (g_mod_gn >= g_mod_gcap) { g_mod_gcap = g_mod_gcap ? g_mod_gcap * 2 : 32; g_mod_globals = realloc(g_mod_globals, (size_t)g_mod_gcap * sizeof(char *)); }
+    g_mod_globals[g_mod_gn++] = strdup(name);
+}
+bool sxl_ir_name_is_global(const char *name) {
+    for (int i = 0; i < g_mod_gn; i++) if (strcmp(g_mod_globals[i], name) == 0) return true;
+    return false;
+}
+static void scan_globals_block(AstBlock *blk);
+
+static void scan_globals_stmt(AstNode *s) {
+    if (!s) return;
+    switch (s->kind) {
+        case AST_ASSIGN:
+            if (s->u.assign.target->kind == AST_NAME) mod_global_add(s->u.assign.target->u.name.name);
+            break;
+        case AST_AUGASSIGN:
+            if (s->u.augassign.target->kind == AST_NAME) mod_global_add(s->u.augassign.target->u.name.name);
+            break;
+        case AST_FOR:
+            if (s->u.for_stmt.target->kind == AST_NAME) mod_global_add(s->u.for_stmt.target->u.name.name);
+            scan_globals_block(s->u.for_stmt.body);
+            break;
+        case AST_WHILE:
+            scan_globals_block(s->u.while_stmt.body);
+            break;
+        case AST_IF: {
+            for (size_t i = 0; i < s->u.if_stmt.clause_count; i++)
+                scan_globals_block((AstBlock *)s->u.if_stmt.clauses[i]->u.ternary.then_branch);
+            scan_globals_block(s->u.if_stmt.else_branch);
+            break; }
+        default: break;
+    }
+}
+static void scan_globals_block(AstBlock *blk) {
+    if (!blk) return;
+    for (size_t i = 0; i < blk->count; i++) scan_globals_stmt(blk->items[i]);
+}
+
 void sxl_ir_program_scan(AstBlock *prog) {
     g_retn = 0;
+    g_mod_gn = 0;
     if (!prog) return;
+    scan_globals_block(prog);   /* module-level bindings (funcs skipped) */
     for (size_t i = 0; i < prog->count; i++) {
         AstNode *s = prog->items[i];
         if (s->kind != AST_FUNC) continue;
@@ -948,7 +1130,7 @@ IrFunc *sxl_ir_build_func(AstNode *func_node) {
         b.fn->const_i_regs[i] = b.ic[i].r;
     }
     sxl_type_arena_free(&b.types);
-    sxl_ir_opt(b.fn);
+    if (!getenv("SXL_NO_OPT")) sxl_ir_opt(b.fn);
     sxl_vm_registry_add(b.fn);
     return b.fn;
 
@@ -997,6 +1179,7 @@ IrFunc *sxl_ir_build_top(AstBlock *prog) {
 
     Builder b; memset(&b, 0, sizeof(b));
     b.fname = "__top__";
+    b.is_top = true;
     b.fn = calloc(1, sizeof(IrFunc));
     b.fn->name = strdup("__top__");
     b.ret_kind = RK_OBJ;
@@ -1049,7 +1232,7 @@ IrFunc *sxl_ir_build_top(AstBlock *prog) {
         b.fn->const_i_regs[i] = b.ic[i].r;
     }
     sxl_type_arena_free(&b.types);
-    sxl_ir_opt(b.fn);
+    if (!getenv("SXL_NO_OPT")) sxl_ir_opt(b.fn);
     sxl_vm_registry_add(b.fn);
     return b.fn;
 }

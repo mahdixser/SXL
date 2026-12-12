@@ -64,7 +64,17 @@ void sxl_vm_registry_add(IrFunc *fn) {
     /* Phase 3 (v1.8.0): JIT-compile the function if the user opted in with
      * --jit. Since v1.9.0 the JIT handles the full IR - ops it does not
      * lower natively become per-op calls into sxl_jit_step - so only
-     * internal size limits make a function fall back entirely. */
+     * internal size limits make a function fall back entirely.
+     *
+     * v1.13.0 Phase D note: a tiered variant (interpret first, promote
+     * after N calls / N loop back-edges) was built and verified here, then
+     * REVERTED: without on-stack replacement a once-called function with a
+     * hot loop (sum(n): 50M iterations inside one call) stays interpreted
+     * for the whole loop - 6.4x slower on benchmarks/loop_sum. The ~10ms
+     * startup win on script-shaped workloads does not justify that.
+     * On-stack replacement is recorded as the follow-up that would make
+     * tiering safe; fn->hot_calls and the back-edge counter below are the
+     * plumbing it will need. */
     if (sxl_jit_enabled) {
         if (!g_jit_ctx) g_jit_ctx = sxl_jit_ctx_new();
         sxl_jit_compile(g_jit_ctx, fn);
@@ -343,9 +353,26 @@ static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
         f->ri[in->a] = r; return pc + 1; }
 
     /* ---- control flow ---- */
-    case OP_JMP:      return (int)in->imm;
-    case OP_JMPIF:    return f->ri[in->a] ? (int)in->imm : pc + 1;
-    case OP_JMPIFNOT: return f->ri[in->a] ? pc + 1 : (int)in->imm;
+    /* v1.13.0 Phase D: backward jumps are loop back-edges. A function
+     * whose LOOP is hot must promote even if it is called only once
+     * (sum(n) runs 50M iterations inside one call), so each back-edge
+     * adds SXL_JIT_BACKEDGE_WEIGHT to the same hot counter the promotion
+     * threshold reads - with weight 8, six iterations cross 48. */
+    case OP_JMP:
+        if (in->imm <= pc) fn->hot_calls += SXL_JIT_BACKEDGE_WEIGHT;
+        return (int)in->imm;
+    case OP_JMPIF:
+        if (f->ri[in->a]) {
+            if (in->imm <= pc) fn->hot_calls += SXL_JIT_BACKEDGE_WEIGHT;
+            return (int)in->imm;
+        }
+        return pc + 1;
+    case OP_JMPIFNOT:
+        if (!f->ri[in->a]) {
+            if (in->imm <= pc) fn->hot_calls += SXL_JIT_BACKEDGE_WEIGHT;
+            return (int)in->imm;
+        }
+        return pc + 1;
 
     /* ---- dynamic arithmetic ---- */
     case OP_BIN_DYN: {
@@ -451,6 +478,32 @@ static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
     case OP_SET_GLOBAL:
         sxl_rt_global_set(globals, fn->names[in->b], f->ro[in->a]);
         return pc + 1;
+
+    /* ---- v1.13.0 Phase B: attributes (exact evaluator semantics; the
+     * logic lives in eval.c where the object/scope internals are visible) ---- */
+    case OP_GET_ATTR: {
+        SxlValue out;
+        if (!sxl_rt_attr_get(f->ro[in->b], fn->names[in->c], &out)) {
+            sxl_rt_error(loc, "Object has no attribute '%s'", fn->names[in->c]);
+            *ok = false; return -1;
+        }
+        frame_set_obj(f, in->a, out);
+        return pc + 1; }
+    case OP_SET_ATTR: {
+        if (!sxl_rt_attr_set(f->ro[in->a], fn->names[in->b], f->ro[in->c])) {
+            sxl_rt_error(loc, "Attribute assignment on non-instance");
+            *ok = false; return -1;
+        }
+        return pc + 1; }
+    case OP_CALL_METHOD: {
+        /* v1.13.0 Phase B: recv.name(args) - imm packs (name_idx << 20) | argbase */
+        const char *m = fn->names[in->imm >> 20];
+        int argbase = (int)(in->imm & 0xFFFFF);
+        int cnt = in->c;
+        SxlValue r = sxl_rt_method_call(f->ro[in->b], m, &f->ro[argbase], cnt, globals, loc, ok);
+        if (!*ok) return -1;
+        frame_set_obj(f, in->a, r);
+        return pc + 1; }
 
     /* ---- typed list access ---- */
     case OP_GET_LIST_I: case OP_GET_LIST_F: case OP_GET_LIST_O: {
@@ -611,6 +664,9 @@ SxlValue sxl_vm_call(IrFunc *fn, SxlValue *args, int n_args,
          * op the JIT lowers natively mirrors the interpreter's
          * retain/release exactly (via sxl_jit_* helpers), so teardown is
          * the same as the interpreter's: release params, then the rest. */
+        if (getenv("SXL_TD") && (!fn->param_kinds || fn->n_params < 0 || fn->n_params > 64))
+            fprintf(stderr, "[td-bad] fn=%p name=%s n_params=%d pk=%p\n",
+                    (void*)fn, fn->name ? fn->name : "?", fn->n_params, (void*)fn->param_kinds);
         for (s32 p = 0; p < fn->n_params; p++)
             if (fn->param_kinds[p] == RK_OBJ) sxl_rt_release(f.ro[p]);
         for (s32 i = fn->n_params; i < fn->n_obj; i++) sxl_rt_release(f.ro[i]);

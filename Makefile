@@ -120,20 +120,26 @@ test: $(BIN) $(BINRT)
 	# can compile; files using constructs the IR cannot express (closures,
 	# classes, borrow/move semantics, list iteration) are rejected at
 	# COMPILE TIME with a diagnostic - never silently wrong.
-	@for t in tests/test_v180.sx tests/test_v190.sx tests/test_v190_zero.sx; do \
+	@for t in tests/test_v180.sx tests/test_v190.sx tests/test_v190_zero.sx tests/test_v1100.sx; do \
 	  ./$(BIN) run --no-vm $$t > /tmp/sxl_aot_ref.out; \
 	  ./$(BIN) build -o /tmp/sxl_aot.bin $$t || exit 1; \
 	  /tmp/sxl_aot.bin > /tmp/sxl_aot.out; \
 	  diff -q /tmp/sxl_aot_ref.out /tmp/sxl_aot.out || exit 1; \
 	  echo "[PASS] AOT native output byte-identical on $$t"; \
 	done
-	@for t in tests/test_basic.sx tests/test_v120.sx tests/test_v1100.sx tests/test_v1100_borrow.sx tests/test_v1100_borrow_contract_err.sx tests/test_v1100_borrow_elem_err.sx; do \
+	@for t in tests/test_basic.sx tests/test_v120.sx tests/test_v1100_borrow.sx tests/test_v1100_borrow_contract_err.sx tests/test_v1100_borrow_elem_err.sx; do \
 	  if ./$(BIN) build -o /tmp/sxl_aot_rej.bin $$t 2>/tmp/sxl_aot_rej.err; then \
 	    echo "FAIL: $$t should have been rejected by the AOT compiler"; exit 1; \
 	  fi; \
 	  grep -q "cannot be compiled to native code" /tmp/sxl_aot_rej.err || exit 1; \
 	  echo "[PASS] AOT cleanly rejects $$t (compile-time diagnostic, no fallback)"; \
 	done
+	# v1.13.0: disassembly-level encoding tests (C7/0 imm32 form, frame
+	# SIB+disp32 loads, mov_rr elimination) - exact byte assertions
+	$(CC) $(CFLAGS) -w -o /tmp/sxl_enc_test tests/encoding_test.c \
+	    compiler/semantic/eval.c compiler/ir/vm.c compiler/ir/ir_build.c \
+	    compiler/ir/opt.c compiler/semantic/type.c compiler/core/sxl_arena.c $(LDLIBS)
+	/tmp/sxl_enc_test | tail -1
 	# payload structure check: trailer magic, image magic, reloc sanity
 	./$(BIN) build -o /tmp/sxl_aot.bin tests/test_v190.sx && \
 	python3 -c "import struct; d=open('/tmp/sxl_aot.bin','rb').read(); m,t,pl,_=struct.unpack_from('<IIII',d,len(d)-16); assert m==0x314C5853; c,i=struct.unpack_from('<II',d,t); ih=struct.unpack_from('<IIii',d,t+8+c); assert ih[0]==0x494C5853 and ih[1]==1 and ih[2]>0 and ih[3]>=0; no=ih[2]; end=t+8+c+i; tbl=struct.unpack_from('<'+str(1+no)+'I',d,end-4*(1+no)); assert tbl[0]==no and tbl[1]==0 and tbl[-1]<c; print('[PASS] AOT capsule structure (trailer/image header/fn offset table)')"

@@ -3360,6 +3360,266 @@ void sxl_rt_error(SxlLoc loc, const char *fmt, ...) {
     set_error(loc, "%s", buf);
 }
 
+/* ---- v1.13.0 Phase B: attribute access for the IR/VM ----
+ * Exact mirrors of eval_node's AST_ATTR read and the evaluator's
+ * attribute-assignment rule; they live here because the object/scope
+ * internals are file-static. The VM's OP_GET_ATTR / OP_SET_ATTR and the
+ * JIT's helper fallback call these. */
+bool sxl_rt_attr_get(SxlValue obj, const char *name, SxlValue *out) {
+    SxlValue v = {0}; v.kind = VAL_NONE;
+    bool found = false;
+    if (obj.kind == VAL_INSTANCE) {
+        if (scope_get(obj.u.obj->attrs->locals, name, &v)) {
+            *out = value_retain(v);
+            return true;
+        }
+        if (obj.u.obj->cls) {
+            SxlValue method;
+            if (scope_get(obj.u.obj->cls->u.obj->class_env->locals, name, &method)) {
+                SxlObject *b = obj_new(VAL_BOUND);
+                b->receiver = value_retain(obj);
+                b->method = value_retain(method);
+                value_release(method);
+                SxlValue bv = {0}; bv.kind = VAL_BOUND; bv.u.obj = b;
+                *out = bv;
+                return true;
+            }
+        }
+        return false;
+    }
+    if (obj.kind == VAL_MODULE) {
+        if (scope_get(obj.u.obj->module_env->locals, name, &v)) { *out = value_retain(v); return true; }
+        return false;
+    }
+    if (obj.kind == VAL_CLASS) {
+        if (scope_get(obj.u.obj->class_env->locals, name, &v)) { *out = value_retain(v); return true; }
+        return false;
+    }
+    if (obj.kind == VAL_DICT) {
+        SxlValue key = make_string_c(name);
+        if (dict_get(obj, key, &v)) { *out = value_retain(v); value_release(key); return true; }
+        value_release(key);
+        return false;
+    }
+    return false;
+}
+
+bool sxl_rt_attr_set(SxlValue obj, const char *name, SxlValue v) {
+    if (obj.kind != VAL_INSTANCE) return false;
+    scope_set(obj.u.obj->attrs->locals, name, v);
+    return true;
+}
+
+/* ---- v1.13.0 Phase B: core-type builtin methods with VALUE args ----
+ * Faithful ports of the evaluator's inline method branches (same order of
+ * checks, same messages, same refcount discipline) so the IR's
+ * OP_CALL_METHOD and the tree-walker can never disagree. The evaluator
+ * keeps its AST-arg branches; this is the VM-side twin for pre-evaluated
+ * values. */
+static bool core_push_str(SxlValue list, const char *s, size_t n) {
+    list_push(list, make_string(s, n));
+    return true;
+}
+
+/* Method call entry for the IR: instance attribute callables first
+ * (identical lookup + binding rules to the evaluator's method branch),
+ * then the core-type builtin-method dispatch. */
+SxlValue sxl_rt_method_call(SxlValue recv, const char *m, SxlValue *args, int n_args,
+                            SxlScope *globals, SxlLoc loc, bool *ok) {
+    if (recv.kind == VAL_INSTANCE) {
+        SxlValue callee_v;
+        if (sxl_rt_attr_get(recv, m, &callee_v)) {
+            SxlValue r = sxl_rt_call_value(globals, callee_v, args, n_args, loc, ok);
+            sxl_rt_release(callee_v);
+            return r;
+        }
+        /* fall through to the error at the end - same message the
+         * evaluator gives for missing instance methods */
+    }
+    return sxl_rt_core_method(recv, m, args, n_args, loc, ok);
+}
+
+SxlValue sxl_rt_core_method(SxlValue obj, const char *m, SxlValue *args, int n_args, SxlLoc loc, bool *ok) {
+    *ok = true;
+    /* ---- string methods ---- */
+    if (obj.kind == VAL_STRING) {
+        const char *s = obj.u.obj->str; size_t sl = obj.u.obj->str_len;
+        if (strcmp(m, "upper") == 0 && n_args == 0) {
+            char *buf = malloc(sl + 1);
+            for (size_t i = 0; i < sl; i++) buf[i] = toupper((unsigned char)s[i]);
+            buf[sl] = 0;
+            SxlValue out = make_string(buf, sl);
+            free(buf); return out;
+        }
+        if (strcmp(m, "lower") == 0 && n_args == 0) {
+            char *buf = malloc(sl + 1);
+            for (size_t i = 0; i < sl; i++) buf[i] = tolower((unsigned char)s[i]);
+            buf[sl] = 0;
+            SxlValue out = make_string(buf, sl);
+            free(buf); return out;
+        }
+        if (strcmp(m, "split") == 0) {
+            SxlValue out = make_list();
+            if (n_args == 0) {
+                size_t i = 0;
+                while (i < sl) {
+                    while (i < sl && isspace((unsigned char)s[i])) i++;
+                    size_t start = i;
+                    while (i < sl && !isspace((unsigned char)s[i])) i++;
+                    if (i > start) core_push_str(out, s + start, i - start);
+                }
+            } else {
+                SxlValue sep = args[0];
+                if (sep.kind != VAL_STRING) { sxl_rt_error(loc, "split separator must be string"); *ok = false; return make_none(); }
+                const char *p = sep.u.obj->str; size_t pl = sep.u.obj->str_len;
+                if (pl == 0) {
+                    for (size_t i = 0; i < sl; i++) core_push_str(out, s + i, 1);
+                } else {
+                    size_t i = 0, start = 0;
+                    while (i + pl <= sl) {
+                        if (memcmp(s + i, p, pl) == 0) {
+                            core_push_str(out, s + start, i - start);
+                            i += pl; start = i;
+                        } else i++;
+                    }
+                    core_push_str(out, s + start, sl - start);
+                }
+            }
+            return out;
+        }
+        if (strcmp(m, "strip") == 0 && n_args == 0) {
+            size_t a = 0, b = sl;
+            while (a < b && isspace((unsigned char)s[a])) a++;
+            while (b > a && isspace((unsigned char)s[b - 1])) b--;
+            return make_string(s + a, b - a);
+        }
+        if (strcmp(m, "replace") == 0 && n_args == 2) {
+            SxlValue a1 = args[0], b1 = args[1];
+            if (a1.kind != VAL_STRING || b1.kind != VAL_STRING) { sxl_rt_error(loc, "replace args must be strings"); *ok = false; return make_none(); }
+            size_t cap = sl + 16; char *buf = malloc(cap); size_t blen = 0;
+            const char *p = a1.u.obj->str; size_t pl = a1.u.obj->str_len;
+            const char *r = b1.u.obj->str; size_t rl = b1.u.obj->str_len;
+            size_t i = 0;
+            while (i < sl) {
+                if (pl > 0 && i + pl <= sl && memcmp(s + i, p, pl) == 0) {
+                    if (blen + rl + 1 >= cap) { cap = cap * 2 + rl; buf = realloc(buf, cap); }
+                    memcpy(buf + blen, r, rl); blen += rl; i += pl;
+                } else {
+                    if (blen + 1 >= cap) { cap *= 2; buf = realloc(buf, cap); }
+                    buf[blen++] = s[i++];
+                }
+            }
+            SxlValue out = make_string(buf, blen);
+            free(buf);
+            return out;
+        }
+        if (strcmp(m, "contains") == 0 && n_args == 1) {
+            SxlValue a1 = args[0];
+            if (a1.kind != VAL_STRING) { sxl_rt_error(loc, "contains expects a string"); *ok = false; return make_none(); }
+            bool res = strstr(s, a1.u.obj->str) != NULL;
+            return make_bool(res);
+        }
+        if (strcmp(m, "find") == 0 && n_args == 1) {
+            SxlValue a1 = args[0];
+            if (a1.kind != VAL_STRING) { sxl_rt_error(loc, "find expects a string"); *ok = false; return make_none(); }
+            const char *hit = strstr(s, a1.u.obj->str);
+            return make_int(hit ? (sxl_i64)(hit - s) : -1);
+        }
+        if (strcmp(m, "startswith") == 0 && n_args == 1) {
+            SxlValue a1 = args[0];
+            if (a1.kind != VAL_STRING) { sxl_rt_error(loc, "startswith expects a string"); *ok = false; return make_none(); }
+            size_t pl = a1.u.obj->str_len;
+            return make_bool(sl >= pl && memcmp(s, a1.u.obj->str, pl) == 0);
+        }
+        if (strcmp(m, "endswith") == 0 && n_args == 1) {
+            SxlValue a1 = args[0];
+            if (a1.kind != VAL_STRING) { sxl_rt_error(loc, "endswith expects a string"); *ok = false; return make_none(); }
+            size_t pl = a1.u.obj->str_len;
+            return make_bool(sl >= pl && memcmp(s + sl - pl, a1.u.obj->str, pl) == 0);
+        }
+        if (strcmp(m, "join") == 0 && n_args == 1) {
+            SxlValue lst = args[0];
+            if (lst.kind != VAL_LIST && lst.kind != VAL_TUPLE) { sxl_rt_error(loc, "string.join expects a list"); *ok = false; return make_none(); }
+            size_t cap = 16, len = 0; char *buf = malloc(cap);
+            for (size_t i = 0; i < lst.u.obj->list_count; i++) {
+                if (i) {
+                    if (len + obj.u.obj->str_len + 1 >= cap) { while (len + obj.u.obj->str_len + 1 >= cap) cap *= 2; buf = realloc(buf, cap); }
+                    memcpy(buf + len, obj.u.obj->str, obj.u.obj->str_len); len += obj.u.obj->str_len;
+                }
+                SxlValue v = lst.u.obj->list[i];
+                char *s2 = NULL; size_t l2 = 0, c2 = 0;
+                sxl_value_str(v, &s2, &l2, &c2, false);
+                if (len + l2 + 1 >= cap) { while (len + l2 + 1 >= cap) cap *= 2; buf = realloc(buf, cap); }
+                memcpy(buf + len, s2, l2); len += l2;
+                free(s2);
+            }
+            SxlValue out = make_string(buf, len);
+            free(buf);
+            return out;
+        }
+    }
+    /* ---- list methods ---- */
+    if (obj.kind == VAL_LIST || obj.kind == VAL_TUPLE) {
+        if (strcmp(m, "len") == 0 && n_args == 0) return make_int((sxl_i64)obj.u.obj->list_count);
+        if (obj.kind == VAL_LIST && strcmp(m, "pop") == 0 && n_args == 0) {
+            if (obj.u.obj->list_count == 0) { sxl_rt_error(loc, "pop from empty list"); *ok = false; return make_none(); }
+            return obj.u.obj->list[--obj.u.obj->list_count];
+        }
+        if (obj.kind == VAL_LIST && strcmp(m, "extend") == 0 && n_args == 1) {
+            SxlValue other = args[0];
+            if (other.kind != VAL_LIST && other.kind != VAL_TUPLE) { sxl_rt_error(loc, "extend expects a list"); *ok = false; return make_none(); }
+            for (size_t i = 0; i < other.u.obj->list_count; i++) list_push(obj, other.u.obj->list[i]);
+            return make_none();
+        }
+        if (strcmp(m, "index") == 0 && n_args == 1) {
+            for (size_t i = 0; i < obj.u.obj->list_count; i++)
+                if (sxl_rt_equals(obj.u.obj->list[i], args[0])) return make_int((sxl_i64)i);
+            sxl_rt_error(loc, "value not in list"); *ok = false; return make_none();
+        }
+        if (strcmp(m, "count") == 0 && n_args == 1) {
+            sxl_i64 c = 0;
+            for (size_t i = 0; i < obj.u.obj->list_count; i++)
+                if (sxl_rt_equals(obj.u.obj->list[i], args[0])) c++;
+            return make_int(c);
+        }
+        if (strcmp(m, "contains") == 0 && n_args == 1) {
+            for (size_t i = 0; i < obj.u.obj->list_count; i++)
+                if (sxl_rt_equals(obj.u.obj->list[i], args[0])) return make_bool(true);
+            return make_bool(false);
+        }
+        if (obj.kind == VAL_LIST && strcmp(m, "reverse") == 0 && n_args == 0) {
+            for (size_t i = 0, j = obj.u.obj->list_count; i + 1 < j; i++, j--) {
+                SxlValue t = obj.u.obj->list[i];
+                obj.u.obj->list[i] = obj.u.obj->list[j - 1];
+                obj.u.obj->list[j - 1] = t;
+            }
+            return make_none();
+        }
+    }
+    /* ---- dict methods ---- */
+    if (obj.kind == VAL_DICT) {
+        if (strcmp(m, "keys") == 0 && n_args == 0) {
+            SxlValue out = make_list();
+            for (size_t i = 0; i < obj.u.obj->list_count; i += 2) list_push(out, obj.u.obj->list[i]);
+            return out;
+        }
+        if (strcmp(m, "values") == 0 && n_args == 0) {
+            SxlValue out = make_list();
+            for (size_t i = 1; i < obj.u.obj->list_count; i += 2) list_push(out, obj.u.obj->list[i]);
+            return out;
+        }
+        if (strcmp(m, "get") == 0 && (n_args == 1 || n_args == 2)) {
+            SxlValue out;
+            if (dict_get(obj, args[0], &out)) return out;
+            if (n_args == 2) return args[1];
+            return make_none();
+        }
+    }
+    sxl_rt_error(loc, "unsupported method '%s'", m);
+    *ok = false;
+    return make_none();
+}
+
 /* Dynamic call with pre-evaluated positional arguments: builtins, user
  * functions, class instantiation, bound methods. This is the VM's fallback
  * for anything it cannot lower - semantics mirror the tree-walker. */

@@ -152,6 +152,19 @@ static void mov_imm64(EmitBuf *e, int dst, uint64_t imm) {
     eb_byte(e, 0xB8 + (dst & 7));
     eb_qword(e, imm);
 }
+/* v1.13.0 Phase C peephole: 64-bit immediates that fit in a sign-extended
+ * int32 take the 7-byte MOV r/m64, imm32 form instead of the 10-byte
+ * movabs. Byte-tested in tests/encoding_test.c (short LDC_I encoding). */
+static void mov_imm64_or32(EmitBuf *e, int dst, uint64_t imm) {
+    if ((int64_t)imm >= INT32_MIN && (int64_t)imm <= INT32_MAX) {
+        rex(e, true, false, false, dst >= 8);
+        eb_byte(e, 0xC7);
+        modrm(e, 3, 0, dst & 7);           /* /0 = MOV r/m64, imm32 */
+        eb_dword(e, (uint32_t)(int64_t)imm);
+    } else {
+        mov_imm64(e, dst, imm);
+    }
+}
 /* mov r32, imm32 (zero-extends into the full register) */
 static void mov_imm32(EmitBuf *e, int dst, uint32_t imm) {
     if (dst >= 8) { rex(e, false, false, false, true); }
@@ -161,6 +174,7 @@ static void mov_imm32(EmitBuf *e, int dst, uint32_t imm) {
 
 /* ---- register-to-register moves used for helper-call arguments ---- */
 static void mov_rr(EmitBuf *e, int dst, int src) {
+    if (dst == src) return;                 /* peephole: mov x,x is a no-op */
     /* mov dst, src : opcode 89 /r, dst in rm field, src in reg field */
     rex(e, true, src >= 8, false, dst >= 8);
     eb_byte(e, 0x89);
@@ -613,9 +627,13 @@ static void emit_call_user(JitCompiler *c, IrInstr *in, int pc) {
     mov_imm32(&c->code, RCX, (uint32_t)(int32_t)in->imm);
     mov_imm32(&c->code, R8, (uint32_t)in->c);
     mov_rr(&c->code, R9, RBX);
-    /* 7th/8th args on the stack, read straight from the frame (v1.12.0). */
+    /* 7th/8th args on the stack, read straight from the frame (v1.12.0).
+     * The window is 16 bytes: st_stack(8) writes the second qword, and
+     * with the 6-push prologue that address is the saved-R15 slot when
+     * only 8 bytes are reserved - the v1.13.0 ASan sweep caught the
+     * caller's r15 (and with it sxl_vm_call's locals) being clobbered. */
     rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x83);
-    modrm(&c->code, 3, 5, RSP); eb_byte(&c->code, 8);   /* sub rsp, 8 */
+    modrm(&c->code, 3, 5, RSP); eb_byte(&c->code, 24);  /* sub rsp, 24: 16-byte arg window + 8 alignment (rsp%16 must be 0 at the call) */
     ld_frame(&c->code, RAX, 24);                         /* rax = &loc   */
     st_stack(&c->code, 0, RAX);                          /* arg7 = &loc  */
     ld_frame(&c->code, RAX, 32);                         /* rax = ok     */
@@ -624,7 +642,7 @@ static void emit_call_user(JitCompiler *c, IrInstr *in, int pc) {
     rex(&c->code, true, false, false, false); eb_byte(&c->code, 0xFF);
     modrm(&c->code, 3, 2, RAX);                          /* call rax */
     rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x83);
-    modrm(&c->code, 3, 0, RSP); eb_byte(&c->code, 8);    /* add rsp, 8 */
+    modrm(&c->code, 3, 0, RSP); eb_byte(&c->code, 24);   /* add rsp, 24 */
     eb_byte(&c->code, 0x85); modrm(&c->code, 3, RAX, RAX); /* test eax, eax */
     eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x88);      /* js rel32 */
     size_t patch = eb_pos(&c->code);
@@ -1228,7 +1246,7 @@ static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
     pom_add(&c->pc_off, pc, eb_pos(&c->code));
     switch (in->op) {
         case OP_LDC_I: {
-            mov_imm64(&c->code, RAX, (uint64_t)in->imm);
+            mov_imm64_or32(&c->code, RAX, (uint64_t)in->imm);
             st_i64(&c->code, in->a, RAX);
             return;
         }
@@ -1750,6 +1768,11 @@ bool sxl_aot_emit_program(SxlAotObject *out, const char **fail_fn, const char **
             IrFunc *fn = g_ir_registry[idx];
             fprintf(stderr, "[aot-emit]   fn[%d] %s n_code=%d off=%zu\n",
                     idx, fn ? fn->name : "?", fn ? fn->n_code : -1, fn_off[idx]);
+            if (fn && getenv("SXL_AOT_IRDump"))
+                for (int q = 0; q < fn->n_code; q++)
+                    fprintf(stderr, "[ir] pc=%d op=%d k=%d a=%d b=%d c=%d imm=%ld\n",
+                            q, fn->code[q].op, fn->code[q].k, fn->code[q].a,
+                            fn->code[q].b, fn->code[q].c, (long)fn->code[q].imm);
         }
     }
     /* relocation records, then function entry offsets - the boot reads

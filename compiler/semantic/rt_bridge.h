@@ -44,6 +44,12 @@ SxlValue sxl_rt_len(SxlValue v, SxlLoc loc, bool *ok);
 SxlValue sxl_rt_unary(int op, SxlValue v, SxlLoc loc, bool *ok);
 bool     sxl_rt_truthy(SxlValue v);
 SxlBuiltinFn sxl_rt_builtin_lookup(const char *name);   /* NULL when not a builtin */
+bool sxl_rt_attr_get(SxlValue obj, const char *name, SxlValue *out); /* v1.13.0 */
+SxlValue sxl_rt_core_method(SxlValue obj, const char *m, SxlValue *args, int n_args,
+                            SxlLoc loc, bool *ok);                        /* v1.13.0 */
+SxlValue sxl_rt_method_call(SxlValue recv, const char *m, SxlValue *args, int n_args,
+                            SxlScope *globals, SxlLoc loc, bool *ok);     /* v1.13.0 */
+bool sxl_rt_attr_set(SxlValue obj, const char *name, SxlValue v);    /* v1.13.0 */
 void     sxl_rt_error(SxlLoc loc, const char *fmt, ...);
 
 #endif /* SXL_RT_BRIDGE_H */

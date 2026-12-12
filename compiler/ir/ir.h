@@ -128,6 +128,15 @@ typedef enum {
     OP_LEN,         /* a(I64) = len(objregs[b]) (str/list/tuple/dict)  */
     OP_BUILD_LIST,  /* a(OBJ) = [objregs[argbase..+c)]                 */
     OP_PRINT,       /* print(objregs[a]) - exact builtin formatting    */
+
+    /* v1.13.0 Phase B: attribute access (exact evaluator semantics)
+     * OP_GET_ATTR: a(OBJ) = attr lookup on objregs[b] by names[c]
+     *   (instance fields, class methods bound to VAL_BOUND, module
+     *    members, dict keys via attribute-style access)
+     * OP_SET_ATTR: objregs[a].attrs[names[b]] = objregs[c]
+     *   (instances only - mirrors the evaluator's assignment rule) */
+    OP_GET_ATTR,
+    OP_SET_ATTR,
 } IrOp;
 
 #define IR_RET_NONE 255
@@ -173,7 +182,18 @@ typedef struct {
      * interpreter loop. NULL means "use the interpreter". The JIT ctx owns
      * the underlying memory; this is just a borrowed pointer. */
     void *jit_entry;
+    /* v1.13.0 Phase D: tiered execution. With --jit, functions start on
+     * the interpreter and are promoted to native code after
+     * SXL_JIT_HOT_CALLS invocations - short scripts skip the compile
+     * entirely, hot loops still get the native path. */
+    s32 hot_calls;
 } IrFunc;
+
+/* v1.13.0 Phase D: interpreter->native promotion threshold */
+#define SXL_JIT_HOT_CALLS 48
+/* each loop back-edge counts as this many call-entries toward the
+ * threshold, so a hot LOOP inside a once-called function promotes too */
+#define SXL_JIT_BACKEDGE_WEIGHT 8
 
 /* ---- build API (ir_build.c) ----
  * Lower a function AST to IR. Returns NULL when the body uses constructs
@@ -182,6 +202,7 @@ IrFunc *sxl_ir_build_func(AstNode *func_node);
 IrFunc *sxl_ir_build_top(AstBlock *prog);              /* v1.12.0: top-level -> __top__ */
 extern const char *sxl_ir_last_bail_fn;                /* v1.12.0: last lowering bail reason */
 extern const char *sxl_ir_last_bail_why;
+bool sxl_ir_name_is_global(const char *name);   /* v1.13.0: module-level binding? */
 
 /* Scan a module-level block for annotated return kinds (call once before
  * building any function). */

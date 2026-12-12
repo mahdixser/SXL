@@ -60,6 +60,11 @@ static bool op_impure(u8 op) {
         case OP_INDEX_DYN: case OP_SET_INDEX_DYN:
         case OP_CALL_USER: case OP_CALL_BUILTIN: case OP_CALL_GNAME:
         case OP_CALL_DYN: case OP_CALL_METHOD: case OP_APPEND:
+        /* v1.13.0: attribute ops mutate objects or resolve against
+         * mutable state - LICM must never hoist them out of loops and
+         * CSE must never merge across them. (GET/SET_GLOBAL and LEN were
+         * already listed.) */
+        case OP_GET_ATTR: case OP_SET_ATTR:
         case OP_BIN_DYN: case OP_UN_DYN:
         case OP_LEN: case OP_BUILD_LIST: case OP_PRINT:
         case OP_GET_GLOBAL: case OP_SET_GLOBAL:
@@ -72,6 +77,7 @@ static bool op_impure(u8 op) {
 
 /* registers an instruction reads, as global ids */
 static void ir_uses(IrFunc *fn, IrInstr *in, s32 use[4]) {
+    use[0] = use[1] = use[2] = use[3] = -1;   /* callers read all 4 slots */
     use[0] = use[1] = use[2] = use[3] = -1;
     switch (in->op) {
         case OP_MOV:
@@ -136,11 +142,19 @@ static void ir_uses(IrFunc *fn, IrInstr *in, s32 use[4]) {
         case OP_SET_INDEX_DYN:
             use[0] = gid_o(fn, in->a); use[1] = gid_o(fn, in->b); use[2] = gid_o(fn, in->c); break;
         case OP_CALL_USER: case OP_CALL_BUILTIN: case OP_CALL_GNAME:
-        case OP_CALL_DYN: {
-            s64 base = in->imm;
+        case OP_CALL_DYN: case OP_CALL_METHOD: {
+            /* CALL_METHOD packs imm = (name_idx << 20) | argbase - decode
+             * it before treating imm as a register base (the packed value
+             * is far beyond G, so the raw read marked nothing and DCE
+             * deleted the argument setup). */
+            s64 base = in->op == OP_CALL_METHOD ? (in->imm & 0xFFFFF) : in->imm;
             int n = 0;
             for (s32 r = (s32)base; r < (s32)base + in->c && n < 4; r++, n++)
                 use[n] = gid_o(fn, r);
+            /* CALL_DYN reads the callee register (b);
+             * CALL_METHOD reads the receiver register (b). */
+            if (in->op == OP_CALL_DYN || in->op == OP_CALL_METHOD)
+                use[n < 4 ? n : 3] = gid_o(fn, in->b);
             break; }
         case OP_BUILD_LIST:
             /* elements live in OBJ registers [b, b+c) - b is the argbase,
@@ -542,6 +556,14 @@ static int pass_dce(IrFunc *fn) {
         ir_uses(fn, &fn->code[pc], u);
         for (int k = 0; k < 4; k++)
             if (u[k] >= 0 && u[k] <= G) used[u[k]] = 1;
+        /* BUILD_LIST reads its element window [b, b+c) which can exceed
+         * the 4-slot use[] array (the v1.9.0 fix marked only the first
+         * four; a 20-element literal still lost elements 4.. to DCE). */
+        if (fn->code[pc].op == OP_BUILD_LIST) {
+            s32 base = fn->code[pc].b, cnt = fn->code[pc].c;
+            for (s32 r = base; r < base + cnt; r++)
+                if (r >= 0) { s32 g = gid_o(fn, r); if (g >= 0 && g <= G) used[g] = 1; }
+        }
     }
     /* v1.9.0 fix: compacting the array shifts every later instruction, so
      * each jump target must be remapped through an old-pc -> new-pc map.
@@ -981,28 +1003,38 @@ static void pass_inline(IrFunc *fn) {
     }
 }
 
+static void opt_trace(IrFunc *fn, const char *tag) {
+    if (!getenv("SXL_OPT_TRACE")) return;
+    fprintf(stderr, "[opt] after %s: n_code=%d\n", tag, fn->n_code);
+    for (s32 pc = 0; pc < fn->n_code; pc++)
+        fprintf(stderr, "[opt]   pc=%d op=%d a=%d b=%d c=%d imm=%ld\n",
+                pc, fn->code[pc].op, fn->code[pc].a, fn->code[pc].b,
+                fn->code[pc].c, (long)fn->code[pc].imm);
+}
+
 void sxl_ir_opt(IrFunc *fn) {
     if (sxl_opt_level <= 0) return;
-    if (sxl_opt_level >= 1) pass_constfold(fn);
+    opt_trace(fn, "entry");
+    const char *skip = getenv("SXL_SKIP_PASS");   /* pass-bisection helper */
+    if (sxl_opt_level >= 1 && (!skip || strcmp(skip, "constfold") != 0)) pass_constfold(fn);
     if (sxl_opt_level >= 2) {
-        /* constant propagation + DCE to a fixpoint (two rounds is the
-         * practical limit: folds expose dead MOVs, their removal exposes
-         * more constant regions) */
         for (int round = 0; round < 2; round++) {
-            int changes = pass_dce(fn);
-            pass_constprop(fn, &changes);
+            int changes = 0;
+            if (!skip || strcmp(skip, "dce") != 0) changes = pass_dce(fn);
+            if (!skip || strcmp(skip, "constprop") != 0) pass_constprop(fn, &changes);
             if (!changes) break;
         }
-        pass_licm(fn);
-        pass_cse(fn);
-        pass_strength(fn);
-        pass_dce(fn);
+        if (!skip || strcmp(skip, "licm") != 0) pass_licm(fn);
+        if (!skip || strcmp(skip, "cse") != 0) pass_cse(fn);
+        if (!skip || strcmp(skip, "strength") != 0) pass_strength(fn);
+        if (!skip || strcmp(skip, "dce") != 0) pass_dce(fn);
+        opt_trace(fn, "level2");
     }
     if (sxl_opt_level >= 3) {
-        pass_inline(fn);
-        /* the inlined body often joins the surrounding constant region */
+        if (!skip || strcmp(skip, "inline") != 0) pass_inline(fn);
         int changes = 0;
-        pass_constprop(fn, &changes);
-        if (changes) pass_dce(fn);
+        if (!skip || strcmp(skip, "constprop") != 0) pass_constprop(fn, &changes);
+        if (changes && (!skip || strcmp(skip, "dce") != 0)) pass_dce(fn);
     }
+    opt_trace(fn, "done");
 }
