@@ -70,11 +70,28 @@ typedef struct {
      * top level must land in the globals scope for functions (and other
      * backends) to see them; __top__ sets this flag. */
     bool is_top;
+    /* v1.14.0 closures. caps = hidden capture params of THIS function
+     * (cells handed over by the enclosing scope, appended after the real
+     * params, all OBJ). cells = variables of THIS function captured by a
+     * nested def: name -> OBJ register holding the shared 1-element LIST
+     * cell; every read/write goes through it (late binding). */
+    char **caps; s32 n_caps;
+    struct { char *name; s32 reg; } *cells; s32 n_cells, cap_cells;
+    AstBlock *own_body;   /* this function's body (enclosing-bind scans) */
+    s32 n_params_slots;   /* param slots precede locals (enclosing scans) */
+    /* v1.14.0: names declared `global x` in this function - reads AND
+     * writes route to the module globals scope exactly like the
+     * evaluator's env_get/env_set global route. */
+    char **gdecl; s32 n_gdecl, cap_gdecl;
 } Builder;
 
 
 /* ---- small helpers ---- */
 #define BAIL(b, why) do { if (!(b)->failed) { (b)->failed = true; (b)->fail_why = (why); } } while (0)
+
+static void push_loop(Builder *b);
+static void pop_loop(Builder *b, s32 brk_pc, s32 cnt_pc);
+IrFunc *sxl_ir_build_func_caps(AstNode *func_node, char **caps_names, s32 n_caps);
 
 static void *b_alloc(Builder *b, size_t n) { void *p = calloc(1, n); if (!p) { b->failed = true; } return p; }
 
@@ -250,6 +267,448 @@ static void pin_local(Builder *b, const char *name, IrRegKind k, s8 elem) {
     else if (s->elem >= 0 && s->elem != elem) s->elem = -1;
     else if (s->elem < 0) s->elem = elem;
 }
+/* ---- v1.14.0 closures: capture analysis ---- */
+
+/* v1.14.0: lambdas lower like nested defs - synthesize an AST_FUNC node
+ * (params borrowed from the lambda; body = one synthetic `return expr`)
+ * and run the same capture/build path. */
+static s32 g_lambda_seq = 0;
+static AstNode *lambda_to_func(AstNode *lam) {
+    if (!lam || lam->kind != AST_LAMBDA) return NULL;
+    AstNode *fn = calloc(1, sizeof(AstNode));
+    fn->kind = AST_FUNC;
+    char nm[32];
+    snprintf(nm, sizeof(nm), "__lambda_%d", ++g_lambda_seq);
+    fn->u.func.name = strdup(nm);
+    fn->u.func.name_len = strlen(nm);
+    fn->u.func.params = lam->u.lambda.params;
+    fn->u.func.param_count = lam->u.lambda.param_count;
+    fn->u.func.param_cap = lam->u.lambda.param_cap;
+    fn->u.func.defaults = lam->u.lambda.defaults;
+    fn->u.func.is_async = false;
+    AstNode *ret = calloc(1, sizeof(AstNode));
+    ret->kind = AST_RETURN;
+    ret->u.ret.value = lam->u.lambda.body;
+    ret->loc = lam->loc;
+    AstBlock *blk = calloc(1, sizeof(AstBlock));
+    blk->items = calloc(1, sizeof(AstNode *));
+    blk->items[0] = ret;
+    blk->count = 1;
+    fn->u.func.body = blk;
+    fn->loc = lam->loc;
+    return fn;
+}
+static void lambda_func_free(AstNode *fn) {
+    if (!fn) return;
+    free((void *)fn->u.func.name);
+    free((void *)fn->u.func.body->items);
+    free(fn->u.func.body);
+    free(fn);
+}
+static bool gdecl_has(Builder *b, const char *name) {
+    for (s32 i = 0; i < b->n_gdecl; i++)
+        if (strcmp(b->gdecl[i], name) == 0) return true;
+    return false;
+}
+static void gdecl_add(Builder *b, const char *name) {
+    if (gdecl_has(b, name)) return;
+    if (b->n_gdecl >= b->cap_gdecl) {
+        b->cap_gdecl = b->cap_gdecl ? b->cap_gdecl * 2 : 8;
+        b->gdecl = realloc(b->gdecl, (size_t)b->cap_gdecl * sizeof(char *));
+    }
+    b->gdecl[b->n_gdecl++] = strdup(name);
+}
+static void cell_mark(Builder *b, const char *name) {
+    for (s32 i = 0; i < b->n_cells; i++)
+        if (strcmp(b->cells[i].name, name) == 0) return;
+    if (b->n_cells >= b->cap_cells) {
+        b->cap_cells = b->cap_cells ? b->cap_cells * 2 : 8;
+        b->cells = realloc(b->cells, (size_t)b->cap_cells * sizeof(*b->cells));
+    }
+    b->cells[b->n_cells].name = strdup(name);
+    b->cells[b->n_cells].reg = -1;
+    b->n_cells++;
+}
+static s32 cell_reg(Builder *b, const char *name) {
+    for (s32 i = 0; i < b->n_cells; i++)
+        if (strcmp(b->cells[i].name, name) == 0) return b->cells[i].reg;
+    return -1;
+}
+
+/* names bound by a scope: params, assignment/loop/comprehension targets,
+ * nested def names, global/nonlocal declarations */
+typedef struct { char **v; s32 n, cap; } NameSet;
+static void scan_assigned_stmts(AstBlock *blk, NameSet *out);
+static void ns_add(NameSet *s, const char *name) {
+    for (s32 i = 0; i < s->n; i++) if (strcmp(s->v[i], name) == 0) return;
+    if (s->n >= s->cap) { s->cap = s->cap ? s->cap * 2 : 16; s->v = realloc(s->v, (size_t)s->cap * sizeof(char *)); }
+    s->v[s->n++] = strdup(name);
+}
+static bool ns_has(NameSet *s, const char *name) {
+    for (s32 i = 0; i < s->n; i++) if (strcmp(s->v[i], name) == 0) return true;
+    return false;
+}
+static void ns_free(NameSet *s) {
+    for (s32 i = 0; i < s->n; i++) free(s->v[i]);
+    free(s->v); s->v = NULL; s->n = s->cap = 0;
+}
+static void ns_add_target(NameSet *s, AstNode *t) {
+    if (!t) return;
+    if (t->kind == AST_NAME) { ns_add(s, t->u.name.name); return; }
+    if (t->kind == AST_LIST || t->kind == AST_TUPLE)
+        for (size_t i = 0; i < t->u.list.count; i++) ns_add_target(s, t->u.list.items[i]);
+}
+static void collect_bound_stmts(NameSet *bound, AstBlock *blk);
+static void collect_bound_expr(NameSet *bound, AstNode *e) {
+    if (!e) return;
+    switch (e->kind) {
+        case AST_ASSIGN: ns_add_target(bound, e->u.assign.target); collect_bound_expr(bound, e->u.assign.value); break;
+        case AST_AUGASSIGN: ns_add_target(bound, e->u.augassign.target); collect_bound_expr(bound, e->u.augassign.value); break;
+        case AST_BINOP: collect_bound_expr(bound, e->u.binop.lhs); collect_bound_expr(bound, e->u.binop.rhs); break;
+        case AST_LOGICAL: collect_bound_expr(bound, e->u.logical.lhs); collect_bound_expr(bound, e->u.logical.rhs); break;
+        case AST_COMPARE: collect_bound_expr(bound, e->u.compare.lhs); collect_bound_expr(bound, e->u.compare.rhs); break;
+        case AST_UNARY: collect_bound_expr(bound, e->u.unary.operand); break;
+        case AST_TERNARY:
+            collect_bound_expr(bound, e->u.ternary.cond);
+            collect_bound_expr(bound, e->u.ternary.then_branch);
+            collect_bound_expr(bound, e->u.ternary.else_branch);
+            break;
+        case AST_CALL:
+            collect_bound_expr(bound, e->u.call.callee);
+            for (size_t i = 0; i < e->u.call.arg_count; i++) collect_bound_expr(bound, e->u.call.args[i]);
+            break;
+        case AST_INDEX:
+            collect_bound_expr(bound, e->u.index.obj);
+            if (e->u.index.index) collect_bound_expr(bound, e->u.index.index);
+            if (e->u.index.is_slice) {
+                if (e->u.index.slice_start) collect_bound_expr(bound, e->u.index.slice_start);
+                if (e->u.index.slice_stop) collect_bound_expr(bound, e->u.index.slice_stop);
+                if (e->u.index.slice_step) collect_bound_expr(bound, e->u.index.slice_step);
+            }
+            break;
+        case AST_ATTR: collect_bound_expr(bound, e->u.attr.obj); break;
+        case AST_LIST: case AST_TUPLE: case AST_SET: case AST_FSTRING:
+            for (size_t i = 0; i < e->u.list.count; i++) collect_bound_expr(bound, e->u.list.items[i]);
+            break;
+        case AST_DICT:
+            for (size_t i = 0; i < e->u.dict.key_count; i++) {
+                collect_bound_expr(bound, e->u.dict.keys[i]);
+                collect_bound_expr(bound, e->u.dict.vals[i]);
+            }
+            break;
+        case AST_LISTCOMP: case AST_SETCOMP:
+            ns_add_target(bound, e->u.listcomp.target);
+            collect_bound_expr(bound, e->u.listcomp.iter);
+            if (e->u.listcomp.cond) collect_bound_expr(bound, e->u.listcomp.cond);
+            collect_bound_expr(bound, e->u.listcomp.expr);
+            break;
+        default: break;
+    }
+}
+static void collect_bound_stmts(NameSet *bound, AstBlock *blk) {
+    if (!blk) return;
+    for (size_t i = 0; i < blk->count; i++) {
+        AstNode *s = blk->items[i];
+        if (!s) continue;
+        switch (s->kind) {
+            case AST_EXPR_STMT:
+                for (size_t k = 0; k < s->u.block.body->count; k++)
+                    collect_bound_expr(bound, s->u.block.body->items[k]);
+                break;
+            case AST_ASSIGN: ns_add_target(bound, s->u.assign.target); collect_bound_expr(bound, s->u.assign.value); break;
+            case AST_AUGASSIGN: ns_add_target(bound, s->u.augassign.target); collect_bound_expr(bound, s->u.augassign.value); break;
+            case AST_FOR:
+                ns_add_target(bound, s->u.for_stmt.target);
+                collect_bound_expr(bound, s->u.for_stmt.iterable);
+                collect_bound_stmts(bound, s->u.for_stmt.body);
+                break;
+            case AST_WHILE:
+                collect_bound_expr(bound, s->u.while_stmt.cond);
+                collect_bound_stmts(bound, s->u.while_stmt.body);
+                break;
+            case AST_IF:
+                for (size_t c = 0; c < s->u.if_stmt.clause_count; c++) {
+                    collect_bound_expr(bound, s->u.if_stmt.clauses[c]->u.ternary.cond);
+                    collect_bound_stmts(bound, (AstBlock *)s->u.if_stmt.clauses[c]->u.ternary.then_branch);
+                }
+                collect_bound_stmts(bound, s->u.if_stmt.else_branch);
+                break;
+            case AST_RETURN: if (s->u.ret.value) collect_bound_expr(bound, s->u.ret.value); break;
+            case AST_FUNC: ns_add(bound, s->u.func.name); break;   /* def binds its name; body is its own scope */
+            case AST_GLOBAL: case AST_NONLOCAL:
+                for (size_t k = 0; k < s->u.names_list.name_count; k++)
+                    ns_add(bound, s->u.names_list.names[k]);
+                break;
+            default: break;
+        }
+    }
+}
+/* names a nested def reads that it does not bind itself and that are not
+ * module globals or builtins -> the captures it needs from the caller.
+ * Scope-aware: each nested def walks with its OWN bound set, so its
+ * internal locals never leak out as captures; anything it leaves unbound
+ * is a capture of the immediate enclosing scope (or deeper transitively). */
+static void refs_expr(AstNode *e, NameSet *bound, NameSet *out);
+static void refs_stmt(AstNode *s, NameSet *bound, NameSet *out);
+static void refs_block(AstBlock *blk, NameSet *bound, NameSet *out) {
+    if (!blk) return;
+    for (size_t i = 0; i < blk->count; i++) refs_stmt(blk->items[i], bound, out);
+}
+static void refs_name_read(const char *name, NameSet *bound, NameSet *out) {
+    if (ns_has(bound, name)) return;
+    if (sxl_ir_name_is_global(name)) return;          /* module binding */
+    if (sxl_rt_builtin_lookup(name)) return;          /* builtin fn value */
+    if (!ns_has(out, name)) ns_add(out, name);
+}
+static void refs_expr(AstNode *e, NameSet *bound, NameSet *out) {
+    if (!e) return;
+    switch (e->kind) {
+        case AST_NAME: refs_name_read(e->u.name.name, bound, out); break;
+        case AST_ASSIGN: refs_expr(e->u.assign.value, bound, out); break;   /* target = pure write */
+        case AST_AUGASSIGN:
+            /* target is read AND written (x += 1 on a captured var) */
+            if (e->u.augassign.target->kind == AST_NAME)
+                refs_name_read(e->u.augassign.target->u.name.name, bound, out);
+            refs_expr(e->u.augassign.value, bound, out);
+            break;
+        case AST_BINOP: refs_expr(e->u.binop.lhs, bound, out); refs_expr(e->u.binop.rhs, bound, out); break;
+        case AST_LOGICAL: refs_expr(e->u.logical.lhs, bound, out); refs_expr(e->u.logical.rhs, bound, out); break;
+        case AST_COMPARE: refs_expr(e->u.compare.lhs, bound, out); refs_expr(e->u.compare.rhs, bound, out); break;
+        case AST_UNARY: refs_expr(e->u.unary.operand, bound, out); break;
+        case AST_TERNARY:
+            refs_expr(e->u.ternary.cond, bound, out);
+            refs_expr(e->u.ternary.then_branch, bound, out);
+            refs_expr(e->u.ternary.else_branch, bound, out);
+            break;
+        case AST_CALL:
+            refs_expr(e->u.call.callee, bound, out);
+            for (size_t i = 0; i < e->u.call.arg_count; i++) refs_expr(e->u.call.args[i], bound, out);
+            break;
+        case AST_INDEX:
+            refs_expr(e->u.index.obj, bound, out);
+            if (e->u.index.index) refs_expr(e->u.index.index, bound, out);
+            if (e->u.index.is_slice) {
+                if (e->u.index.slice_start) refs_expr(e->u.index.slice_start, bound, out);
+                if (e->u.index.slice_stop) refs_expr(e->u.index.slice_stop, bound, out);
+                if (e->u.index.slice_step) refs_expr(e->u.index.slice_step, bound, out);
+            }
+            break;
+        case AST_ATTR: refs_expr(e->u.attr.obj, bound, out); break;
+        case AST_LIST: case AST_TUPLE: case AST_SET: case AST_FSTRING:
+            for (size_t i = 0; i < e->u.list.count; i++) refs_expr(e->u.list.items[i], bound, out);
+            break;
+        case AST_DICT:
+            for (size_t i = 0; i < e->u.dict.key_count; i++) {
+                refs_expr(e->u.dict.keys[i], bound, out);
+                refs_expr(e->u.dict.vals[i], bound, out);
+            }
+            break;
+        case AST_LISTCOMP: case AST_SETCOMP: {
+            /* target is bound inside the comprehension's own scope */
+            NameSet inner = {0};
+            for (s32 i = 0; i < bound->n; i++) ns_add(&inner, bound->v[i]);
+            if (e->u.listcomp.target->kind == AST_NAME)
+                ns_add(&inner, e->u.listcomp.target->u.name.name);
+            refs_expr(e->u.listcomp.iter, &inner, out);
+            if (e->u.listcomp.cond) refs_expr(e->u.listcomp.cond, &inner, out);
+            refs_expr(e->u.listcomp.expr, &inner, out);
+            ns_free(&inner);
+            break; }
+        default: break;
+    }
+}
+static void refs_stmt(AstNode *s, NameSet *bound, NameSet *out) {
+    if (!s) return;
+    switch (s->kind) {
+        case AST_EXPR_STMT:
+            for (size_t k = 0; k < s->u.block.body->count; k++)
+                refs_expr(s->u.block.body->items[k], bound, out);
+            break;
+        case AST_ASSIGN:
+            refs_expr(s->u.assign.value, bound, out);
+            break;
+        case AST_AUGASSIGN:
+            /* target read+write: reads must count (x += 1 on a captured var) */
+            if (s->u.augassign.target->kind == AST_NAME)
+                refs_name_read(s->u.augassign.target->u.name.name, bound, out);
+            refs_expr(s->u.augassign.value, bound, out);
+            break;
+        case AST_FOR:
+            refs_expr(s->u.for_stmt.iterable, bound, out);
+            refs_block(s->u.for_stmt.body, bound, out);
+            break;
+        case AST_WHILE:
+            refs_expr(s->u.while_stmt.cond, bound, out);
+            refs_block(s->u.while_stmt.body, bound, out);
+            break;
+        case AST_IF:
+            for (size_t c = 0; c < s->u.if_stmt.clause_count; c++) {
+                refs_expr(s->u.if_stmt.clauses[c]->u.ternary.cond, bound, out);
+                refs_block((AstBlock *)s->u.if_stmt.clauses[c]->u.ternary.then_branch, bound, out);
+            }
+            refs_block(s->u.if_stmt.else_branch, bound, out);
+            break;
+        case AST_RETURN: if (s->u.ret.value) refs_expr(s->u.ret.value, bound, out); break;
+        case AST_FUNC: {
+            /* v1.14.0 nested def under the write-through rule: names H2
+             * assigns that the ENCLOSING scopes bind are captures; its
+             * remaining unbound reads are captures too. H2's own nested
+             * defs see enclosing = H2-own + the outer set. */
+            NameSet own2 = {0};
+            for (size_t i = 0; i < s->u.func.param_count; i++) ns_add(&own2, s->u.func.params[i]);
+            if (s->u.func.name) ns_add(&own2, s->u.func.name);
+            collect_bound_stmts(&own2, s->u.func.body);
+            NameSet assigned2 = {0};
+            scan_assigned_stmts(s->u.func.body, &assigned2);
+            for (s32 i = 0; i < assigned2.n; i++)
+                if (ns_has(bound, assigned2.v[i]) && !ns_has(out, assigned2.v[i]))
+                    ns_add(out, assigned2.v[i]);
+            NameSet eff2 = {0};
+            for (s32 i = 0; i < own2.n; i++)
+                if (!ns_has(bound, own2.v[i])) ns_add(&eff2, own2.v[i]);
+            refs_block(s->u.func.body, &eff2, out);
+            NameSet pass2 = {0};
+            for (s32 i = 0; i < own2.n; i++) ns_add(&pass2, own2.v[i]);
+            for (s32 i = 0; i < bound->n; i++) ns_add(&pass2, bound->v[i]);
+            for (size_t i = 0; i < s->u.func.body->count; i++) {
+                AstNode *st = s->u.func.body->items[i];
+                if (st && st->kind == AST_FUNC) refs_stmt(st, &pass2, out);
+            }
+            ns_free(&own2); ns_free(&assigned2); ns_free(&pass2); ns_free(&eff2);
+            break; }
+        case AST_GLOBAL: case AST_NONLOCAL: break;   /* declarations: no reads */
+        default: break;
+    }
+}
+static void scan_assigned_expr(AstNode *e, NameSet *out);
+static void scan_assigned_targets(AstNode *t, NameSet *out);
+static void scan_assigned_expr(AstNode *e, NameSet *out) {
+    if (!e) return;
+    switch (e->kind) {
+        case AST_ASSIGN: scan_assigned_targets(e->u.assign.target, out); scan_assigned_expr(e->u.assign.value, out); break;
+        case AST_AUGASSIGN: scan_assigned_targets(e->u.augassign.target, out); scan_assigned_expr(e->u.augassign.value, out); break;
+        case AST_BINOP: scan_assigned_expr(e->u.binop.lhs, out); scan_assigned_expr(e->u.binop.rhs, out); break;
+        case AST_LOGICAL: scan_assigned_expr(e->u.logical.lhs, out); scan_assigned_expr(e->u.logical.rhs, out); break;
+        case AST_COMPARE: scan_assigned_expr(e->u.compare.lhs, out); scan_assigned_expr(e->u.compare.rhs, out); break;
+        case AST_UNARY: scan_assigned_expr(e->u.unary.operand, out); break;
+        case AST_TERNARY:
+            scan_assigned_expr(e->u.ternary.cond, out);
+            scan_assigned_expr(e->u.ternary.then_branch, out);
+            scan_assigned_expr(e->u.ternary.else_branch, out);
+            break;
+        case AST_CALL:
+            scan_assigned_expr(e->u.call.callee, out);
+            for (size_t i = 0; i < e->u.call.arg_count; i++) scan_assigned_expr(e->u.call.args[i], out);
+            break;
+        case AST_INDEX:
+            scan_assigned_expr(e->u.index.obj, out);
+            if (e->u.index.index) scan_assigned_expr(e->u.index.index, out);
+            if (e->u.index.is_slice) {
+                if (e->u.index.slice_start) scan_assigned_expr(e->u.index.slice_start, out);
+                if (e->u.index.slice_stop) scan_assigned_expr(e->u.index.slice_stop, out);
+                if (e->u.index.slice_step) scan_assigned_expr(e->u.index.slice_step, out);
+            }
+            break;
+        case AST_ATTR: scan_assigned_expr(e->u.attr.obj, out); break;
+        case AST_LIST: case AST_TUPLE: case AST_SET: case AST_FSTRING:
+            for (size_t i = 0; i < e->u.list.count; i++) scan_assigned_expr(e->u.list.items[i], out);
+            break;
+        case AST_DICT:
+            for (size_t i = 0; i < e->u.dict.key_count; i++) {
+                scan_assigned_expr(e->u.dict.keys[i], out);
+                scan_assigned_expr(e->u.dict.vals[i], out);
+            }
+            break;
+        case AST_LISTCOMP: case AST_SETCOMP:
+            scan_assigned_targets(e->u.listcomp.target, out);
+            scan_assigned_expr(e->u.listcomp.iter, out);
+            if (e->u.listcomp.cond) scan_assigned_expr(e->u.listcomp.cond, out);
+            scan_assigned_expr(e->u.listcomp.expr, out);
+            break;
+        default: break;
+    }
+}
+static void scan_assigned_targets(AstNode *t, NameSet *out) {
+    if (!t) return;
+    if (t->kind == AST_NAME) { if (!ns_has(out, t->u.name.name)) ns_add(out, t->u.name.name); return; }
+    if (t->kind == AST_LIST || t->kind == AST_TUPLE)
+        for (size_t i = 0; i < t->u.list.count; i++) scan_assigned_targets(t->u.list.items[i], out);
+}
+static void scan_assigned_stmts(AstBlock *blk, NameSet *out) {
+    if (!blk) return;
+    for (size_t i = 0; i < blk->count; i++) {
+        AstNode *s = blk->items[i];
+        if (!s) continue;
+        switch (s->kind) {
+            case AST_EXPR_STMT:
+                for (size_t k = 0; k < s->u.block.body->count; k++)
+                    scan_assigned_expr(s->u.block.body->items[k], out);
+                break;
+            case AST_ASSIGN: scan_assigned_targets(s->u.assign.target, out); scan_assigned_expr(s->u.assign.value, out); break;
+            case AST_AUGASSIGN: scan_assigned_targets(s->u.augassign.target, out); scan_assigned_expr(s->u.augassign.value, out); break;
+            case AST_FOR:
+                scan_assigned_targets(s->u.for_stmt.target, out);
+                scan_assigned_expr(s->u.for_stmt.iterable, out);
+                scan_assigned_stmts(s->u.for_stmt.body, out);
+                break;
+            case AST_WHILE:
+                scan_assigned_expr(s->u.while_stmt.cond, out);
+                scan_assigned_stmts(s->u.while_stmt.body, out);
+                break;
+            case AST_IF:
+                for (size_t c = 0; c < s->u.if_stmt.clause_count; c++) {
+                    scan_assigned_expr(s->u.if_stmt.clauses[c]->u.ternary.cond, out);
+                    scan_assigned_stmts((AstBlock *)s->u.if_stmt.clauses[c]->u.ternary.then_branch, out);
+                }
+                scan_assigned_stmts(s->u.if_stmt.else_branch, out);
+                break;
+            case AST_RETURN: if (s->u.ret.value) scan_assigned_expr(s->u.ret.value, out); break;
+            case AST_LISTCOMP: case AST_SETCOMP: scan_assigned_expr(s, out); break;
+            default: break;
+        }
+    }
+}
+
+/* v1.14.0, CORRECTED capture rule. SX's env_set updates the nearest
+ * ENCLOSING binding before creating a local (and never touches the
+ * globals scope), so a name assigned inside a nested def is a
+ * write-through CAPTURE when an enclosing non-global scope binds it -
+ * exactly the make_counter pattern. `enclosing` = names bound by the
+ * surrounding function (its own bindings + its captures); module globals
+ * are NOT enclosing bindings. Captures of nested defs fold into the same
+ * output set (transitively). */
+static void closure_capture_scan(AstNode *fn, NameSet *enclosing, NameSet *out) {
+    /* v1.14.0 corrected rule: PARAMS always shadow the enclosing scope
+     * (they are the function's own bindings); ASSIGNED names become
+     * write-through captures when an enclosing non-global scope binds
+     * them; any remaining unbound read is a capture. */
+    NameSet always_local = {0};
+    for (size_t i = 0; i < fn->u.func.param_count; i++) ns_add(&always_local, fn->u.func.params[i]);
+    if (fn->u.func.name) ns_add(&always_local, fn->u.func.name);
+    NameSet assigned = {0};
+    scan_assigned_stmts(fn->u.func.body, &assigned);
+    for (s32 i = 0; i < assigned.n; i++)
+        if (ns_has(enclosing, assigned.v[i]) && !ns_has(out, assigned.v[i]))
+            ns_add(out, assigned.v[i]);
+    /* effective locals = params/own-name + assigned names NOT shadowed */
+    NameSet bound = {0};
+    for (s32 i = 0; i < always_local.n; i++) ns_add(&bound, always_local.v[i]);
+    for (s32 i = 0; i < assigned.n; i++)
+        if (!ns_has(enclosing, assigned.v[i])) ns_add(&bound, assigned.v[i]);
+    refs_block(fn->u.func.body, &bound, out);
+    ns_free(&always_local); ns_free(&assigned); ns_free(&bound);
+}
+
+/* v1.14.0: top-level loop targets live in the globals scope too (the
+ * evaluator runs module statements with locals == globals, so a function
+ * reading the variable after the loop must see it). The loop keeps its
+ * fast local slot AND mirrors every write into the global binding. */
+static void top_global_mirror(Builder *b, const char *name, s32 val_reg, int line) {
+    if (!b->is_top) return;
+    s32 ni = intern_name(b, name);
+    emit(b, OP_SET_GLOBAL, RK_OBJ, val_reg, ni, 0, 0, 0, line);
+}
+
 /* v1.13.0 Phase B: does this for-loop iterate range(...)? */
 static bool for_is_range(AstNode *s) {
     AstNode *iter = s->u.for_stmt.iterable;
@@ -257,10 +716,129 @@ static bool for_is_range(AstNode *s) {
            strcmp(iter->u.call.callee->u.name.name, "range") == 0;
 }
 
+/* v1.14.0: walk an expression tree and pin comprehension targets (they
+ * are scoped locals exactly like for-targets). collect_stmt only saw
+ * statements, so a comprehension nested inside an expression (an
+ * assignment's value, a call argument, a condition) never got its target
+ * pinned and the builder bailed with "target is not a local". */
+static void collect_expr(Builder *b, AstNode *e);
+
+static void collect_comprehension(Builder *b, AstNode *e) {
+    if (e->u.listcomp.target->kind == AST_NAME) {
+        AstNode fake = {0};
+        fake.kind = AST_FOR;
+        fake.u.for_stmt.iterable = e->u.listcomp.iter;
+        fake.u.for_stmt.target = e->u.listcomp.target;
+        pin_local(b, e->u.listcomp.target->u.name.name,
+                  for_is_range(&fake) ? RK_I64 : RK_OBJ, -1);
+    }
+    collect_expr(b, e->u.listcomp.iter);
+    if (e->u.listcomp.cond) collect_expr(b, e->u.listcomp.cond);
+    collect_expr(b, e->u.listcomp.expr);
+    /* chained for-clauses bail at emit; walk them anyway so their
+     * targets exist if a future release lowers them */
+    if (e->u.listcomp.next) collect_comprehension(b, e->u.listcomp.next);
+}
+
+static void collect_expr(Builder *b, AstNode *e) {
+    if (!e || b->failed) return;
+    switch (e->kind) {
+        case AST_BINOP:
+            collect_expr(b, e->u.binop.lhs);
+            collect_expr(b, e->u.binop.rhs);
+            break;
+        case AST_LOGICAL:
+            collect_expr(b, e->u.logical.lhs);
+            collect_expr(b, e->u.logical.rhs);
+            break;
+        case AST_COMPARE:
+            collect_expr(b, e->u.compare.lhs);
+            collect_expr(b, e->u.compare.rhs);
+            break;
+        case AST_UNARY:
+            collect_expr(b, e->u.unary.operand);
+            break;
+        case AST_TERNARY:
+            collect_expr(b, e->u.ternary.cond);
+            collect_expr(b, e->u.ternary.then_branch);
+            collect_expr(b, e->u.ternary.else_branch);
+            break;
+        case AST_CALL:
+            collect_expr(b, e->u.call.callee);
+            for (size_t i = 0; i < e->u.call.arg_count; i++)
+                collect_expr(b, e->u.call.args[i]);
+            break;
+        case AST_INDEX:
+            collect_expr(b, e->u.index.obj);
+            if (e->u.index.index) collect_expr(b, e->u.index.index);
+            if (e->u.index.is_slice) {
+                if (e->u.index.slice_start) collect_expr(b, e->u.index.slice_start);
+                if (e->u.index.slice_stop) collect_expr(b, e->u.index.slice_stop);
+                if (e->u.index.slice_step) collect_expr(b, e->u.index.slice_step);
+            }
+            break;
+        case AST_ATTR:
+            collect_expr(b, e->u.attr.obj);
+            break;
+        case AST_LIST: case AST_TUPLE: case AST_SET: case AST_FSTRING:
+            for (size_t i = 0; i < e->u.list.count; i++)
+                collect_expr(b, e->u.list.items[i]);
+            break;
+        case AST_DICT:
+            for (size_t i = 0; i < e->u.dict.key_count; i++) {
+                collect_expr(b, e->u.dict.keys[i]);
+                collect_expr(b, e->u.dict.vals[i]);
+            }
+            break;
+        case AST_LISTCOMP: case AST_SETCOMP:
+            collect_comprehension(b, e);
+            break;
+        case AST_LAMBDA: {
+            /* v1.14.0: the lambda captures names it reads that it does
+             * not bind (its params) - mark cells in THIS function, same
+             * as a nested def. */
+            NameSet lam_bound = {0};
+            for (size_t i = 0; i < e->u.lambda.param_count; i++)
+                ns_add(&lam_bound, e->u.lambda.params[i]);
+            NameSet encl2 = {0};
+            collect_bound_stmts(&encl2, b->own_body);
+            for (s32 ci = 0; ci < b->n_caps; ci++) ns_add(&encl2, b->caps[ci]);
+            for (s32 pi = 0; pi < b->n_params_slots; pi++) ns_add(&encl2, b->slots[pi].name);
+            NameSet lam_assigned = {0};
+            scan_assigned_expr(e->u.lambda.body, &lam_assigned);
+            for (s32 i = 0; i < lam_assigned.n; i++)
+                if (ns_has(&encl2, lam_assigned.v[i])) cell_mark(b, lam_assigned.v[i]);
+            NameSet lam_eff = {0};
+            for (s32 i = 0; i < lam_bound.n; i++) ns_add(&lam_eff, lam_bound.v[i]);
+            for (s32 i = 0; i < lam_assigned.n; i++)
+                if (!ns_has(&encl2, lam_assigned.v[i])) ns_add(&lam_eff, lam_assigned.v[i]);
+                        {
+                NameSet lam_caps = {0};
+                refs_expr(e->u.lambda.body, &lam_eff, &lam_caps);
+                for (s32 i = 0; i < lam_caps.n; i++) {
+                    if (ns_has(&encl2, lam_caps.v[i])) cell_mark(b, lam_caps.v[i]);
+                    else if (sxl_ir_name_is_global(lam_caps.v[i]) || sxl_rt_builtin_lookup(lam_caps.v[i])) {
+                        /* module global / builtin: no capture needed */
+                    } else {
+                        b->failed = true;
+                        b->fail_why = "lambda captures an outer name";
+                    }
+                }
+                ns_free(&lam_caps);
+            }
+            ns_free(&lam_bound); ns_free(&encl2); ns_free(&lam_assigned); ns_free(&lam_eff);
+            break; }
+        default:
+            break;   /* leaves: literals, names */
+    }
+}
+
 static void collect_stmt(Builder *b, AstNode *s) {
     if (!s || b->failed) return;
     switch (s->kind) {
         case AST_ASSIGN: {
+            collect_expr(b, s->u.assign.value);
+            collect_expr(b, s->u.assign.target);
             if (b->is_top) break;   /* top-level names are globals, not slots */
             if (s->u.assign.target->kind != AST_NAME) break;
             IrRegKind k; s8 el = -1;
@@ -269,29 +847,101 @@ static void collect_stmt(Builder *b, AstNode *s) {
             } else {
                 k = infer_expr(b, s->u.assign.value, &el);
             }
-            pin_local(b, s->u.assign.target->u.name.name, k, el);
+            if (!gdecl_has(b, s->u.assign.target->u.name.name))
+                pin_local(b, s->u.assign.target->u.name.name, k, el);
             break; }
+        case AST_GLOBAL: case AST_NONLOCAL:
+            /* v1.14.0: `global x` routes every read/write of x in this
+             * function to the module globals scope. */
+            if (s->kind == AST_GLOBAL)
+                for (size_t k = 0; k < s->u.names_list.name_count; k++)
+                    gdecl_add(b, s->u.names_list.names[k]);
+            break;
         case AST_AUGASSIGN:
+            collect_expr(b, s->u.augassign.value);
             if (b->is_top) break;
-            if (s->u.augassign.target->kind == AST_NAME)
+            if (s->u.augassign.target->kind == AST_NAME &&
+                !gdecl_has(b, s->u.augassign.target->u.name.name))
                 pin_local(b, s->u.augassign.target->u.name.name, infer_expr(b, s->u.augassign.value, NULL), -1);
             break;
         case AST_FOR:
+            collect_expr(b, s->u.for_stmt.iterable);
             if (s->u.for_stmt.target->kind == AST_NAME)
                 pin_local(b, s->u.for_stmt.target->u.name.name,
                           for_is_range(s) ? RK_I64 : RK_OBJ, -1);
             collect_block(b, s->u.for_stmt.body);
             break;
+        case AST_FUNC: {
+            /* v1.14.0 Phase B: a nested def's unbound reads are captures.
+             * Names this function binds become cells (shared storage);
+             * names already in b->caps pass through. Module-level defs are
+             * filtered out of __top__ before this runs, so any AST_FUNC
+             * here is a def nested in control flow (or in a function). */
+            /* the def's name binds like an assignment target here */
+            if (s->u.func.name) pin_local(b, s->u.func.name, RK_OBJ, -1);
+            /* enclosing bindings of THIS function: everything it binds
+             * (upfront, including names assigned after the def) plus its
+             * own captures. Module globals are not enclosing bindings. */
+            NameSet encl = {0};
+            for (s32 pi = 0; pi < b->n_params_slots; pi++)
+                ns_add(&encl, b->slots[pi].name);   /* params bind too */
+            collect_bound_stmts(&encl, b->own_body);
+            for (s32 ci = 0; ci < b->n_caps; ci++) ns_add(&encl, b->caps[ci]);
+            NameSet caps = {0};
+            closure_capture_scan(s, &encl, &caps);
+            for (s32 i = 0; i < caps.n; i++) {
+                if (ns_has(&encl, caps.v[i])) cell_mark(b, caps.v[i]);
+                else {
+                    bool own_cap = false;
+                    for (s32 ci = 0; ci < b->n_caps; ci++)
+                        if (strcmp(b->caps[ci], caps.v[i]) == 0) { own_cap = true; break; }
+                    if (!own_cap) {
+                        /* neither a local nor one of this function's own
+                         * captures -> the scan and the collect disagree */
+                        b->failed = true;
+                        b->fail_why = "nested closure captures an outer name";
+                    }
+                }
+            }
+            ns_free(&caps);
+            break; }
+        case AST_CLASS:
+            /* v1.14.0 Phase B: module-level classes. The class name binds
+             * in the globals scope; the methods are built (and bound to
+             * the class object) at lowering time - nothing is pinned here.
+             * Classes nested inside functions keep bailing. */
+            if (!b->is_top) { b->failed = true; b->fail_why = "class definition inside a function"; }
+            break;
+        case AST_LISTCOMP: case AST_SETCOMP:
+            /* v1.14.0: comprehension targets are scoped like for-targets;
+             * the evaluator binds them in a child scope (no leak). */
+            if (s->u.listcomp.target->kind == AST_NAME) {
+                AstNode fake = {0};
+                fake.kind = AST_FOR;
+                fake.u.for_stmt.iterable = s->u.listcomp.iter;
+                fake.u.for_stmt.target = s->u.listcomp.target;
+                pin_local(b, s->u.listcomp.target->u.name.name,
+                          for_is_range(&fake) ? RK_I64 : RK_OBJ, -1);
+            }
+            break;
         case AST_WHILE:
+            collect_expr(b, s->u.while_stmt.cond);
             collect_block(b, s->u.while_stmt.body);
             break;
         case AST_IF:
-            for (size_t i = 0; i < s->u.if_stmt.clause_count; i++)
+            for (size_t i = 0; i < s->u.if_stmt.clause_count; i++) {
+                collect_expr(b, s->u.if_stmt.clauses[i]->u.ternary.cond);
                 collect_block(b, (AstBlock *)s->u.if_stmt.clauses[i]->u.ternary.then_branch);
+            }
             collect_block(b, s->u.if_stmt.else_branch);
             break;
-        case AST_EXPR_STMT: break;
-        case AST_RETURN: break;
+        case AST_EXPR_STMT:
+            for (size_t i = 0; i < s->u.block.body->count; i++)
+                collect_expr(b, s->u.block.body->items[i]);
+            break;
+        case AST_RETURN:
+            if (s->u.ret.value) collect_expr(b, s->u.ret.value);
+            break;
         default: break;   /* FUNC/CLASS/... bail later at lowering */
     }
 }
@@ -370,7 +1020,39 @@ static V emit_expr(Builder *b, AstNode *e) {
             V out = tempv(b, RK_OBJ);
             emit(b, OP_BUILD_LIST, RK_OBJ, out.r, base, cnt, 0, 0, e->loc.line);
             return out; }
+        case AST_TUPLE: {
+            /* [a, b, ...] - elements go into a CONTIGUOUS run of obj temps.
+             * Evaluate the elements first (their own lowering allocates
+             * temps), then stage each into the block. */
+            s32 cnt = (s32)e->u.list.count;
+            s32 base = b->n_o + b->t_o;      /* reserve the whole block now */
+            b->t_o += cnt > 0 ? cnt : 1;
+            for (size_t i = 0; i < e->u.list.count; i++) {
+                V v = emit_expr(b, e->u.list.items[i]);
+                if (v.k != RK_OBJ) emit(b, OP_BOX, (u8)v.k, base + (s32)i, v.r, 0, 0, 0, e->loc.line);
+                else emit(b, OP_MOV, RK_OBJ, base + (s32)i, v.r, 0, 0, 0, e->loc.line);
+            }
+            V out = tempv(b, RK_OBJ);
+            emit(b, OP_BUILD_TUPLE, RK_OBJ, out.r, base, cnt, 0, 0, e->loc.line);
+            return out; }
         case AST_NAME: {
+            /* v1.14.0 closures: a cell variable reads through its shared
+             * cell (late binding - the value may have changed since this
+             * frame started, and writes from closures must be visible) */
+            {
+                s32 cr = cell_reg(b, e->u.name.name);
+                if (cr >= 0) {
+                    V out = tempv(b, RK_OBJ);
+                    emit(b, OP_CELL_GET, RK_OBJ, out.r, cr, 0, 0, 0, e->loc.line);
+                    return out;
+                }
+            }
+            if (gdecl_has(b, e->u.name.name)) {
+                s32 ni = intern_name(b, e->u.name.name);
+                V out = tempv(b, RK_OBJ);
+                emit(b, OP_GET_GLOBAL, RK_OBJ, out.r, ni, 0, 0, 0, e->loc.line);
+                return out;
+            }
             Slot *s = slot_of(b, e->u.name.name);
             if (!s) {
                 /* v1.13.0 Phase B: a MODULE-level binding -> OP_GET_GLOBAL
@@ -485,7 +1167,20 @@ static V emit_expr(Builder *b, AstNode *e) {
             return out; }
         case AST_COMPARE: {
             CmpOpKind op = e->u.compare.op;
-            if (op == CMP_IN || op == CMP_NOTIN) { BAIL(b, "in / not-in comparison"); return (V){ RK_OBJ, 0 }; }
+            if (op == CMP_IN || op == CMP_NOTIN) {
+                /* v1.14.0 Phase B: membership via OP_IN_OP - the exact
+                 * evaluator semantics (list scan, set contains, string
+                 * substring, dict key, range scan) live in
+                 * sxl_rt_membership. Operands are dynamic (boxed). */
+                V l = emit_expr(b, e->u.compare.lhs);
+                V r = emit_expr(b, e->u.compare.rhs);
+                s32 lo = l.r, ro = r.r;
+                if (l.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)l.k, t, l.r, 0, 0, 0, e->loc.line); lo = t; }
+                if (r.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)r.k, t, r.r, 0, 0, 0, e->loc.line); ro = t; }
+                V out = tempv(b, RK_I64);
+                emit(b, OP_IN_OP, RK_I64, out.r, lo, ro, 0, op == CMP_NOTIN ? 1 : 0, e->loc.line);
+                return out;
+            }
             V l = emit_expr(b, e->u.compare.lhs);
             V r = emit_expr(b, e->u.compare.rhs);
             if (l.k == RK_I64 && r.k == RK_I64) {
@@ -529,7 +1224,46 @@ static V emit_expr(Builder *b, AstNode *e) {
         case AST_CALL:
             return emit_call(b, e);
         case AST_INDEX: {
-            if (e->u.index.is_slice) { BAIL(b, "slice expression"); return (V){ RK_OBJ, 0 }; }
+            if (e->u.index.is_slice) {
+                /* v1.14.0 Phase B: slicing via OP_SLICE - the exact
+                 * evaluator normalization lives in sxl_rt_slice; bounds
+                 * may be dynamic expressions (I64 regs; absent bounds are
+                 * flagged in imm). */
+                V obj = emit_expr(b, e->u.index.obj);
+                if (obj.k != RK_OBJ) { BAIL(b, "slice target is not an object"); return (V){ RK_OBJ, 0 }; }
+                s32 flags = 0;
+                s32 wins[3]; s32 nwin = 0;
+                if (e->u.index.slice_start) {
+                    V sv = emit_expr(b, e->u.index.slice_start);
+                    s32 sr = sv.r;
+                    if (sv.k != RK_I64) { s32 t = tempv(b, RK_I64).r; emit(b, sv.k == RK_OBJ ? OP_UNBOX : OP_F2I, RK_I64, t, sv.r, 0, 0, 0, e->loc.line); sr = t; }
+                    wins[nwin++] = sr; flags |= 1;
+                }
+                if (e->u.index.slice_stop) {
+                    V sv = emit_expr(b, e->u.index.slice_stop);
+                    s32 sr = sv.r;
+                    if (sv.k != RK_I64) { s32 t = tempv(b, RK_I64).r; emit(b, sv.k == RK_OBJ ? OP_UNBOX : OP_F2I, RK_I64, t, sv.r, 0, 0, 0, e->loc.line); sr = t; }
+                    wins[nwin++] = sr; flags |= 2;
+                }
+                if (e->u.index.slice_step) {
+                    V sv = emit_expr(b, e->u.index.slice_step);
+                    s32 sr = sv.r;
+                    if (sv.k != RK_I64) { s32 t = tempv(b, RK_I64).r; emit(b, sv.k == RK_OBJ ? OP_UNBOX : OP_F2I, RK_I64, t, sv.r, 0, 0, 0, e->loc.line); sr = t; }
+                    wins[nwin++] = sr; flags |= 4;
+                }
+
+                /* move bounds into a consecutive I64 window */
+                s32 wbase = b->n_i + b->t_i;
+                b->t_i += nwin;
+                for (s32 i = 0; i < nwin; i++) {
+                    if (wins[i] != wbase + i) {
+                        emit(b, OP_MOV, RK_I64, wbase + i, wins[i], 0, 0, 0, e->loc.line);
+                    }
+                }
+                V out = tempv(b, RK_OBJ);
+                emit(b, OP_SLICE, RK_OBJ, out.r, obj.r, wbase, flags, 0, e->loc.line);
+                return out;
+            }
             V obj = emit_expr(b, e->u.index.obj);
             V idx = emit_expr(b, e->u.index.index);
             /* typed list element when the slot annotation says so */
@@ -551,6 +1285,230 @@ static V emit_expr(Builder *b, AstNode *e) {
               emit(b, OP_INDEX_DYN, RK_OBJ, o.r, obj.r, io, 0, 0, e->loc.line);
               return o; }
             }
+        case AST_LAMBDA: {
+            /* v1.14.0 Phase B: a lambda IS a nested def with an expression
+             * body - synthesize the AST_FUNC, build it with hidden capture
+             * params, MAKE_FUNC binds the cells. */
+            AstNode *fake = lambda_to_func(e);
+            if (!fake) { BAIL(b, "lambda build failed"); return (V){ RK_OBJ, 0 }; }
+            NameSet encl3 = {0};
+            for (s32 pi = 0; pi < b->n_params_slots; pi++)
+                ns_add(&encl3, b->slots[pi].name);
+            collect_bound_stmts(&encl3, b->own_body);
+            for (s32 ci = 0; ci < b->n_caps; ci++) ns_add(&encl3, b->caps[ci]);
+            NameSet caps3 = {0};
+            closure_capture_scan(fake, &encl3, &caps3);
+            IrFunc *lf = sxl_ir_build_func_caps(fake, caps3.v, caps3.n);
+            s32 lidx = lf ? sxl_vm_registry_last() : -1;
+            ns_free(&encl3); ns_free(&caps3);
+            lambda_func_free(fake);
+            if (!lf || lidx < 0) { BAIL(b, "lambda not IR-lowerable"); return (V){ RK_OBJ, 0 }; }
+            /* the built fn's caps list order = the scan order; move THIS
+             * function's cell registers into the MAKE_FUNC window */
+            s32 ncl = lf->n_caps;
+            s32 base3 = b->n_o + b->t_o;
+            b->t_o += ncl;
+            for (s32 i = 0; i < ncl; i++) {
+                s32 cr = cell_reg(b, lf->names[lf->caps_name_idx[i]]);
+                if (cr < 0) { BAIL(b, "lambda cell missing"); return (V){ RK_OBJ, 0 }; }
+                if (cr != base3 + i) {
+                    V sv = { RK_OBJ, cr }, dv = { RK_OBJ, base3 + i };
+                    emit(b, OP_MOV, RK_OBJ, dv.r, sv.r, 0, 0, 0, e->loc.line);
+                }
+            }
+            V out = tempv(b, RK_OBJ);
+            emit(b, OP_MAKE_FUNC, RK_OBJ, out.r, lidx, ncl, base3, 0, e->loc.line);
+            return out;
+        }
+        case AST_LISTCOMP: case AST_SETCOMP: {
+            /* v1.14.0 Phase B: comprehensions. Exact evaluator semantics:
+             * fresh result container, target bound per iteration (child
+             * scope in the walker = a local slot here, no leak), optional
+             * if-condition, expr appended per truthy iteration. Chained
+             * for-clauses keep bailing (rare shape, honest diagnostic). */
+            if (e->u.listcomp.next) { BAIL(b, "nested for clauses in comprehension"); return (V){ RK_OBJ, 0 }; }
+            if (e->u.listcomp.target->kind != AST_NAME) { BAIL(b, "comprehension target unpacking"); return (V){ RK_OBJ, 0 }; }
+            Slot *ti = slot_of(b, e->u.listcomp.target->u.name.name);
+            if (!ti) { BAIL(b, "comprehension target is not a local"); return (V){ RK_OBJ, 0 }; }
+            int line = e->loc.line;
+            /* range(...) iterables take the typed I64 loop (same shape and
+             * literal-step restriction as the for-range lowering); the
+             * evaluator materializes range(...) into a VAL_RANGE whose
+             * IterState steps without indexing. */
+            AstNode fake = {0};
+            fake.kind = AST_FOR;
+            fake.u.for_stmt.iterable = e->u.listcomp.iter;
+            fake.u.for_stmt.target = e->u.listcomp.target;
+            if (for_is_range(&fake) && e->u.listcomp.iter->u.call.arg_count >= 1 &&
+                e->u.listcomp.iter->u.call.arg_count <= 3) {
+                AstNode *riter = e->u.listcomp.iter;
+                if (ti->k != RK_I64) { BAIL(b, "comprehension target is not an integer local"); return (V){ RK_OBJ, 0 }; }
+                if (riter->u.call.arg_count == 3 && riter->u.call.args[2]->kind != AST_INT) {
+                    BAIL(b, "non-literal range step"); return (V){ RK_OBJ, 0 };
+                }
+                s64 step = riter->u.call.arg_count == 3 ? riter->u.call.args[2]->u.integer.v : 1;
+                /* v1.14.0: 1-arg range(n) == range(0, n) */
+                bool one_arg = riter->u.call.arg_count == 1;
+                V acc0;
+                if (e->kind == AST_SETCOMP) {
+                    acc0 = tempv(b, RK_OBJ);
+                    emit(b, OP_BUILD_SET, RK_OBJ, acc0.r, 0, 0, 0, 0, line);
+                } else {
+                    acc0 = tempv(b, RK_OBJ);
+                    emit(b, OP_BUILD_LIST, RK_OBJ, acc0.r, 0, 0, 0, 0, line);
+                }
+                V endv = emit_expr(b, riter->u.call.args[one_arg ? 0 : 1]);
+                s32 bg;
+                if (one_arg) {
+                    bg = tempv(b, RK_I64).r;
+                    emit(b, OP_LDC_I, RK_I64, bg, 0, 0, 0, 0, line);
+                } else {
+                    V begin = emit_expr(b, riter->u.call.args[0]);
+                    bg = begin.k == RK_I64 ? begin.r : -1;
+                    if (bg < 0) { V t = tempv(b, RK_I64); emit(b, OP_UNBOX, RK_I64, t.r, begin.r, 0, 0, 0, line); bg = t.r; }
+                }
+                s32 en = endv.k == RK_I64 ? endv.r : -1;
+                if (en < 0) { V t = tempv(b, RK_I64); emit(b, OP_UNBOX, RK_I64, t.r, endv.r, 0, 0, 0, line); en = t.r; }
+                s32 hid0 = tempv(b, RK_I64).r;
+                emit(b, OP_MOV, RK_I64, hid0, bg, 0, 0, 0, line);
+                s32 cpc = fn_code(b)->n_code;
+                s32 cmpr = tempv(b, RK_I64).r;
+                if (step > 0) emit(b, OP_LT_I, RK_I64, cmpr, hid0, en, 0, 0, line);
+                else          emit(b, OP_GT_I, RK_I64, cmpr, hid0, en, 0, 0, line);
+                s32 jend0 = emit(b, OP_JMPIFNOT, RK_I64, cmpr, 0, 0, 0, 0, line);
+                push_loop(b);
+                emit(b, OP_MOV, RK_I64, ti->idx, hid0, 0, 0, 0, line);
+                if (b->is_top) {
+                    s32 tg0 = tempv(b, RK_OBJ).r;
+                    emit(b, OP_BOX, RK_I64, tg0, hid0, 0, 0, 0, line);
+                    top_global_mirror(b, e->u.listcomp.target->u.name.name, tg0, line);
+                }
+                s32 jskip0 = -1;
+                if (e->u.listcomp.cond) {
+                    V c = emit_expr(b, e->u.listcomp.cond);
+                    s32 ct = emit_truthy(b, c, line);
+                    jskip0 = emit(b, OP_JMPIFNOT, RK_I64, ct, 0, 0, 0, 0, line);
+                }
+                V val0 = emit_expr(b, e->u.listcomp.expr);
+                s32 vo0 = val0.r;
+                if (val0.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)val0.k, t, val0.r, 0, 0, 0, line); vo0 = t; }
+                if (e->kind == AST_SETCOMP) emit(b, OP_SET_ADDV, RK_OBJ, acc0.r, vo0, 0, 0, 0, line);
+                else emit(b, OP_APPEND, RK_OBJ, acc0.r, vo0, 0, 0, 0, line);
+                s32 incr0 = fn_code(b)->n_code;   /* continue + skipped-if land here */
+                if (jskip0 >= 0) fn_code(b)->code[jskip0].imm = incr0;
+                s32 stp0 = tempv(b, RK_I64).r;
+                emit(b, OP_LDC_I, RK_I64, stp0, 0, 0, step, 0, line);
+                emit(b, OP_ADD_I, RK_I64, hid0, hid0, stp0, 0, 0, line);
+                emit(b, OP_JMP, RK_I64, 0, 0, 0, cpc, 0, line);
+                s32 end0 = fn_code(b)->n_code;
+                fn_code(b)->code[jend0].imm = end0;
+                pop_loop(b, end0, incr0);
+                return acc0;
+            }
+            V acc;
+            if (e->kind == AST_SETCOMP) {
+                acc = tempv(b, RK_OBJ);
+                emit(b, OP_BUILD_SET, RK_OBJ, acc.r, 0, 0, 0, 0, line);
+            } else {
+                acc = tempv(b, RK_OBJ);
+                emit(b, OP_BUILD_LIST, RK_OBJ, acc.r, 0, 0, 0, 0, line);
+            }
+            V seqv = emit_expr(b, e->u.listcomp.iter);
+            if (seqv.k != RK_OBJ) { BAIL(b, "comprehension source is not an object"); return (V){ RK_OBJ, 0 }; }
+            s32 seqr = tempv(b, RK_OBJ).r;
+            emit(b, OP_ITER_SEQ, RK_OBJ, seqr, seqv.r, 0, 0, 0, line);
+            s32 lenr = tempv(b, RK_I64).r;
+            emit(b, OP_LEN, RK_I64, lenr, seqr, 0, 0, 0, line);
+            s32 idxr = tempv(b, RK_I64).r;
+            emit(b, OP_LDC_I, RK_I64, idxr, 0, 0, 0, 0, line);
+            s32 cond_pc = fn_code(b)->n_code;
+            s32 cmp = tempv(b, RK_I64).r;
+            emit(b, OP_LT_I, RK_I64, cmp, idxr, lenr, 0, 0, line);
+            s32 jend = emit(b, OP_JMPIFNOT, RK_I64, cmp, 0, 0, 0, 0, line);
+            push_loop(b);
+            s32 ib = tempv(b, RK_OBJ).r;
+            emit(b, OP_BOX, RK_I64, ib, idxr, 0, 0, 0, line);
+            s32 el = tempv(b, RK_OBJ).r;
+            emit(b, OP_INDEX_DYN, RK_OBJ, el, seqr, ib, 0, 0, line);
+            V tdst = { ti->k, ti->idx }, tsrc = { RK_OBJ, el };
+            emit_copy(b, tdst, tsrc, line);
+            if (b->is_top) top_global_mirror(b, e->u.listcomp.target->u.name.name, el, line);
+            if (e->u.listcomp.cond) {
+                V c = emit_expr(b, e->u.listcomp.cond);
+                s32 ct = emit_truthy(b, c, line);
+                s32 jskip = emit(b, OP_JMPIFNOT, RK_I64, ct, 0, 0, 0, 0, line);
+                V val = emit_expr(b, e->u.listcomp.expr);
+                s32 vo = val.r;
+                if (val.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)val.k, t, val.r, 0, 0, 0, line); vo = t; }
+                if (e->kind == AST_SETCOMP) emit(b, OP_SET_ADDV, RK_OBJ, acc.r, vo, 0, 0, 0, line);
+                else emit(b, OP_APPEND, RK_OBJ, acc.r, vo, 0, 0, 0, line);
+                s32 incr2 = fn_code(b)->n_code;
+                fn_code(b)->code[jskip].imm = incr2;
+                s32 one2 = tempv(b, RK_I64).r;
+                emit(b, OP_LDC_I, RK_I64, one2, 0, 0, 1, 0, line);
+                emit(b, OP_ADD_I, RK_I64, idxr, idxr, one2, 0, 0, line);
+                emit(b, OP_JMP, RK_I64, 0, 0, 0, cond_pc, 0, line);
+                s32 end2 = fn_code(b)->n_code;
+                fn_code(b)->code[jend].imm = end2;
+                pop_loop(b, end2, incr2);
+            } else {
+                V val = emit_expr(b, e->u.listcomp.expr);
+                s32 vo = val.r;
+                if (val.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)val.k, t, val.r, 0, 0, 0, line); vo = t; }
+                if (e->kind == AST_SETCOMP) emit(b, OP_SET_ADDV, RK_OBJ, acc.r, vo, 0, 0, 0, line);
+                else emit(b, OP_APPEND, RK_OBJ, acc.r, vo, 0, 0, 0, line);
+                s32 incr = fn_code(b)->n_code;
+                s32 one = tempv(b, RK_I64).r;
+                emit(b, OP_LDC_I, RK_I64, one, 0, 0, 1, 0, line);
+                emit(b, OP_ADD_I, RK_I64, idxr, idxr, one, 0, 0, line);
+                emit(b, OP_JMP, RK_I64, 0, 0, 0, cond_pc, 0, line);
+                s32 end_pc = fn_code(b)->n_code;
+                fn_code(b)->code[jend].imm = end_pc;
+                pop_loop(b, end_pc, incr);
+            }
+            return acc;
+        }
+        case AST_SET: {
+            /* v1.14.0 Phase B: set literal - reserve the element window,
+             * evaluate, build (dedup via the evaluator's set_add) */
+            s32 cnt = (s32)e->u.list.count;
+            if (cnt > 64) { BAIL(b, "set literal too large"); return (V){ RK_OBJ, 0 }; }
+            s32 base = b->n_o + b->t_o;
+            b->t_o += cnt;
+            for (s32 i = 0; i < cnt; i++) {
+                V ev = emit_expr(b, e->u.list.items[i]);
+                s32 vo = ev.r;
+                if (ev.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)ev.k, t, ev.r, 0, 0, 0, e->loc.line); vo = t; }
+                if (vo != base + i) {
+                    V sv = { RK_OBJ, vo }, dv = { RK_OBJ, base + i };
+                    emit(b, OP_MOV, RK_OBJ, dv.r, sv.r, 0, 0, 0, e->loc.line);
+                }
+            }
+            V out = tempv(b, RK_OBJ);
+            emit(b, OP_BUILD_SET, RK_OBJ, out.r, base, cnt, 0, 0, e->loc.line);
+            return out;
+        }
+        case AST_DICT: {
+            /* v1.14.0 Phase B: dict literal - (key, value) window */
+            s32 cnt = (s32)e->u.dict.key_count;
+            if (cnt > 64) { BAIL(b, "dict literal too large"); return (V){ RK_OBJ, 0 }; }
+            s32 base = b->n_o + b->t_o;
+            b->t_o += 2 * cnt;
+            for (s32 i = 0; i < cnt; i++) {
+                V kv[2] = { emit_expr(b, e->u.dict.keys[i]), emit_expr(b, e->u.dict.vals[i]) };
+                for (int half = 0; half < 2; half++) {
+                    s32 vo = kv[half].r;
+                    if (kv[half].k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)kv[half].k, t, kv[half].r, 0, 0, 0, e->loc.line); vo = t; }
+                    if (vo != base + 2 * i + half) {
+                        V sv = { RK_OBJ, vo }, dv = { RK_OBJ, base + 2 * i + half };
+                        emit(b, OP_MOV, RK_OBJ, dv.r, sv.r, 0, 0, 0, e->loc.line);
+                    }
+                }
+            }
+            V out = tempv(b, RK_OBJ);
+            emit(b, OP_BUILD_DICT, RK_OBJ, out.r, base, cnt, 0, 0, e->loc.line);
+            return out;
+        }
         case AST_ATTR: {
             /* v1.13.0 Phase B: attribute read - exact evaluator semantics */
             V recv = emit_expr(b, e->u.attr.obj);
@@ -560,8 +1518,11 @@ static V emit_expr(Builder *b, AstNode *e) {
             emit(b, OP_GET_ATTR, RK_OBJ, out.r, recv.r, mi, 0, 0, e->loc.line);
             return out;
         }
-        default:
-            BAIL(b, "unsupported expression kind");
+        default: {
+            char buf[80];
+            snprintf(buf, sizeof(buf), "unsupported expression kind %d (line %d)", e->kind, e->loc.line);
+            BAIL(b, strdup(buf));
+            return (V){ RK_OBJ, 0 }; }
             return (V){ RK_OBJ, 0 };
     }
 }
@@ -683,8 +1644,8 @@ static V emit_call(Builder *b, AstNode *e) {
          * with the call's argbase region */
         s32 argc = (s32)e->u.call.arg_count;
         if (argc > 32) { BAIL(b, "too many call arguments"); return (V){ RK_OBJ, 0 }; }
-        s32 argbase = b->n_o;
-        b->n_o += argc;
+        s32 argbase = b->n_o + b->t_o;
+        b->t_o += argc;
         for (s32 i = 0; i < argc; i++) {
             V av = emit_expr(b, e->u.call.args[i]);
             s32 vo = av.r;
@@ -711,6 +1672,16 @@ static void emit_block_stmts(Builder *b, AstBlock *blk);
 
 static void emit_assign_to(Builder *b, AstNode *target, V val, int line) {
     if (target->kind == AST_NAME) {
+        /* v1.14.0 closures: cell variables write through the shared cell */
+        {
+            s32 cr = cell_reg(b, target->u.name.name);
+            if (cr >= 0) {
+                s32 vo = val.r;
+                if (val.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)val.k, t, val.r, 0, 0, 0, line); vo = t; }
+                emit(b, OP_CELL_SET, RK_OBJ, cr, vo, 0, 0, 0, line);
+                return;
+            }
+        }
         Slot *s = slot_of(b, target->u.name.name);
         if (!s) {
             /* v1.13.0 Phase B: only module-level statements bind globals.
@@ -793,7 +1764,11 @@ static void emit_stmt(Builder *b, AstNode *s) {
                 emit_expr(b, s->u.block.body->items[0]);
             break;
         case AST_ASSIGN: {
-            if (s->u.assign.target->kind != AST_NAME && s->u.assign.target->kind != AST_INDEX) { BAIL(b, "attribute assignment"); return; }
+            /* v1.14.0: AST_ATTR targets pass through - emit_assign_to
+             * lowers them to OP_SET_ATTR (exact evaluator semantics) and
+             * bails honestly on shapes it cannot express. */
+            if (s->u.assign.target->kind != AST_NAME && s->u.assign.target->kind != AST_INDEX &&
+                s->u.assign.target->kind != AST_ATTR) { BAIL(b, "attribute assignment"); return; }
             V v = emit_expr(b, s->u.assign.value);
             emit_assign_to(b, s->u.assign.target, v, s->loc.line);
             break; }
@@ -801,6 +1776,34 @@ static void emit_stmt(Builder *b, AstNode *s) {
             BinOpKind op = s->u.augassign.op;
             AstNode *tgt = s->u.augassign.target;
             if (tgt->kind == AST_NAME) {
+                /* v1.14.0: `global x` compound assignment */
+                if (gdecl_has(b, tgt->u.name.name)) {
+                    s32 ni = intern_name(b, tgt->u.name.name);
+                    V gv = tempv(b, RK_OBJ);
+                    emit(b, OP_GET_GLOBAL, RK_OBJ, gv.r, ni, 0, 0, 0, s->loc.line);
+                    V rhs = emit_expr(b, s->u.augassign.value);
+                    s32 ro = rhs.r;
+                    if (rhs.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)rhs.k, t, rhs.r, 0, 0, 0, s->loc.line); ro = t; }
+                    V out = tempv(b, RK_OBJ);
+                    emit(b, OP_BIN_DYN, RK_OBJ, out.r, gv.r, ro, op, 0, s->loc.line);
+                    emit(b, OP_SET_GLOBAL, RK_OBJ, out.r, ni, 0, 0, 0, s->loc.line);
+                    return;
+                }
+                /* v1.14.0 closures: cell read-modify-write */
+                {
+                    s32 cr = cell_reg(b, tgt->u.name.name);
+                    if (cr >= 0) {
+                        V gv = tempv(b, RK_OBJ);
+                        emit(b, OP_CELL_GET, RK_OBJ, gv.r, cr, 0, 0, 0, s->loc.line);
+                        V rhs = emit_expr(b, s->u.augassign.value);
+                        s32 ro = rhs.r;
+                        if (rhs.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)rhs.k, t, rhs.r, 0, 0, 0, s->loc.line); ro = t; }
+                        V out = tempv(b, RK_OBJ);
+                        emit(b, OP_BIN_DYN, RK_OBJ, out.r, gv.r, ro, op, 0, s->loc.line);
+                        emit(b, OP_CELL_SET, RK_OBJ, cr, out.r, 0, 0, 0, s->loc.line);
+                        return;
+                    }
+                }
                 Slot *sl = slot_of(b, tgt->u.name.name);
                 if (!sl) {
                     /* v1.13.0 Phase B: x += v on a module-level binding,
@@ -892,15 +1895,20 @@ static void emit_stmt(Builder *b, AstNode *s) {
             if (!for_is_range(s) && s->u.for_stmt.target->kind == AST_NAME && !s->u.for_stmt.else_branch) {
                 /* v1.13.0 Phase B: for v in <list/tuple/string> - lowered
                  * with OP_LEN + OP_INDEX_DYN, which carry the exact
-                 * element-access semantics of the evaluator's iterator
-                 * for those three kinds (dict/set iteration keeps
-                 * bailing rather than silently diverging). */
+                 * evaluator's iterator: OP_ITER_SEQ normalizes dicts to
+                 * their keys and lets sets iterate their element storage;
+                 * range-valued iterables still bail (use range(...)). */
                 Slot *ti = slot_of(b, s->u.for_stmt.target->u.name.name);
                 if (!ti || ti->k != RK_OBJ) { BAIL(b, "for target is not an object local"); return; }
                 V src = emit_expr(b, iter);
                 if (src.k != RK_OBJ) { BAIL(b, "for-in source is not an object"); return; }
+                /* v1.14.0: OP_ITER_SEQ normalizes the iterable with the
+                 * evaluator's iter_next semantics (dicts yield their keys,
+                 * sets iterate their element storage) */
+                s32 seqr = tempv(b, RK_OBJ).r;
+                emit(b, OP_ITER_SEQ, RK_OBJ, seqr, src.r, 0, 0, 0, s->loc.line);
                 s32 lenr = tempv(b, RK_I64).r;
-                emit(b, OP_LEN, RK_I64, lenr, src.r, 0, 0, 0, s->loc.line);
+                emit(b, OP_LEN, RK_I64, lenr, seqr, 0, 0, 0, s->loc.line);
                 s32 idxr = tempv(b, RK_I64).r;
                 emit(b, OP_LDC_I, RK_I64, idxr, 0, 0, 0, 0, s->loc.line);
                 s32 cond_pc = fn_code(b)->n_code;
@@ -911,9 +1919,10 @@ static void emit_stmt(Builder *b, AstNode *s) {
                 s32 ib = tempv(b, RK_OBJ).r;
                 emit(b, OP_BOX, RK_I64, ib, idxr, 0, 0, 0, s->loc.line);
                 s32 el = tempv(b, RK_OBJ).r;
-                emit(b, OP_INDEX_DYN, RK_OBJ, el, src.r, ib, 0, 0, s->loc.line);
+                emit(b, OP_INDEX_DYN, RK_OBJ, el, seqr, ib, 0, 0, s->loc.line);
                 V tdst = { RK_OBJ, ti->idx }, tsrc = { RK_OBJ, el };
                 emit_copy(b, tdst, tsrc, s->loc.line);
+                if (b->is_top) top_global_mirror(b, s->u.for_stmt.target->u.name.name, el, s->loc.line);
                 emit_block_stmts(b, s->u.for_stmt.body);
                 s32 incr = fn_code(b)->n_code;      /* continue lands here */
                 s32 one = tempv(b, RK_I64).r;
@@ -928,39 +1937,181 @@ static void emit_stmt(Builder *b, AstNode *s) {
             if (iter->kind != AST_CALL || iter->u.call.callee->kind != AST_NAME ||
                 strcmp(iter->u.call.callee->u.name.name, "range") != 0 ||
                 s->u.for_stmt.else_branch || s->u.for_stmt.target->kind != AST_NAME ||
-                iter->u.call.arg_count < 2 || iter->u.call.arg_count > 3) {
+                iter->u.call.arg_count < 1 || iter->u.call.arg_count > 3) {
                 BAIL(b, "for-in over non-literal range"); return;
             }
+            /* v1.14.0: 1-arg range(n) == range(0, n) */
+            bool rng_one = iter->u.call.arg_count == 1;
             Slot *ti = slot_of(b, s->u.for_stmt.target->u.name.name);
             if (!ti || ti->k != RK_I64) { BAIL(b, "for target is not an integer local"); return; }
-            V begin = emit_expr(b, iter->u.call.args[0]);
-            V endv  = emit_expr(b, iter->u.call.args[1]);
+            V endv  = emit_expr(b, iter->u.call.args[rng_one ? 0 : 1]);
             /* step must be a literal for now */
             s64 step = 1;
             if (iter->u.call.arg_count == 3) {
                 if (iter->u.call.args[2]->kind != AST_INT) { BAIL(b, "non-literal range step"); return; }
                 step = iter->u.call.args[2]->u.integer.v;
             }
-            s32 bg = begin.k == RK_I64 ? begin.r : -1;
-            if (bg < 0) { V t = tempv(b, RK_I64); emit(b, OP_UNBOX, RK_I64, t.r, begin.r, 0, 0, 0, s->loc.line); bg = t.r; }
+            s32 bg;
+            if (rng_one) {
+                bg = tempv(b, RK_I64).r;
+                emit(b, OP_LDC_I, RK_I64, bg, 0, 0, 0, 0, s->loc.line);
+            } else {
+                V begin = emit_expr(b, iter->u.call.args[0]);
+                bg = begin.k == RK_I64 ? begin.r : -1;
+                if (bg < 0) { V t = tempv(b, RK_I64); emit(b, OP_UNBOX, RK_I64, t.r, begin.r, 0, 0, 0, s->loc.line); bg = t.r; }
+            }
             s32 en = endv.k == RK_I64 ? endv.r : -1;
             if (en < 0) { V t = tempv(b, RK_I64); emit(b, OP_UNBOX, RK_I64, t.r, endv.r, 0, 0, 0, s->loc.line); en = t.r; }
-            emit(b, OP_MOV, RK_I64, ti->idx, bg, 0, 0, 0, s->loc.line);
+            /* v1.14.0 exactness: a HIDDEN counter drives the loop; the
+             * target variable is assigned per iteration (its final value
+             * is the last assigned one, like the evaluator's iterator -
+             * never the post-increment overshoot). Cell/global mirrors
+             * happen exactly where the evaluator assigns the target. */
+            s32 hid = tempv(b, RK_I64).r;
+            emit(b, OP_MOV, RK_I64, hid, bg, 0, 0, 0, s->loc.line);
             s32 cond_pc = fn_code(b)->n_code;
             s32 cmp = tempv(b, RK_I64).r;
-            if (step > 0) emit(b, OP_LT_I, RK_I64, cmp, ti->idx, en, 0, 0, s->loc.line);
-            else          emit(b, OP_GT_I, RK_I64, cmp, ti->idx, en, 0, 0, s->loc.line);
+            if (step > 0) emit(b, OP_LT_I, RK_I64, cmp, hid, en, 0, 0, s->loc.line);
+            else          emit(b, OP_GT_I, RK_I64, cmp, hid, en, 0, 0, s->loc.line);
             s32 jend = emit(b, OP_JMPIFNOT, RK_I64, cmp, 0, 0, 0, 0, s->loc.line);
             push_loop(b);
+            /* target = hidden (slot + cell + global mirror), per iteration */
+            emit(b, OP_MOV, RK_I64, ti->idx, hid, 0, 0, 0, s->loc.line);
+            {
+                s32 cr = cell_reg(b, s->u.for_stmt.target->u.name.name);
+                if (cr >= 0) {
+                    s32 tb = tempv(b, RK_OBJ).r;
+                    emit(b, OP_BOX, RK_I64, tb, hid, 0, 0, 0, s->loc.line);
+                    emit(b, OP_CELL_SET, RK_OBJ, cr, tb, 0, 0, 0, s->loc.line);
+                }
+                if (b->is_top) {
+                    s32 tg = tempv(b, RK_OBJ).r;
+                    emit(b, OP_BOX, RK_I64, tg, hid, 0, 0, 0, s->loc.line);
+                    top_global_mirror(b, s->u.for_stmt.target->u.name.name, tg, s->loc.line);
+                }
+            }
             emit_block_stmts(b, s->u.for_stmt.body);
             s32 incr = fn_code(b)->n_code;      /* continue lands here */
             s32 stp = tempv(b, RK_I64).r;
             emit(b, OP_LDC_I, RK_I64, stp, 0, 0, step, 0, s->loc.line);
-            emit(b, OP_ADD_I, RK_I64, ti->idx, ti->idx, stp, 0, 0, s->loc.line);
+            emit(b, OP_ADD_I, RK_I64, hid, hid, stp, 0, 0, s->loc.line);
             emit(b, OP_JMP, RK_I64, 0, 0, 0, cond_pc, 0, s->loc.line);
             s32 end_pc = fn_code(b)->n_code;
             fn_code(b)->code[jend].imm = end_pc;
             pop_loop(b, end_pc, incr);
+            break; }
+        case AST_CLASS: {
+            /* v1.14.0 Phase B: module-level class. Each method builds as
+             * its own IrFunc (MAKE_FUNC), the class object is created,
+             * methods bound by name, then each base's non-overridden
+             * members are copied (the evaluator's exact inheritance) and
+             * the class name binds as a module global. Class bodies with
+             * plain statements (class attributes) keep bailing. */
+            if (!b->is_top) { BAIL(b, "class definition inside a function"); return; }
+            int line = s->loc.line;
+            for (size_t mi = 0; mi < s->u.class_def.body->count; mi++) {
+                AstNode *m = s->u.class_def.body->items[mi];
+                /* methods build; `pass` is a no-op; anything else (class
+                 * attributes, nested classes) keeps bailing honestly */
+                if (!m || (m->kind != AST_FUNC && m->kind != AST_PASS)) {
+                    BAIL(b, "class body with non-method statements");
+                    return;
+                }
+            }
+            s32 clsreg = tempv(b, RK_OBJ).r;
+            {
+                s32 ni = intern_name(b, s->u.class_def.name);
+                emit(b, OP_NEW_CLASS, RK_OBJ, clsreg, ni, 0, 0, 0, line);
+            }
+            for (size_t mi = 0; mi < s->u.class_def.body->count; mi++) {
+                AstNode *m = s->u.class_def.body->items[mi];
+                if (!m || m->kind != AST_FUNC) continue;   /* `pass` etc. */
+                NameSet mcaps = {0};
+                NameSet mencl = {0};
+                for (size_t pi = 0; pi < m->u.func.param_count; pi++)
+                    ns_add(&mencl, m->u.func.params[pi]);
+                closure_capture_scan(m, &mencl, &mcaps);
+                IrFunc *mf = sxl_ir_build_func_caps(m, mcaps.v, mcaps.n);
+                if (!mf) {
+                    char buf[256];
+                    snprintf(buf, sizeof(buf), "class method not IR-lowerable: %s: %s",
+                             s->u.class_def.name, sxl_ir_last_bail_why ? sxl_ir_last_bail_why : "?");
+                    sxl_ir_last_bail_fn = NULL; sxl_ir_last_bail_why = NULL;
+                    ns_free(&mcaps); ns_free(&mencl);
+                    BAIL(b, strdup(buf));
+                    return;
+                }
+                s32 midx = sxl_vm_registry_last();   /* exact index - duplicate method names must not collide */
+                ns_free(&mcaps); ns_free(&mencl);
+                if (midx < 0) { BAIL(b, "class method registry mismatch"); return; }
+                s32 mreg = tempv(b, RK_OBJ).r;
+                emit(b, OP_MAKE_FUNC, RK_OBJ, mreg, midx, 0, 0, 0, line);
+                s32 mni = intern_name(b, m->u.func.name);
+                emit(b, OP_ADD_METHOD, RK_OBJ, clsreg, mni, mreg, 0, 0, line);
+            }
+            for (size_t bi = 0; bi < s->u.class_def.base_count; bi++) {
+                V bv = emit_expr(b, s->u.class_def.bases[bi]);
+                if (bv.k != RK_OBJ) { BAIL(b, "base class is not an object"); return; }
+                emit(b, OP_INHERIT, RK_OBJ, clsreg, bv.r, 0, 0, 0, line);
+            }
+            emit(b, OP_SET_GLOBAL, RK_OBJ, clsreg, intern_name(b, s->u.class_def.name), 0, 0, 0, line);
+            break; }
+        case AST_FUNC: {
+            /* v1.14.0 Phase B: nested def - build it as its own IrFunc with
+             * hidden capture params, then MAKE_FUNC binds the current cell
+             * registers into a fresh closure scope (late binding: the
+             * cells are shared references). Module-level defs never reach
+             * here (__top__ filters them); defs in top-level control flow
+             * are rejected honestly - the evaluator would create them at
+             * runtime, the AOT cannot without deferring emission. */
+            /* module-level defs are filtered from __top__; anything here
+             * is a real nested def and builds exactly like one in a
+             * function body (cells work in __top__ too) */
+            NameSet encl = {0};
+            for (s32 pi = 0; pi < b->n_params_slots; pi++)
+                ns_add(&encl, b->slots[pi].name);   /* params bind too */
+            collect_bound_stmts(&encl, b->own_body);
+            for (s32 ci = 0; ci < b->n_caps; ci++) ns_add(&encl, b->caps[ci]);
+            NameSet caps = {0};
+            closure_capture_scan(s, &encl, &caps);
+            if (caps.n > 62) { ns_free(&encl); ns_free(&caps); BAIL(b, "too many closure captures"); return; }
+            IrFunc *hf = sxl_ir_build_func_caps(s, caps.v, caps.n);
+            if (!hf) {
+                sxl_ir_last_bail_fn = NULL; sxl_ir_last_bail_why = NULL;
+                ns_free(&encl); ns_free(&caps);
+                BAIL(b, "nested function not IR-lowerable");
+                return;
+            }
+            s32 hidx = sxl_vm_registry_last();   /* exact index - duplicate nested names must not collide */
+            if (hidx < 0) { ns_free(&encl); ns_free(&caps); BAIL(b, "nested function registry mismatch"); return; }
+            /* move the cell registers into a consecutive window */
+            s32 ncaps = caps.n;
+            s32 base = b->n_o + b->t_o;
+            b->t_o += ncaps;
+            for (s32 i = 0; i < ncaps; i++) {
+                s32 cr = cell_reg(b, caps.v[i]);
+                if (cr < 0) { ns_free(&encl); ns_free(&caps); BAIL(b, "closure cell missing at MAKE_FUNC"); return; }
+                if (cr != base + i) {
+                    V sv = { RK_OBJ, cr }, dv = { RK_OBJ, base + i };
+                    emit(b, OP_MOV, RK_OBJ, dv.r, sv.r, 0, 0, 0, s->loc.line);
+                }
+            }
+            ns_free(&encl); ns_free(&caps);
+            V out = tempv(b, RK_OBJ);
+            emit(b, OP_MAKE_FUNC, RK_OBJ, out.r, hidx, ncaps, base, 0, s->loc.line);
+            /* bind the def's name: a local slot if collect pinned one
+             * (assignment target), else a module-global binding */
+            {
+                Slot *ds = slot_of(b, s->u.func.name);
+                if (ds) {
+                    V dst = { ds->k, ds->idx }, srcv = { RK_OBJ, out.r };
+                    emit_copy(b, dst, srcv, s->loc.line);
+                } else {
+                    s32 vo = out.r;
+                    s32 ni = intern_name(b, s->u.func.name);
+                    emit(b, OP_SET_GLOBAL, RK_OBJ, vo, ni, 0, 0, 0, s->loc.line);
+                }
+            }
             break; }
         case AST_RETURN: {
             if (!s->u.ret.value) { emit(b, OP_RET, IR_RET_NONE, 0, 0, 0, 0, 0, s->loc.line); return; }
@@ -982,9 +2133,30 @@ static void emit_stmt(Builder *b, AstNode *s) {
         case AST_PASS: break;
         case AST_BREAK: { s32 j = emit(b, OP_JMP, RK_I64, 0, 0, 0, 0, 0, s->loc.line); mark_break(b, j); break; }
         case AST_CONTINUE: { s32 j = emit(b, OP_JMP, RK_I64, 0, 0, 0, 0, 0, s->loc.line); mark_continue(b, j); break; }
-        default:
-            BAIL(b, "unsupported statement kind (class/import/try/...)");
+        case AST_IMPORT:
+            /* v1.14.0 Phase B: import the module; plain `import X` binds
+             * the module value under X (or the alias). The from-form keeps
+             * bailing (rare shape). */
+            if (s->u.import.module) { BAIL(b, "from-import"); return; }
+            {
+                const char *bind_name = s->u.import.alias ? s->u.import.alias
+                                                          : s->u.import.names[0];
+                s32 ni = intern_name(b, s->u.import.names[0]);
+                V mv = tempv(b, RK_OBJ);
+                emit(b, OP_IMPORT, RK_OBJ, mv.r, ni, 0, 0, 0, s->loc.line);
+                s32 bi = intern_name(b, bind_name);
+                emit(b, OP_SET_GLOBAL, RK_OBJ, mv.r, bi, 0, 0, 0, s->loc.line);
+            }
             break;
+        case AST_GLOBAL: case AST_NONLOCAL:
+            /* v1.14.0: pure compile-time declarations - the read/write
+             * routing was wired at collect time; nothing to emit. */
+            break;
+        default: {
+            char buf[80];
+            snprintf(buf, sizeof(buf), "unsupported statement kind %d", s->kind);
+            BAIL(b, strdup(buf));
+            break; }
     }
 }
 
@@ -1024,6 +2196,29 @@ static void scan_globals_stmt(AstNode *s) {
             if (s->u.for_stmt.target->kind == AST_NAME) mod_global_add(s->u.for_stmt.target->u.name.name);
             scan_globals_block(s->u.for_stmt.body);
             break;
+        case AST_CLASS:
+            /* v1.14.0: the class name binds in the globals scope */
+            mod_global_add(s->u.class_def.name);
+            break;
+        case AST_IMPORT:
+            if (!s->u.import.module) {
+                mod_global_add(s->u.import.alias ? s->u.import.alias : s->u.import.names[0]);
+            } else if (s->u.import.name_count) {
+                for (size_t k = 0; k < s->u.import.name_count; k++)
+                    mod_global_add(s->u.import.names[k]);
+            }
+            break;
+        case AST_FUNC: {
+            /* v1.14.0: `global x` declarations inside any function bind x
+             * in the module scope at runtime */
+            AstBlock *fb = s->u.func.body;
+            for (size_t k = 0; fb && k < fb->count; k++) {
+                AstNode *fs = fb->items[k];
+                if (fs && fs->kind == AST_GLOBAL)
+                    for (size_t q = 0; q < fs->u.names_list.name_count; q++)
+                        mod_global_add(fs->u.names_list.names[q]);
+            }
+            break; }
         case AST_WHILE:
             scan_globals_block(s->u.while_stmt.body);
             break;
@@ -1070,33 +2265,52 @@ void sxl_ir_program_scan(AstBlock *prog) {
 }
 
 IrFunc *sxl_ir_build_func(AstNode *func_node) {
+    return sxl_ir_build_func_caps(func_node, NULL, 0);
+}
+
+/* v1.14.0: build with hidden capture params (cells). caps_names order is
+ * fixed by the caller (the capture scan of the nested def); each hidden
+ * param is an OBJ slot holding the shared cell. */
+IrFunc *sxl_ir_build_func_caps(AstNode *func_node, char **caps_names, s32 n_caps) {
     if (!func_node || func_node->kind != AST_FUNC) return NULL;
     if (!sxl_vm_enabled) return NULL;
     if (func_node->u.func.is_async) return NULL;
-    /* default parameters and closures are interpreter territory for now */
+    /* default parameters are interpreter territory for now */
     for (size_t i = 0; i < func_node->u.func.param_count; i++)
-        if (func_node->u.func.defaults[i]) return NULL;
+        if (func_node->u.func.defaults && func_node->u.func.defaults[i]) return NULL;
 
     Builder b; memset(&b, 0, sizeof(b));
     b.fname = func_node->u.func.name;
+    b.n_caps = n_caps;
+    b.caps = caps_names;
     b.fn = calloc(1, sizeof(IrFunc));
     b.fn->name = strdup(func_node->u.func.name);
     b.ret_kind = retmap_get(func_node->u.func.name);
     b.fn->ret_kind = b.ret_kind;
 
-    /* parameters */
-    b.fn->n_params = (s32)func_node->u.func.param_count;
+    /* parameters (real params, then hidden capture params - all cells) */
+    b.fn->n_params = (s32)(func_node->u.func.param_count + (size_t)n_caps);
     b.fn->param_kinds = calloc(b.fn->n_params ? b.fn->n_params : 1, sizeof(IrRegKind));
     sxl_type_arena_init(&b.types); b.have_types = true;
     for (size_t i = 0; i < func_node->u.func.param_count; i++) {
         IrRegKind k = RK_OBJ;
-        if (func_node->u.func.param_types[i])
+        /* v1.14.0: synthesized lambda nodes carry no param_types/defaults
+         * arrays - guard the derefs */
+        if (func_node->u.func.param_types && func_node->u.func.param_types[i])
             k = annot_to_kind(&b, func_node->u.func.param_types[i], NULL);
         b.fn->param_kinds[i] = k;
         /* a parameter is a named slot in its kind's register file */
         if (b.n_slots >= b.cap_slots) { b.cap_slots = b.cap_slots ? b.cap_slots * 2 : 16; b.slots = realloc(b.slots, b.cap_slots * sizeof(Slot)); }
         b.slots[b.n_slots++] = (Slot){ strdup(func_node->u.func.params[i]), k, -1, -1 };
     }
+    for (s32 i = 0; i < n_caps; i++) {
+        b.fn->param_kinds[func_node->u.func.param_count + i] = RK_OBJ;
+        if (b.n_slots >= b.cap_slots) { b.cap_slots = b.cap_slots ? b.cap_slots * 2 : 16; b.slots = realloc(b.slots, b.cap_slots * sizeof(Slot)); }
+        b.slots[b.n_slots++] = (Slot){ strdup(caps_names[i]), RK_OBJ, -1, -1 };
+    }
+    s32 n_pslots = b.n_slots;   /* param slots precede collect-discovered locals */
+    b.own_body = func_node->u.func.body;
+    b.n_params_slots = b.n_slots;
     /* collect locals (pass 1) */
     collect_block(&b, func_node->u.func.body);
     if (b.failed) goto bail;
@@ -1112,6 +2326,70 @@ IrFunc *sxl_ir_build_func(AstNode *func_node) {
     }
     b.n_i = ci; b.n_f = cf; b.n_o = co;
     b.fn->n_i64 = ci; b.fn->n_f64 = cf; b.fn->n_obj = co;
+
+    /* v1.14.0 closures: the caps list (hidden params) + this function's
+     * own cells. Every cell is an OBJ register holding a 1-element LIST
+     * created in the prologue; reads/writes of the variable go through
+     * it, and nested MAKE_FUNC ops hand the register out. Pass-through
+     * captures map to their hidden param slot directly. */
+    {
+        b.fn->n_caps = n_caps;
+        b.fn->caps_name_idx = calloc((size_t)(n_caps ? n_caps : 1), sizeof(s32));
+        for (s32 i = 0; i < n_caps; i++) {
+            /* the cap name was interned as a slot; find its name index */
+            s32 ni = -1;
+            for (s32 k = 0; k < b.fn->n_names; k++)
+                if (strcmp(b.fn->names[k], caps_names[i]) == 0) { ni = k; break; }
+            if (ni < 0) {
+                /* not interned yet (no read emitted) - intern now */
+                if (b.fn->n_names >= b.fn->cap_names) {
+                    b.fn->cap_names = b.fn->cap_names ? b.fn->cap_names * 2 : 8;
+                    b.fn->names = realloc(b.fn->names, (size_t)b.fn->cap_names * sizeof(char *));
+                }
+                ni = b.fn->n_names++;
+                b.fn->names[ni] = strdup(caps_names[i]);
+            }
+            b.fn->caps_name_idx[i] = ni;
+            /* pass-through: the cap slot IS the cell; the collect pass
+             * already marked the name - update that entry, never dup */
+            Slot *cs = slot_of(&b, caps_names[i]);
+            s32 found = -1;
+            for (s32 ci = 0; ci < b.n_cells; ci++)
+                if (strcmp(b.cells[ci].name, caps_names[i]) == 0) { found = ci; break; }
+            if (found >= 0) b.cells[found].reg = cs->idx;
+            else {
+                if (b.n_cells >= b.cap_cells) {
+                    b.cap_cells = b.cap_cells ? b.cap_cells * 2 : 8;
+                    b.cells = realloc(b.cells, (size_t)b.cap_cells * sizeof(*b.cells));
+                }
+                b.cells[b.n_cells].name = strdup(caps_names[i]);
+                b.cells[b.n_cells].reg = cs->idx;
+                b.n_cells++;
+            }
+        }
+        for (s32 i = 0; i < b.n_cells; i++) {
+            if (b.cells[i].reg >= 0) continue;   /* pass-through already wired */
+            Slot *ls = slot_of(&b, b.cells[i].name);
+            s32 reg = tempv(&b, RK_OBJ).r;
+            b.cells[i].reg = reg;
+            s32 init;
+            if (ls && (ls - b.slots) < n_pslots) {
+                /* a parameter: the cell starts holding the incoming value */
+                if (ls->k == RK_OBJ) {
+                    init = ls->idx;
+                } else {
+                    init = tempv(&b, RK_OBJ).r;
+                    emit(&b, OP_BOX, (u8)ls->k, init, ls->idx, 0, 0, 0, 0);
+                }
+            } else {
+                /* a plain local: starts as None; every assignment goes
+                 * through the cell from now on */
+                SxlValue none = {0}; none.kind = VAL_NONE;
+                init = intern_const(&b, none);
+            }
+            emit(&b, OP_NEW_CELL, RK_OBJ, reg, init, 0, 0, 0, 0);
+        }
+    }
 
     /* lower (pass 2) */
     emit_block_stmts(&b, func_node->u.func.body);

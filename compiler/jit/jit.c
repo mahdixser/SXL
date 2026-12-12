@@ -1734,7 +1734,7 @@ bool sxl_aot_emit_program(SxlAotObject *out, const char **fail_fn, const char **
     if (entry_idx < 0) entry_idx = 0;
 
     /* ---- serialize the program image ---- */
-    SxlAotImageHdr ih = { 0x494C5853u /* 'SXLI' */, 1, g_ir_registry_n, entry_idx };
+    SxlAotImageHdr ih = { 0x494C5853u /* 'SXLI' */, 2 /* v1.14.0: closure caps */, g_ir_registry_n, entry_idx };
     ab_put(&img, &ih, sizeof(ih));
     for (int idx = 0; idx < g_ir_registry_n; idx++) {
         IrFunc *fn = g_ir_registry[idx];
@@ -1759,6 +1759,9 @@ bool sxl_aot_emit_program(SxlAotObject *out, const char **fail_fn, const char **
         for (s32 k = 0; k < fn->n_names; k++) ab_str(&img, fn->names[k]);
         ab_i32(&img, fn->n_builtins);
         for (s32 k = 0; k < fn->n_builtins; k++) ab_str(&img, fn->builtins[k].name);
+        /* v1.14.0 closures: hidden capture params (name indices) */
+        ab_i32(&img, fn->n_caps);
+        for (s32 k = 0; k < fn->n_caps; k++) ab_i32(&img, fn->caps_name_idx[k]);
     }
 
     /* DEBUG (temporary): per-fn code sizes + offsets */

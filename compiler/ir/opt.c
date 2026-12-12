@@ -65,6 +65,13 @@ static bool op_impure(u8 op) {
          * CSE must never merge across them. (GET/SET_GLOBAL and LEN were
          * already listed.) */
         case OP_GET_ATTR: case OP_SET_ATTR:
+        /* v1.14.0: iteration normalization + container literals - kept
+         * out of hoisting/merging for safety (fresh allocations, dict
+         * key materialization). Closure ops share state through cells and
+         * allocate - never hoist or merge them. */
+        case OP_ITER_SEQ: case OP_BUILD_DICT: case OP_BUILD_SET: case OP_SET_ADDV:
+        case OP_NEW_CELL: case OP_CELL_GET: case OP_CELL_SET: case OP_MAKE_FUNC:
+        case OP_NEW_CLASS: case OP_ADD_METHOD: case OP_INHERIT:
         case OP_BIN_DYN: case OP_UN_DYN:
         case OP_LEN: case OP_BUILD_LIST: case OP_PRINT:
         case OP_GET_GLOBAL: case OP_SET_GLOBAL:
@@ -168,6 +175,61 @@ static void ir_uses(IrFunc *fn, IrInstr *in, s32 use[4]) {
             if (in->c > 2) use[2] = gid_o(fn, in->b + 2);
             if (in->c > 3) use[3] = gid_o(fn, in->b + 3);
             break;
+        case OP_ITER_SEQ:
+            use[0] = gid_o(fn, in->b);
+            break;
+        case OP_SET_ADDV:
+            /* mutates the set in a, reads the element from b */
+            use[0] = gid_o(fn, in->a);
+            use[1] = gid_o(fn, in->b);
+            break;
+        case OP_NEW_CELL: case OP_CELL_GET:
+            use[0] = gid_o(fn, in->b);
+            break;
+        case OP_ADD_METHOD:
+            /* class in a, method value in c (b = name index) */
+            use[0] = gid_o(fn, in->a);
+            use[1] = gid_o(fn, in->c);
+            break;
+        case OP_INHERIT:
+            /* derived in a, base in b */
+            use[0] = gid_o(fn, in->a);
+            use[1] = gid_o(fn, in->b);
+            break;
+        case OP_IN_OP:
+            /* container in b (OBJ), item in c (OBJ) */
+            use[0] = gid_o(fn, in->b);
+            use[1] = gid_o(fn, in->c);
+            break;
+        case OP_SLICE: {
+            /* obj in b (OBJ); I64 bound window at [c, c+popcount(imm)) */
+            use[0] = gid_o(fn, in->b);
+            int nbound = ((in->imm & 1) ? 1 : 0) + ((in->imm & 2) ? 1 : 0) + ((in->imm & 4) ? 1 : 0);
+            for (s32 r = in->c; r < in->c + nbound && r - in->c < 3; r++)
+                use[r - in->c] = gid_i(fn, r);
+            break; }
+        case OP_CELL_SET:
+            /* writes THROUGH the cell in a, reads the value from b */
+            use[0] = gid_o(fn, in->a);
+            use[1] = gid_o(fn, in->b);
+            break;
+        case OP_MAKE_FUNC: {
+            /* imm = argbase of the cell window [imm, imm+c); b = registry
+             * index (not a register) */
+            for (s32 r = (s32)in->imm; r < (s32)in->imm + in->c && r - (s32)in->imm < 4; r++)
+                use[r - (s32)in->imm] = gid_o(fn, r);
+            break; }
+        case OP_BUILD_DICT: case OP_BUILD_SET:
+            /* v1.14.0: same window shape as BUILD_LIST - BUILD_DICT reads
+             * 2c registers (key/value pairs). Marked here AND via the full
+             * pass_dce window below for literals larger than 4 slots. */
+            for (s32 r = in->b; r < in->b + 2 * in->c && r - in->b < 4; r++)
+                use[r - in->b] = gid_o(fn, r);
+            break;
+        case OP_BUILD_TUPLE:
+            for (s32 r = in->b; r < in->b + in->c && r - in->b < 4; r++)
+                use[r - in->b] = gid_o(fn, r);
+            break;
         case OP_JMPIF: case OP_JMPIFNOT:
             use[0] = gid_i(fn, in->a); break;
         case OP_PRINT:
@@ -244,6 +306,9 @@ static s32 dst_gid(IrFunc *fn, IrInstr *in) {
         case OP_INDEX_DYN: case OP_GET_STRCHAR: case OP_GET_GLOBAL:
         case OP_CALL_USER: case OP_CALL_BUILTIN: case OP_CALL_GNAME:
         case OP_CALL_DYN: case OP_CALL_METHOD: case OP_BIN_DYN: case OP_UN_DYN:
+        case OP_ITER_SEQ: case OP_BUILD_DICT: case OP_BUILD_SET: case OP_SET_ADDV:
+        case OP_NEW_CELL: case OP_CELL_GET: case OP_MAKE_FUNC: case OP_NEW_CLASS:
+        case OP_SLICE: case OP_BUILD_TUPLE: case OP_IMPORT:
             return gid_o(fn, in->a);
         case OP_MOV:
             /* MOV's destination is in the file named by in->k, NOT always
@@ -561,6 +626,26 @@ static int pass_dce(IrFunc *fn) {
          * four; a 20-element literal still lost elements 4.. to DCE). */
         if (fn->code[pc].op == OP_BUILD_LIST) {
             s32 base = fn->code[pc].b, cnt = fn->code[pc].c;
+            for (s32 r = base; r < base + cnt; r++)
+                if (r >= 0) { s32 g = gid_o(fn, r); if (g >= 0 && g <= G) used[g] = 1; }
+        }
+        if (fn->code[pc].op == OP_BUILD_DICT) {
+            s32 base = fn->code[pc].b, cnt = 2 * fn->code[pc].c;
+            for (s32 r = base; r < base + cnt; r++)
+                if (r >= 0) { s32 g = gid_o(fn, r); if (g >= 0 && g <= G) used[g] = 1; }
+        }
+        if (fn->code[pc].op == OP_BUILD_SET) {
+            s32 base = fn->code[pc].b, cnt = fn->code[pc].c;
+            for (s32 r = base; r < base + cnt; r++)
+                if (r >= 0) { s32 g = gid_o(fn, r); if (g >= 0 && g <= G) used[g] = 1; }
+        }
+        if (fn->code[pc].op == OP_BUILD_TUPLE) {
+            s32 base = fn->code[pc].b, cnt = fn->code[pc].c;
+            for (s32 r = base; r < base + cnt; r++)
+                if (r >= 0) { s32 g = gid_o(fn, r); if (g >= 0 && g <= G) used[g] = 1; }
+        }
+        if (fn->code[pc].op == OP_MAKE_FUNC) {
+            s32 base = (s32)fn->code[pc].imm, cnt = fn->code[pc].c;
             for (s32 r = base; r < base + cnt; r++)
                 if (r >= 0) { s32 g = gid_o(fn, r); if (g >= 0 && g <= G) used[g] = 1; }
         }

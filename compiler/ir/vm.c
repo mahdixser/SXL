@@ -52,7 +52,7 @@ void sxl_vm_registry_reset(void) {
      * is created on the next registry_add if --jit is still on. */
     if (g_jit_ctx) { sxl_jit_ctx_free(g_jit_ctx); g_jit_ctx = NULL; }
 }
-void sxl_vm_registry_add(IrFunc *fn) {
+int sxl_vm_registry_add(IrFunc *fn) {   /* v1.14.0: returns the registry index */
     if (g_fn_count >= g_fn_cap) {
         g_fn_cap = g_fn_cap ? g_fn_cap * 2 : 16;
         g_funcs = realloc(g_funcs, g_fn_cap * sizeof(IrFunc *));
@@ -79,7 +79,10 @@ void sxl_vm_registry_add(IrFunc *fn) {
         if (!g_jit_ctx) g_jit_ctx = sxl_jit_ctx_new();
         sxl_jit_compile(g_jit_ctx, fn);
     }
+    return idx;
 }
+int sxl_vm_registry_last(void) { return g_fn_count - 1; }   /* v1.14.0 */
+
 IrFunc *sxl_vm_registry_lookup(const char *name) {
     for (int i = 0; i < g_fn_count; i++)
         if (strcmp(g_funcs[i]->name, name) == 0) return g_funcs[i];
@@ -494,6 +497,88 @@ static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
             sxl_rt_error(loc, "Attribute assignment on non-instance");
             *ok = false; return -1;
         }
+        return pc + 1; }
+    case OP_ITER_SEQ: {
+        SxlValue out = sxl_rt_iter_seq(f->ro[in->b], loc, ok);
+        if (!*ok) return -1;
+        frame_set_obj(f, in->a, out);
+        return pc + 1; }
+    case OP_BUILD_DICT: {
+        SxlValue d = sxl_rt_new_dict();
+        for (s32 i = 0; i < in->c; i++)
+            sxl_rt_dict_put(d, f->ro[in->b + 2 * i], f->ro[in->b + 2 * i + 1]);
+        frame_set_obj(f, in->a, d);
+        return pc + 1; }
+    case OP_BUILD_SET: {
+        SxlValue s = sxl_rt_new_set();
+        for (s32 i = 0; i < in->c; i++)
+            sxl_rt_set_add(s, f->ro[in->b + i]);
+        frame_set_obj(f, in->a, s);
+        return pc + 1; }
+    case OP_BUILD_TUPLE: {
+        SxlValue out = sxl_rt_new_list();
+        for (s32 i = 0; i < in->c; i++)
+            sxl_rt_list_push(out, f->ro[in->b + i]);
+        out.kind = VAL_TUPLE;
+        frame_set_obj(f, in->a, out);
+        return pc + 1; }
+    case OP_SET_ADDV:
+        sxl_rt_set_add(f->ro[in->a], f->ro[in->b]);
+        return pc + 1;
+
+    /* ---- v1.14.0 Phase B: closures (cells = 1-element LIST values) ---- */
+    case OP_NEW_CELL: {
+        SxlValue cell = sxl_rt_new_list();
+        sxl_rt_list_push(cell, f->ro[in->b]);
+        frame_set_obj(f, in->a, cell);
+        return pc + 1; }
+    case OP_CELL_GET:
+        frame_set_obj(f, in->a, sxl_rt_retain(f->ro[in->b].u.obj->list[0]));
+        return pc + 1;
+    case OP_CELL_SET: {
+        SxlObject *cell = f->ro[in->a].u.obj;
+        sxl_rt_release(cell->list[0]);
+        cell->list[0] = sxl_rt_retain(f->ro[in->b]);
+        return pc + 1; }
+    case OP_MAKE_FUNC: {
+        SxlValue fv = sxl_rt_make_func_value(g_ir_registry[in->b], globals,
+                                             &f->ro[in->imm], in->c);
+        frame_set_obj(f, in->a, fv);
+        return pc + 1; }
+    case OP_NEW_CLASS: {
+        SxlValue cv = sxl_rt_new_class(globals, fn->names[in->b]);
+        frame_set_obj(f, in->a, cv);
+        return pc + 1; }
+    case OP_ADD_METHOD:
+        sxl_rt_class_add_method(f->ro[in->a], fn->names[in->b], f->ro[in->c]);
+        return pc + 1;
+    case OP_INHERIT:
+        sxl_rt_class_inherit(f->ro[in->a], f->ro[in->b]);
+        return pc + 1;
+    case OP_IMPORT: {
+        bool iok = true;
+        SxlValue mv = sxl_rt_import(fn->names[in->b], loc, &iok);
+        if (!iok) { *ok = false; return -1; }
+        frame_set_obj(f, in->a, mv);
+        return pc + 1; }
+    case OP_IN_OP: {
+        bool mok = true;
+        bool found = sxl_rt_membership(f->ro[in->b], f->ro[in->c], loc, &mok);
+        if (!mok) { *ok = false; return -1; }
+        f->ri[in->a] = in->imm ? !found : found;
+        return pc + 1; }
+    case OP_SLICE: {
+        int base = in->c;
+        bool hs = in->imm & 1, hstop = in->imm & 2, hstep = in->imm & 4;
+        /* read the window sequentially - argument evaluation order between
+         * the k++ side effects is unspecified in C */
+        sxl_i64 sv0 = hs ? f->ri[base] : 0;
+        sxl_i64 sv1 = hstop ? f->ri[base + (hs ? 1 : 0)] : 0;
+        sxl_i64 sv2 = hstep ? f->ri[base + (hs ? 1 : 0) + (hstop ? 1 : 0)] : 1;
+        SxlValue out = sxl_rt_slice(f->ro[in->b], sv0, sv1, sv2,
+                                    hs, hstop, hstep, loc, ok);
+        if (!*ok) return -1;
+        frame_set_obj(f, in->a, out);
         return pc + 1; }
     case OP_CALL_METHOD: {
         /* v1.13.0 Phase B: recv.name(args) - imm packs (name_idx << 20) | argbase */

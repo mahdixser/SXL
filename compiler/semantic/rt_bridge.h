@@ -50,6 +50,26 @@ SxlValue sxl_rt_core_method(SxlValue obj, const char *m, SxlValue *args, int n_a
 SxlValue sxl_rt_method_call(SxlValue recv, const char *m, SxlValue *args, int n_args,
                             SxlScope *globals, SxlLoc loc, bool *ok);     /* v1.13.0 */
 bool sxl_rt_attr_set(SxlValue obj, const char *name, SxlValue v);    /* v1.13.0 */
+SxlValue sxl_rt_iter_seq(SxlValue src, SxlLoc loc, bool *ok);        /* v1.14.0 */
+SxlValue sxl_rt_new_dict(void);                                       /* v1.14.0 */
+SxlValue sxl_rt_new_set(void);                                        /* v1.14.0 */
+void sxl_rt_dict_put(SxlValue d, SxlValue k, SxlValue v);             /* v1.14.0 */
+void sxl_rt_set_add(SxlValue s, SxlValue item);                       /* v1.14.0 */
+SxlValue sxl_rt_new_list(void);                                       /* v1.14.0 */
+bool sxl_rt_scope_get(SxlScope *sc, const char *name, SxlValue *out); /* v1.14.0 */
+SxlValue sxl_rt_call_ir_captures(SxlScope *globals, SxlValue fnv,
+                                 SxlValue *args, int n_args,
+                                 SxlLoc loc, bool *ok);               /* v1.14.0 */
+SxlValue sxl_rt_make_func_value(void *ir_callee, SxlScope *globals,
+                                SxlValue *cells, int n_cells);        /* v1.14.0 */
+SxlValue sxl_rt_new_class(SxlScope *globals, const char *name);       /* v1.14.0 */
+void sxl_rt_class_add_method(SxlValue cls, const char *name, SxlValue method); /* v1.14.0 */
+void sxl_rt_class_inherit(SxlValue derived, SxlValue base);           /* v1.14.0 */
+bool sxl_rt_membership(SxlValue l, SxlValue r, SxlLoc loc, bool *ok);  /* v1.14.0 */
+SxlValue sxl_rt_import(const char *name, SxlLoc loc, bool *ok);        /* v1.14.0 */
+SxlValue sxl_rt_slice(SxlValue obj, sxl_i64 start, sxl_i64 stop, sxl_i64 step,
+                      bool has_start, bool has_stop, bool has_step,
+                      SxlLoc loc, bool *ok);                          /* v1.14.0 */
 void     sxl_rt_error(SxlLoc loc, const char *fmt, ...);
 
 #endif /* SXL_RT_BRIDGE_H */

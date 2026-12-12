@@ -137,6 +137,49 @@ typedef enum {
      *   (instances only - mirrors the evaluator's assignment rule) */
     OP_GET_ATTR,
     OP_SET_ATTR,
+
+    /* v1.14.0 Phase B: a(OBJ) = the iteration sequence of objregs[b],
+     * exact iter_next semantics: LIST/TUPLE/SET iterate their element
+     * storage, STRING its characters, DICT its keys (a fresh keys list -
+     * the evaluator's dict iterator yields keys[i]); RANGE values bail
+     * (use range(...) loops). */
+    OP_ITER_SEQ,
+
+    /* v1.14.0 Phase B: literals. Window of OBJ registers [b, b+c):
+     * OP_BUILD_DICT takes (key, value) pairs (c = pair count, window 2c),
+     * OP_BUILD_SET takes c elements. Exact evaluator insert semantics. */
+    OP_BUILD_DICT,
+    OP_BUILD_SET,
+    OP_SET_ADDV,    /* v1.14.0: objregs[a].set_add(objregs[b]) - set comprehension accumulation */
+
+    /* v1.14.0 Phase B: closures. Cells are 1-element LIST values shared
+     * by reference between the defining frame and every closure that
+     * captures the variable - writes through any closure are visible to
+     * all of them (the evaluator's shared-scope late binding).
+     * OP_NEW_CELL:  a(OBJ) = cell holding objregs[b] (boxed)
+     * OP_CELL_GET:  a = unboxed?? no - a(OBJ) = the cell's current value
+     * OP_CELL_SET:  objregs[a] cell := objregs[b]
+     * OP_MAKE_FUNC: a(OBJ) = VAL_FUNC wrapping irfuncs[b] with closure
+     *               scope {caps_name_idx[i] -> objregs[imm+i]} for i<c */
+    OP_NEW_CELL,
+    OP_CELL_GET,
+    OP_CELL_SET,
+    OP_MAKE_FUNC,
+
+    /* v1.14.0 Phase B: classes.
+     * OP_NEW_CLASS:  a(OBJ) = fresh VAL_CLASS (b = name idx, for messages)
+     * OP_ADD_METHOD: objregs[a] class := method objregs[c] under names[b]
+     * OP_INHERIT:    copy objregs[b] base's non-overridden members into
+     *                objregs[a] derived class (exact evaluator loop) */
+    OP_NEW_CLASS,
+    OP_ADD_METHOD,
+    OP_INHERIT,
+    OP_IN_OP,       /* v1.14.0: a(I64) = objregs[b] in objregs[c]; imm=1 inverts (not-in) */
+    OP_BUILD_TUPLE, /* v1.14.0: a(OBJ) = tuple of the OBJ window [b, b+c) */
+    OP_IMPORT,      /* v1.14.0: a(OBJ) = module value for names[b] (VAL_MODULE) */
+    OP_SLICE,       /* v1.14.0: a(OBJ) = objregs[b][slice]; c = I64 window base
+                     * (start?,stop?,step? per imm flags), imm bits:
+                     * bit0=has_start bit1=has_stop bit2=has_step */
 } IrOp;
 
 #define IR_RET_NONE 255
@@ -187,6 +230,12 @@ typedef struct {
      * SXL_JIT_HOT_CALLS invocations - short scripts skip the compile
      * entirely, hot loops still get the native path. */
     s32 hot_calls;
+    /* v1.14.0 closures: hidden capture params appended after the real
+     * params, each an OBJ register holding a 1-element LIST cell shared
+     * with the defining scope (late binding). caps_name_idx indexes this
+     * function's names table. Serialized with the image (version 2). */
+    s32 n_caps;
+    s32 *caps_name_idx;
 } IrFunc;
 
 /* v1.13.0 Phase D: interpreter->native promotion threshold */
@@ -219,9 +268,10 @@ SxlValue sxl_vm_call(IrFunc *fn, SxlValue *args, int n_args,
 
 /* Registry of IR'd functions for the running program (vm.c). */
 void    sxl_vm_registry_reset(void);
-void    sxl_vm_registry_add(IrFunc *fn);
+int     sxl_vm_registry_add(IrFunc *fn);    /* v1.14.0: returns the index */
 IrFunc *sxl_vm_registry_lookup(const char *name);
 int     sxl_vm_registry_index(const char *name);
+int     sxl_vm_registry_last(void);         /* v1.14.0: index of the last-added fn */
 void    sxl_vm_registry_patch(IrFunc *added, int idx);
 
 /* Coverage reporting (--ir-stats). */

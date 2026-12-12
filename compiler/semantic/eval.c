@@ -37,6 +37,7 @@ static SxlScope *g_rt_globals = NULL;
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include "../ir/ir.h"   /* v1.14.0: IrFunc n_caps for closure calls */
 
 /* Phase 5c: when set (via --arena), the runtime activates a process-wide
  * scratch arena and reports its statistics alongside the IR stats. The
@@ -785,6 +786,10 @@ static bool dict_set(SxlValue dict, SxlValue key, SxlValue val) {
     o->keys[o->key_count] = k;
     o->vals[o->key_count] = value_retain(val);
     o->key_count++;
+    /* v1.14.0 fix: val_count was never incremented, so dict.values() (and
+     * everything reading val_count) returned an empty list since dicts
+     * were introduced. keys[] and vals[] grow together under key_cap. */
+    o->val_count++;
     dict_index_add_last(o);
     free(kbuf);
     return true;
@@ -2697,6 +2702,16 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
         /* Phase 1 fast path: IR-compiled functions run on the register VM.
          * Bound methods, kwargs and default parameters keep the dynamic
          * path - the IR only lowers plain positional calls. */
+        if (fn.u.obj->ir_func && !has_self && n_kwargs == 0 &&
+            ((IrFunc *)fn.u.obj->ir_func)->n_caps > 0) {
+            /* v1.14.0: closure with hidden capture params - append the
+             * cells from the closure scope and take the register path. */
+            result = sxl_rt_call_ir_captures(env->globals, fn, argvals, n_args, loc, ok);
+            if (argvals) { for (int i = 0; i < n_args; i++) value_release(argvals[i]); free(argvals); }
+            if (has_self) value_release(bound_self);
+            value_release(fn);
+            return result;
+        }
         if (fn.u.obj->ir_func && !has_self && n_kwargs == 0) {
             bool vok = true;
             SxlValue vr = sxl_vm_call(fn.u.obj->ir_func, argvals, n_args,
@@ -3295,7 +3310,8 @@ SxlValue sxl_rt_unary(int op, SxlValue v, SxlLoc loc, bool *ok) {
  * (1-char result), dicts (key lookup). Mirrors the AST_INDEX evaluator. */
 SxlValue sxl_rt_index(SxlValue obj, SxlValue idx, SxlLoc loc, bool *ok) {
     *ok = true;
-    if ((obj.kind == VAL_LIST || obj.kind == VAL_TUPLE) && idx.kind == VAL_INT) {
+    if ((obj.kind == VAL_LIST || obj.kind == VAL_TUPLE || obj.kind == VAL_SET) &&
+        idx.kind == VAL_INT) {
         sxl_i64 i = idx.u.i;
         if (i < 0) i += (sxl_i64)obj.u.obj->list_count;
         if (i < 0 || (size_t)i >= obj.u.obj->list_count) {
@@ -3408,6 +3424,219 @@ bool sxl_rt_attr_set(SxlValue obj, const char *name, SxlValue v) {
     if (obj.kind != VAL_INSTANCE) return false;
     scope_set(obj.u.obj->attrs->locals, name, v);
     return true;
+}
+
+/* v1.14.0 Phase B: the iteration sequence of a value, exact iter_next
+ * semantics - dicts yield a fresh keys list, sets/lists/tuples iterate
+ * their element storage, strings their characters. */
+/* v1.14.0 Phase B: dict/set literal construction for the IR
+ * (OP_BUILD_DICT / OP_BUILD_SET). Thin exports of the static
+ * constructors and insertors so the VM shares the exact insert
+ * semantics (stringified keys, dedup). */
+SxlValue sxl_rt_new_dict(void) { return make_dict(); }
+SxlValue sxl_rt_new_set(void)   { return make_set(); }
+void sxl_rt_dict_put(SxlValue d, SxlValue k, SxlValue v) { dict_set(d, k, v); }
+void sxl_rt_set_add(SxlValue s, SxlValue item)           { set_add(s, item); }
+SxlValue sxl_rt_new_list(void) { return make_list(); }
+bool sxl_rt_scope_get(SxlScope *sc, const char *name, SxlValue *out) {
+    return scope_get(sc, name, out);
+}
+
+/* v1.14.0 Phase B: build the VAL_FUNC for OP_MAKE_FUNC - wraps an IrFunc
+ * with a fresh closure scope holding the captured cells (late binding:
+ * the cells are shared references, not copied values). */
+/* v1.14.0 Phase B: module import for the IR's OP_IMPORT - exact mirror
+ * of import_module (the static lookup table lives in builtins.inc). */
+SxlValue sxl_rt_import(const char *name, SxlLoc loc, bool *ok) {
+    SxlLoc saved = g_err.loc;
+    g_err.loc = loc;
+    SxlValue v = import_module(name, NULL, ok);
+    g_err.loc = saved;
+    return v;
+}
+
+/* v1.14.0 Phase B: class machinery for the IR (OP_NEW_CLASS and friends).
+ * Exact mirrors of the evaluator's AST_CLASS construction: fresh class
+ * object, class_env chained to globals, methods added by name, and
+ * inheritance as a flat copy of the base's non-overridden members. */
+SxlValue sxl_rt_new_class(SxlScope *globals, const char *name) {
+    (void)name;
+    SxlObject *o = obj_new(VAL_CLASS);
+    o->class_node = NULL;
+    o->class_env = env_new(globals);
+    o->class_env->locals = scope_new(NULL);
+    SxlValue cv = {0}; cv.kind = VAL_CLASS; cv.u.obj = o;
+    return cv;
+}
+void sxl_rt_class_add_method(SxlValue cls, const char *name, SxlValue method) {
+    scope_set(cls.u.obj->class_env->locals, name, method);
+}
+/* v1.14.0 Phase B: the `in` operator with the evaluator's exact
+ * semantics (list/tuple scan via value_equals, set containment, string
+ * substring with the empty-needle rule, dict key lookup, range scan). */
+/* v1.14.0 Phase B: slicing with the evaluator's exact index rules
+ * (negative-index normalization, step-0 rejection, string/list/tuple
+ * results). start/stop normalization happens here from the has_* flags,
+ * mirroring eval_node's AST_SLICE branch line for line. */
+SxlValue sxl_rt_slice(SxlValue obj, sxl_i64 start, sxl_i64 stop, sxl_i64 step,
+                      bool has_start, bool has_stop, bool has_step,
+                      SxlLoc loc, bool *ok) {
+    if (getenv("SXL_SLICE_DEBUG"))
+        fprintf(stderr, "[slice] obj.kind=%d start=%ld stop=%ld step=%ld hs=%d hstop=%d hstep=%d\n",
+                obj.kind, (long)start, (long)stop, (long)step, has_start, has_stop, has_step);
+    *ok = true;
+    if (has_step && step == 0) {
+        set_error(loc, "Slice step must be non-zero int");
+        *ok = false;
+        return make_none();
+    }
+    if (!has_step) step = 1;
+    sxl_i64 len = 0;
+    if (obj.kind == VAL_LIST || obj.kind == VAL_TUPLE) len = (sxl_i64)obj.u.obj->list_count;
+    else if (obj.kind == VAL_STRING) len = (sxl_i64)obj.u.obj->str_len;
+    else {
+        set_error(loc, "Cannot slice this value");
+        *ok = false;
+        return make_none();
+    }
+    if (step > 0) {
+        if (!has_start) start = 0;
+        else if (start < 0) start += len;
+        if (!has_stop) stop = len;
+        else if (stop < 0) stop += len;
+        if (start < 0) start = 0;
+        if (stop > len) stop = len;
+    } else {
+        if (!has_start) start = len - 1;
+        else if (start < 0) start += len;
+        if (!has_stop) stop = -1;
+        else if (stop < 0) stop += len;
+        if (start >= len) start = len - 1;
+    }
+    SxlValue out;
+    if (obj.kind == VAL_STRING) {
+        size_t cap = 16; char *buf = malloc(cap); size_t blen = 0;
+        for (sxl_i64 i = start; step > 0 ? i < stop : i > stop; i += step) {
+            if (i < 0 || i >= len) break;
+            if (blen + 1 >= cap) { cap *= 2; buf = realloc(buf, cap); }
+            buf[blen++] = obj.u.obj->str[i];
+        }
+        out = make_string(buf, blen);
+        free(buf);
+    } else {
+        out = make_list();
+        for (sxl_i64 i = start; step > 0 ? i < stop : i > stop; i += step) {
+            if (i < 0 || i >= len) break;
+            list_push(out, obj.u.obj->list[i]);
+        }
+        if (obj.kind == VAL_TUPLE) out.kind = VAL_TUPLE;
+    }
+    return out;
+}
+
+bool sxl_rt_membership(SxlValue l, SxlValue r, SxlLoc loc, bool *ok) {
+    bool found = false;
+    if (r.kind == VAL_LIST || r.kind == VAL_TUPLE) {
+        for (size_t i = 0; i < r.u.obj->list_count; i++) {
+            bool eq; if (value_equals(l, r.u.obj->list[i], &eq) && eq) { found = true; break; }
+        }
+    } else if (r.kind == VAL_SET) {
+        found = set_contains(r, l);
+    } else if (r.kind == VAL_STRING && l.kind == VAL_STRING) {
+        if (l.u.obj->str_len == 0) found = true;
+        else if (l.u.obj->str_len <= r.u.obj->str_len) {
+            found = !!memmem(r.u.obj->str, r.u.obj->str_len,
+                             l.u.obj->str, l.u.obj->str_len);
+        }
+    } else if (r.kind == VAL_DICT) {
+        SxlValue tmp; found = dict_get(r, l, &tmp);
+    } else if (r.kind == VAL_RANGE) {
+        if (l.kind == VAL_INT) {
+            sxl_i64 st = r.u.obj->range_step;
+            for (sxl_i64 x = r.u.obj->range_start;
+                 (st > 0 ? x < r.u.obj->range_stop : x > r.u.obj->range_stop);
+                 x += st) {
+                if (x == l.u.i) { found = true; break; }
+            }
+        }
+    } else {
+        set_error(loc, "'in' on non-iterable");
+        *ok = false;
+        return false;
+    }
+    return found;
+}
+
+void sxl_rt_class_inherit(SxlValue derived, SxlValue base) {
+    SxlScope *bs = base.u.obj->class_env->locals;
+    for (size_t i = 0; i < bs->count; i++) {
+        bool already = false;
+        SxlScope *ds = derived.u.obj->class_env->locals;
+        for (size_t j = 0; j < ds->count; j++) {
+            if (strcmp(ds->names[j], bs->names[i]) == 0) { already = true; break; }
+        }
+        if (!already) scope_set(ds, bs->names[i], bs->vals[i]);
+    }
+}
+
+SxlValue sxl_rt_make_func_value(void *callee_raw, SxlScope *globals, SxlValue *cells, int n_cells) {
+    IrFunc *callee = (IrFunc *)callee_raw;
+    SxlObject *o = obj_new(VAL_FUNC);
+    o->ir_func = callee;
+    o->func_node = NULL;
+    SxlEnv *ce = env_new(globals);
+    ce->locals = scope_new(NULL);
+    for (int i = 0; i < n_cells && i < callee->n_caps; i++)
+        scope_set(ce->locals, callee->names[callee->caps_name_idx[i]], cells[i]);
+    o->closure = ce;
+    SxlValue fv = {0}; fv.kind = VAL_FUNC; fv.u.obj = o;
+    return fv;
+}
+
+/* v1.14.0 Phase B: call an ir_func that takes hidden capture params.
+ * The captured values live in the VAL_FUNC's closure scope (created by
+ * OP_MAKE_FUNC, or the evaluator's own closure env). Mirrors what
+ * sxl_vm_call binds: params[0..n_params) = real args + cells. */
+SxlValue sxl_rt_call_ir_captures(SxlScope *globals, SxlValue fnv,
+                                 SxlValue *args, int n_args, SxlLoc loc, bool *ok) {
+    IrFunc *ir = fnv.u.obj->ir_func;
+    int n_tot = n_args + ir->n_caps;
+    SxlValue *ext = (SxlValue *)malloc((size_t)(n_tot ? n_tot : 1) * sizeof(SxlValue));
+    for (int i = 0; i < n_args; i++) ext[i] = args[i];
+    for (int i = 0; i < ir->n_caps; i++) {
+        const char *cname = ir->names[ir->caps_name_idx[i]];
+        SxlValue cell;
+        SxlEnv *cl = fnv.u.obj->closure;
+        if (!cl || !scope_get(cl->locals, cname, &cell)) {
+            free(ext);
+            set_error(loc, "closure variable '%s' is not bound", cname);
+            *ok = false;
+            return make_none();
+        }
+        ext[n_args + i] = cell;   /* scope_get returns a borrowed value;
+                                     sxl_vm_call's frame keeps it alive
+                                     for the call's duration */
+    }
+    SxlValue r = sxl_vm_call(ir, ext, n_tot, globals, loc, ok);
+    free(ext);
+    return r;
+}
+
+SxlValue sxl_rt_iter_seq(SxlValue src, SxlLoc loc, bool *ok) {
+    *ok = true;
+    if (src.kind == VAL_DICT) {
+        SxlValue out = make_list();
+        for (size_t i = 0; i < src.u.obj->key_count; i++)
+            list_push(out, src.u.obj->keys[i]);
+        return out;
+    }
+    if (src.kind == VAL_LIST || src.kind == VAL_TUPLE || src.kind == VAL_SET ||
+        src.kind == VAL_STRING) {
+        return value_retain(src);
+    }
+    set_error(loc, "Cannot iterate over this value");
+    *ok = false;
+    return make_none();
 }
 
 /* ---- v1.13.0 Phase B: core-type builtin methods with VALUE args ----
@@ -3596,16 +3825,19 @@ SxlValue sxl_rt_core_method(SxlValue obj, const char *m, SxlValue *args, int n_a
             return make_none();
         }
     }
-    /* ---- dict methods ---- */
+    /* ---- dict methods ----
+     * v1.14.0 fix: dicts store keys[]/vals[] as separate arrays
+     * (SxlObject.keys / .vals, counted by key_count / val_count); the
+     * v1.13.0 draft read list[] pairs and would have returned garbage. */
     if (obj.kind == VAL_DICT) {
         if (strcmp(m, "keys") == 0 && n_args == 0) {
             SxlValue out = make_list();
-            for (size_t i = 0; i < obj.u.obj->list_count; i += 2) list_push(out, obj.u.obj->list[i]);
+            for (size_t i = 0; i < obj.u.obj->key_count; i++) list_push(out, obj.u.obj->keys[i]);
             return out;
         }
         if (strcmp(m, "values") == 0 && n_args == 0) {
             SxlValue out = make_list();
-            for (size_t i = 1; i < obj.u.obj->list_count; i += 2) list_push(out, obj.u.obj->list[i]);
+            for (size_t i = 0; i < obj.u.obj->val_count; i++) list_push(out, obj.u.obj->vals[i]);
             return out;
         }
         if (strcmp(m, "get") == 0 && (n_args == 1 || n_args == 2)) {
@@ -3638,10 +3870,27 @@ SxlValue sxl_rt_call_value(SxlScope *globals, SxlValue fn,
         return r;
     }
     if (fn.kind == VAL_FUNC) {
+        /* v1.14.0: closure with hidden capture params - MAKE_FUNC objects
+         * carry func_node == NULL, so this must run before any func_node
+         * dereference. Cells come from the object's closure scope. */
+        if (fn.u.obj->ir_func && ((IrFunc *)fn.u.obj->ir_func)->n_caps > 0) {
+            return sxl_rt_call_ir_captures(globals, fn, args, n_args, loc, ok);
+        }
         /* IR-compiled callee: run it on the VM (default args re-routed
          * through the tree-walker below). */
         if (fn.u.obj->ir_func) {
             AstNode *fnode2 = fn.u.obj->func_node;
+            if (!fnode2) {
+                /* v1.14.0: MAKE_FUNC object without captures (its unbound
+                 * reads resolved to globals) - a pure register call; the
+                 * AST path is impossible without a func_node. */
+                IrFunc *ir0 = (IrFunc *)fn.u.obj->ir_func;
+                if (n_args == ir0->n_params)
+                    return sxl_vm_call(ir0, args, n_args, globals, loc, ok);
+                set_error(loc, "function called with wrong argument count");
+                *ok = false;
+                return make_none();
+            }
             bool has_defaults = false;
             for (size_t i = 0; i < fnode2->u.func.param_count; i++)
                 if (fnode2->u.func.defaults[i]) has_defaults = true;
@@ -3700,6 +3949,20 @@ SxlValue sxl_rt_call_value(SxlScope *globals, SxlValue fn,
         inst.u.obj = o;
         SxlValue init;
         if (scope_get(fn.u.obj->class_env->locals, "__init__", &init)) {
+            /* v1.14.0: IR-compiled __init__ runs on the VM with self as
+             * param 0 (identical binding to the tree-walker's callenv) */
+            if (init.kind == VAL_FUNC && init.u.obj->ir_func) {
+                IrFunc *ir_init = (IrFunc *)init.u.obj->ir_func;
+                int n_tot = n_args + 1;
+                SxlValue *ext = (SxlValue *)malloc((size_t)n_tot * sizeof(SxlValue));
+                ext[0] = inst;
+                for (int i = 0; i < n_args; i++) ext[i + 1] = args[i];
+                bool iok = true;
+                sxl_vm_call(ir_init, ext, n_tot, globals, loc, &iok);
+                free(ext);
+                if (!iok) *ok = false;
+                return inst;
+            }
             if (init.kind == VAL_FUNC) {
                 bool iok = true;
                 SxlValue self_arg[64];
