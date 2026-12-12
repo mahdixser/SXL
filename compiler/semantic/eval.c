@@ -3474,3 +3474,24 @@ SxlBuiltinFn sxl_rt_builtin_lookup(const char *name) {
     if (v.kind != VAL_BUILTIN) return NULL;
     return v.u.obj->builtin;
 }
+
+
+/* ---- v1.12.0 AOT boot support ----
+ * The boot loader (compiler/core/aot_boot.c) needs the same runtime
+ * setup the tree-walking evaluator gives a program: a globals scope with
+ * the builtins registered, plus access to the pending runtime error. */
+SxlScope *sxl_rt_globals_init(void) {
+    SxlScope *globals = scope_new(NULL);
+    register_builtins(globals);
+    g_rt_globals = globals;
+    return globals;
+}
+
+bool sxl_error_take(SxlLoc *loc, char **msg) {
+    if (!g_err.set) return false;
+    if (loc) *loc = g_err.loc;
+    if (msg) *msg = g_err.msg;   /* ownership moves to the caller */
+    g_err.set = false;
+    g_err.msg = NULL;
+    return true;
+}

@@ -7,6 +7,11 @@
  * roadmap.
  */
 #include "common.h"
+#include "../ir/aot_reloc.h"
+#include "../ir/ir.h"
+extern IrFunc **g_ir_registry;
+extern int      g_ir_registry_n;
+void sxl_vm_registry_reset(void);
 #include "lexer.h"
 #include "parser.h"
 #include "eval.h"
@@ -348,16 +353,18 @@ static void make_temp_c_path(char *out, size_t out_sz) {
 }
 
 static int cmd_build(int argc, char **argv) {
+    /* v1.12.0 Phase A: the native AOT compiler. Pipeline: parse -> IR ->
+     * full optimizer -> SHARED code generator in object-file mode ->
+     * payload appended to the template executable. There is NO C
+     * emission anywhere in this path (the v1.10-and-earlier transpiler
+     * is deleted); a language construct the IR cannot express is a
+     * compile-time rejection with a diagnostic, never a fallback. */
     const char *file = NULL;
-    const char *out_name = NULL;     /* -o <exe> */
-    bool emit_c_only = false;        /* --emit-c: print the generated C and stop */
-    bool keep_c = false;             /* --keep-c: don't delete the temp .c file */
+    const char *out_name = NULL;
     bool verbose = false;
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) { out_name = argv[++i]; continue; }
-        if (strcmp(argv[i], "--emit-c") == 0) { emit_c_only = true; continue; }
-        if (strcmp(argv[i], "--keep-c") == 0) { keep_c = true; continue; }
-        if (strcmp(argv[i], "--verbose") == 0) { verbose = true; continue; }
+        if (strcmp(argv[i], "--verbose") == 0) { verbose = true; sxl_ir_stats = 1; continue; }
         if (argv[i][0] != '-' && !file) file = argv[i];
     }
     if (!file) { fprintf(stderr, "SXL build: no input file\n"); return SXL_EXIT_USAGE; }
@@ -366,7 +373,6 @@ static int cmd_build(int argc, char **argv) {
     char *src = read_file(file, &len);
     if (!src) { fprintf(stderr, "SXL: cannot open '%s'\n", file); return SXL_EXIT_NOTFOUND; }
 
-    /* Lex + parse. Native mode reuses the same front end as the interpreter. */
     if (verbose) fprintf(stderr, "[sxl] lexing %s\n", file);
     SxlLexResult lr = sxl_lex(src, file);
     if (lr.error) { print_error("Lexing Error", file, lr.error_loc, lr.error); sxl_lex_free(&lr); free(src); return SXL_EXIT_COMPILE; }
@@ -374,93 +380,119 @@ static int cmd_build(int argc, char **argv) {
     SxlParseResult pr = sxl_parse(lr.tokens.items, lr.tokens.count, file);
     if (pr.error.message) { print_error("Syntax Error", file, pr.error.loc, pr.error.message); sxl_parse_free(&pr); sxl_lex_free(&lr); free(src); return SXL_EXIT_COMPILE; }
 
-    /* Emit C. The emitter walks the typed AST and writes a standalone .c file.
-     * If it reports any errors (unsupported node, missing annotation, etc.)
-     * we stop: the emitted C would be incomplete. The user can re-run with
-     * --emit-c to inspect the partial output, but we never compile it. */
-    if (verbose) fprintf(stderr, "[sxl] lowering to C\n");
-    /* For --emit-c we write to stdout; otherwise to a temp file. */
-    FILE *c_out = NULL;
-    char c_path[1024] = {0};
-    if (emit_c_only) {
-        c_out = stdout;
-    } else {
-        make_temp_c_path(c_path, sizeof(c_path));
-        c_out = fopen(c_path, "w");
-        if (!c_out) {
-            fprintf(stderr, "SXL: cannot write temp C file %s\n", c_path);
-            sxl_parse_free(&pr); sxl_lex_free(&lr); free(src);
-            return SXL_EXIT_COMPILE;
+    /* Lower every function plus the top-level statements to IR. The
+     * optimzer runs inside sxl_ir_build_* (Phase 2 pipeline). A lowering
+     * bail is a hard rejection: list every reason, never fall back. */
+    sxl_vm_registry_reset();
+    sxl_vm_stats_reset();
+    if (verbose) fprintf(stderr, "[sxl] lowering to typed IR\n");
+    sxl_ir_program_scan(pr.program);
+    typedef struct { const char *fn; const char *why; } Bail;
+    Bail bails[128]; int n_bails = 0;
+    for (size_t i = 0; i < pr.program->count; i++) {
+        AstNode *s = pr.program->items[i];
+        if (s->kind != AST_FUNC) continue;
+        sxl_ir_last_bail_fn = NULL; sxl_ir_last_bail_why = NULL;
+        IrFunc *fn = sxl_ir_build_func(s);
+        if (!fn) {
+            if (n_bails < 128) {
+                bails[n_bails].fn = sxl_ir_last_bail_fn ? sxl_ir_last_bail_fn : s->u.func.name;
+                bails[n_bails].why = sxl_ir_last_bail_why ? sxl_ir_last_bail_why : "not IR-lowerable";
+                n_bails++;
+            }
         }
     }
-    int nerrs = sxl_c_emit_program(pr.program, file, c_out, c_emit_error_sink, NULL);
-    if (c_out != stdout) fclose(c_out);
+    sxl_ir_last_bail_fn = NULL; sxl_ir_last_bail_why = NULL;
+    sxl_ir_build_top(pr.program);
+    if (sxl_ir_last_bail_why) {
+        if (n_bails < 128) {
+            bails[n_bails].fn = sxl_ir_last_bail_fn ? sxl_ir_last_bail_fn : "__top__";
+            bails[n_bails].why = sxl_ir_last_bail_why;
+            n_bails++;
+        }
+    }
+    if (n_bails > 0) {
+        fprintf(stderr, "SXL build: %d function(s) cannot be compiled to native code\n", n_bails);
+        for (int i = 0; i < n_bails; i++)
+            fprintf(stderr, "  - %s: %s\n", bails[i].fn, bails[i].why);
+        fprintf(stderr, "SXL build: the AOT compiler never falls back to another backend;\n"
+                        "  run this program with 'sxl run' (JIT + evaluator) instead.\n");
+        sxl_parse_free(&pr); sxl_lex_free(&lr); free(src);
+        return SXL_EXIT_COMPILE;
+    }
+
+    /* Shared codegen, object-file mode. */
+    if (verbose) fprintf(stderr, "[sxl] generating native code (shared AOT/JIT backend)\n");
+    SxlAotObject obj;
+    const char *fail_fn = NULL, *fail_why = NULL;
+    if (!sxl_aot_emit_program(&obj, &fail_fn, &fail_why)) {
+        fprintf(stderr, "SXL build: code generation failed for %s: %s\n", fail_fn, fail_why);
+        sxl_parse_free(&pr); sxl_lex_free(&lr); free(src);
+        return SXL_EXIT_COMPILE;
+    }
+
+    /* Find the template executable (the runtime this payload is appended
+     * to - prebuilt toolchain code, statically containing the SXL runtime:
+     * evaluator, VM, JIT helpers, arena). Never generated per program. */
+    char tpl_path[1024] = {0};
+    const char *env_tpl = getenv("SXL_TEMPLATE");
+    if (env_tpl && *env_tpl) {
+        snprintf(tpl_path, sizeof(tpl_path), "%s", env_tpl);
+    } else {
+        char argv0[1024];
+        ssize_t n = readlink("/proc/self/exe", argv0, sizeof(argv0) - 1);
+        if (n <= 0) { fprintf(stderr, "SXL build: cannot locate the sxlrt template\n"); return SXL_EXIT_COMPILE; }
+        argv0[n] = 0;
+        char *slash = strrchr(argv0, '/');
+        snprintf(tpl_path, sizeof(tpl_path), "%.*s/sxlrt", (int)(slash ? slash - argv0 : (ssize_t)n), slash ? argv0 : ".");
+    }
+    FILE *tpl = fopen(tpl_path, "rb");
+    if (!tpl) {
+        fprintf(stderr, "SXL build: template executable '%s' not found (build it with 'make sxlrt')\n", tpl_path);
+        free(obj.code); free(obj.image); free(obj.relocs);
+        sxl_parse_free(&pr); sxl_lex_free(&lr); free(src);
+        return SXL_EXIT_COMPILE;
+    }
+    fseek(tpl, 0, SEEK_END);
+    long tpl_len = ftell(tpl);
+    fseek(tpl, 0, SEEK_SET);
+    unsigned char *tpl_buf = malloc((size_t)tpl_len);
+    if (!tpl_buf || fread(tpl_buf, 1, (size_t)tpl_len, tpl) != (size_t)tpl_len) {
+        fprintf(stderr, "SXL build: cannot read template '%s'\n", tpl_path);
+        fclose(tpl); free(tpl_buf);
+        free(obj.code); free(obj.image); free(obj.relocs);
+        sxl_parse_free(&pr); sxl_lex_free(&lr); free(src);
+        return SXL_EXIT_COMPILE;
+    }
+    fclose(tpl);
+
+    /* Assemble the capsule: template + [payload hdr | code | image] + trailer. */
+    size_t payload_len = sizeof(SxlAotPayloadHdr) + obj.code_len + obj.image_len;
+    size_t out_len = (size_t)tpl_len + payload_len + sizeof(SxlAotTrailer);
+    unsigned char *out_buf = malloc(out_len);
+    if (!out_buf) { free(tpl_buf); free(obj.code); free(obj.image); free(obj.relocs); return SXL_EXIT_COMPILE; }
+    memcpy(out_buf, tpl_buf, (size_t)tpl_len);
+    unsigned char *w = out_buf + tpl_len;
+    SxlAotPayloadHdr ph = { (uint32_t)obj.code_len, (uint32_t)obj.image_len };
+    memcpy(w, &ph, sizeof(ph)); w += sizeof(ph);
+    memcpy(w, obj.code, obj.code_len); w += obj.code_len;
+    memcpy(w, obj.image, obj.image_len); w += obj.image_len;
+    SxlAotTrailer tr = { SXL_AOT_TRAILER_MAGIC, (uint32_t)tpl_len, (uint32_t)payload_len, 0 };
+    memcpy(w, &tr, sizeof(tr));
+
+    const char *out = out_name ? out_name : "a.sxlout";
+    FILE *of = fopen(out, "wb");
+    if (!of) { fprintf(stderr, "SXL build: cannot write '%s'\n", out); return SXL_EXIT_COMPILE; }
+    fwrite(out_buf, 1, out_len, of);
+    fclose(of);
+    chmod(out, 0755);
+
+    printf("[aot] %s: %d functions, %zu code bytes, %zu relocs, entry=%s\n",
+           out, g_ir_registry_n, obj.code_len, obj.n_relocs,
+           g_ir_registry[obj.entry_idx] ? g_ir_registry[obj.entry_idx]->name : "?");
+
+    free(out_buf); free(tpl_buf); free(obj.code); free(obj.image); free(obj.relocs);
     sxl_parse_free(&pr); sxl_lex_free(&lr); free(src);
-
-    if (nerrs > 0) {
-        fprintf(stderr, "SXL: %d native codegen error(s) in %s\n", nerrs, file);
-        if (!emit_c_only && !keep_c) remove(c_path);
-        return SXL_EXIT_COMPILE;
-    }
-    if (emit_c_only) return SXL_EXIT_OK;
-
-    /* Invoke the system C compiler to produce the native executable. */
-    const char *cc = find_c_compiler();
-    if (!cc) {
-        fprintf(stderr, "SXL: no C compiler found (tried cc, gcc, clang, tcc)\n");
-        fprintf(stderr, "     install one, or use `sxl build --emit-c %s` to get the C source\n", file);
-        if (!keep_c) remove(c_path);
-        return SXL_EXIT_COMPILE;
-    }
-    /* Default output name: <inputstem> (no extension) in the current dir.
-     * Handle both / and \ as path separators for cross-platform correctness. */
-    char default_out[1024];
-    if (!out_name) {
-        const char *base = strrchr(file, '/');
-#ifdef _WIN32
-        const char *bs = strrchr(file, '\\');
-        if (bs && (!base || bs > base)) base = bs;
-#endif
-        base = base ? base + 1 : file;
-        strncpy(default_out, base, sizeof(default_out) - 1);
-        default_out[sizeof(default_out) - 1] = 0;
-        char *dot = strrchr(default_out, '.');
-        if (dot) *dot = 0;
-#ifdef _WIN32
-        /* On Windows the executable conventionally has an .exe suffix. */
-        strncat(default_out, ".exe", sizeof(default_out) - strlen(default_out) - 1);
-#endif
-        out_name = default_out;
-    }
-    char cmd[4096];
-    /* -fwrapv: SXL integer arithmetic wraps (two's complement), matching
-     * the interpreter and the JIT. Without it, signed overflow is UB in C
-     * and GCC -O2 may assume it never happens, giving different results
-     * than `sxl run` (found via the mix() hash benchmark in v1.8.0). */
-    snprintf(cmd, sizeof(cmd), "%s -O2 -fwrapv -Wall -Wextra -std=c17 \"%s\" -o \"%s\" -lm 2>&1",
-             cc, c_path, out_name);
-    if (verbose) fprintf(stderr, "[sxl] compiling: %s\n", cmd);
-    /* Capture compiler output so we can surface real C errors to the user. */
-    FILE *pp = sxl_popen(cmd, "r");
-    if (!pp) {
-        fprintf(stderr, "SXL: cannot run '%s'\n", cc);
-        if (!keep_c) remove(c_path);
-        return SXL_EXIT_COMPILE;
-    }
-    char line[512];
-    bool had_cc_output = false;
-    while (fgets(line, sizeof(line), pp)) {
-        if (!had_cc_output) { fprintf(stderr, "C compiler output:\n"); had_cc_output = true; }
-        fputs(line, stderr);
-    }
-    int rc = sxl_pclose(pp);
-    if (rc != 0) {
-        fprintf(stderr, "SXL: C compiler failed (exit %d)\n", rc);
-        if (!keep_c) remove(c_path);
-        return SXL_EXIT_COMPILE;
-    }
-    if (!keep_c) remove(c_path);
-    printf("Built native executable: %s  (via %s -O2 -fwrapv)\n", out_name, cc);
     return SXL_EXIT_OK;
 }
 
@@ -656,6 +688,11 @@ static int cmd_welcome(void) {
 }
 
 int main(int argc, char **argv) {
+    /* v1.12.0: an `sxl build` product is this same binary family with an
+     * appended program payload. When present, this process IS the user's
+     * compiled program - run it and exit. */
+    int aot_rc = sxl_aot_try_run_appended();
+    if (aot_rc != -2) return aot_rc;
     if (argc < 2) {
         /* No arguments. If launched interactively (e.g. by double-clicking
          * sxl.exe on Windows), show a friendly menu instead of printing help

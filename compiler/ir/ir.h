@@ -41,6 +41,12 @@ typedef struct {
     s64      *ri;
     f64      *rf;
     SxlValue *ro;
+    /* v1.12.0: error location + ok flag travel IN the frame instead of
+     * prologue stack slots - the generated code reads them at [f+24] /
+     * [f+32], which removes the whole class of stack-slot misreads and
+     * makes JIT and AOT emissions identical. */
+    SxlLoc   *loc;
+    bool     *ok;
 } SxlVmFrame;
 
 /* ---- register kinds ---- */
@@ -173,6 +179,9 @@ typedef struct {
  * Lower a function AST to IR. Returns NULL when the body uses constructs
  * the IR cannot express - the caller keeps the tree-walking path. */
 IrFunc *sxl_ir_build_func(AstNode *func_node);
+IrFunc *sxl_ir_build_top(AstBlock *prog);              /* v1.12.0: top-level -> __top__ */
+extern const char *sxl_ir_last_bail_fn;                /* v1.12.0: last lowering bail reason */
+extern const char *sxl_ir_last_bail_why;
 
 /* Scan a module-level block for annotated return kinds (call once before
  * building any function). */

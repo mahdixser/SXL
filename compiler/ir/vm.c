@@ -399,6 +399,11 @@ static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
                 sxl_rt_error(loc, "Undefined variable: %s, line %d", nm, in->line);
                 *ok = false; return -1;
             }
+            callee_v = sxl_rt_retain(callee_v);   /* scope_get is borrowed; the
+                                                     release below must pair with
+                                                     OUR own ref (fixed in v1.12.0:
+                                                     this released the scope's ref
+                                                     and freed builtins) */
             int cnt = in->c;
             SxlValue *av = ARGV((s32)in->imm, cnt);
             r = sxl_rt_call_value(globals, callee_v, av, cnt, loc, &cok);
@@ -554,6 +559,8 @@ SxlValue sxl_vm_call(IrFunc *fn, SxlValue *args, int n_args,
                 + (size_t)(fn->n_obj  ? fn->n_obj  : 1) * sizeof(SxlValue);
     char *base = frame_acquire(need);
     VmFrame f;
+    f.loc = &loc;
+    f.ok  = ok;
     f.ri = (s64 *)base;
     f.rf = (f64 *)(base + (size_t)(fn->n_i64 ? fn->n_i64 : 1) * sizeof(s64));
     f.ro = (SxlValue *)(base + (size_t)(fn->n_i64 ? fn->n_i64 : 1) * sizeof(s64)

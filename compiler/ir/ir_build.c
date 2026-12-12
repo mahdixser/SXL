@@ -953,6 +953,8 @@ IrFunc *sxl_ir_build_func(AstNode *func_node) {
     return b.fn;
 
 bail:
+    sxl_ir_last_bail_fn = b.fname;
+    sxl_ir_last_bail_why = b.fail_why ? b.fail_why : "?";
     if (sxl_ir_stats)
         fprintf(stderr, "[ir] %s: not compiled - %s\n", b.fname, b.fail_why ? b.fail_why : "?");
     if (b.have_types) sxl_type_arena_free(&b.types);
@@ -966,4 +968,88 @@ bail:
     for (s32 i = 0; i < b.n_slots; i++) free(b.slots[i].name);
     free(b.slots);
     return NULL;
+}
+
+
+/* ---- v1.12.0: top-level program lowering ----
+ * `sxl run` always executes top-level statements on the tree-walking
+ * evaluator; the AOT compiler has no evaluator, so the program's
+ * top-level statements are lowered into a synthetic zero-parameter
+ * function (`__top__`) by the same builder. Function definitions are
+ * lowered separately; anything else the IR cannot express (class defs,
+ * imports, ...) bails and `sxl build` rejects the program with the
+ * reason - it never falls back to another backend. */
+const char *sxl_ir_last_bail_fn  = NULL;
+const char *sxl_ir_last_bail_why = NULL;
+
+IrFunc *sxl_ir_build_top(AstBlock *prog) {
+    if (!sxl_vm_enabled) return NULL;
+    /* filter out function definitions; everything else stays */
+    AstBlock filtered = {0};
+    for (size_t i = 0; i < prog->count; i++)
+        if (prog->items[i]->kind != AST_FUNC) {
+            if (filtered.count >= filtered.capacity) {
+                filtered.capacity = filtered.capacity ? filtered.capacity * 2 : 16;
+                filtered.items = realloc(filtered.items, filtered.capacity * sizeof(AstNode *));
+            }
+            filtered.items[filtered.count++] = prog->items[i];
+        }
+
+    Builder b; memset(&b, 0, sizeof(b));
+    b.fname = "__top__";
+    b.fn = calloc(1, sizeof(IrFunc));
+    b.fn->name = strdup("__top__");
+    b.ret_kind = RK_OBJ;
+    b.fn->ret_kind = RK_OBJ;
+    b.fn->n_params = 0;
+    b.fn->param_kinds = calloc(1, sizeof(IrRegKind));
+    sxl_type_arena_init(&b.types); b.have_types = true;
+
+    collect_block(&b, &filtered);
+    if (!b.failed) {
+        /* assign register indices per kind, in discovery order - same as
+         * sxl_ir_build_func; without this every slot keeps idx -1 and the
+         * emitted code indexes garbage registers */
+        s32 ci = 0, cf = 0, co = 0;
+        for (s32 i = 0; i < b.n_slots; i++) {
+            switch (b.slots[i].k) {
+                case RK_I64: b.slots[i].idx = ci++; break;
+                case RK_F64: b.slots[i].idx = cf++; break;
+                default:     b.slots[i].idx = co++; break;
+            }
+        }
+        b.n_i = ci; b.n_f = cf; b.n_o = co;
+        emit_block_stmts(&b, &filtered);
+    }
+    free(filtered.items);
+    if (b.failed) {
+        sxl_ir_last_bail_fn = "__top__";
+        sxl_ir_last_bail_why = b.fail_why ? b.fail_why : "unsupported top-level statement";
+        sxl_type_arena_free(&b.types);
+        free(b.fn->name); free(b.fn->code); free(b.fn->consts);
+        for (s32 i = 0; i < b.fn->n_names; i++) free(b.fn->names[i]);
+        free(b.fn->names);
+        for (s32 i = 0; i < b.fn->n_builtins; i++) free(b.fn->builtins[i].name);
+        free(b.fn->builtins);
+        free(b.fn->param_kinds);
+        free(b.fn);
+        for (s32 i = 0; i < b.n_slots; i++) free(b.slots[i].name);
+        free(b.slots);
+        return NULL;
+    }
+    emit(&b, OP_RET, IR_RET_NONE, 0, 0, 0, 0, 0, 1);
+    b.fn->n_i64 = b.n_i + b.t_i;
+    b.fn->n_f64 = b.n_f + b.t_f;
+    b.fn->n_obj = b.n_o + b.t_o;
+    b.fn->n_const_i = b.n_ic;
+    b.fn->const_i_vals = malloc(b.n_ic ? b.n_ic * sizeof(s64) : 1);
+    b.fn->const_i_regs = malloc(b.n_ic ? b.n_ic * sizeof(s32) : 1);
+    for (s32 i = 0; i < b.n_ic; i++) {
+        b.fn->const_i_vals[i] = b.ic[i].v;
+        b.fn->const_i_regs[i] = b.ic[i].r;
+    }
+    sxl_type_arena_free(&b.types);
+    sxl_ir_opt(b.fn);
+    sxl_vm_registry_add(b.fn);
+    return b.fn;
 }

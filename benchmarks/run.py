@@ -52,6 +52,8 @@ def variants():
     out = []
     for b in BENCHES:
         out.append(("sxl-vm", b, ["./sxl", "run", f"benchmarks/src/{b}.sx"], None))
+        # v1.12.0: the native AOT backend (shared codegen, no C transpilation)
+        out.append(("sxl-aot", b, [f"benchmarks/bin/{b}_aot"], None))
         out.append(("sxl-native", b, [f"benchmarks/bin/{b}_sxl", "run", f"benchmarks/src/{b}.sx"], None))
         out.append(("c", b, None, f"benchmarks/bin/{b}"))
         out.append(("python", b, ["python3", f"benchmarks/src/{b}.py"], None))
@@ -85,10 +87,10 @@ def main():
     for b in BENCHES:
         build_c(b)
         build_rust(b)
-        # sxl native: AOT compile the same benchmark source.
-        native = os.path.join(HERE, "bin", b + "_sxl")
-        os.makedirs(os.path.dirname(native), exist_ok=True)
-        subprocess.run(["./sxl", "build", "-o", native, f"benchmarks/src/{b}.sx"],
+        # v1.12.0: AOT-compile every benchmark with the native backend.
+        aot = os.path.join(HERE, "bin", b + "_aot")
+        os.makedirs(os.path.dirname(aot), exist_ok=True)
+        subprocess.run(["./sxl", "build", "-o", aot, f"benchmarks/src/{b}.sx"],
                        capture_output=True, text=True)
 
     results = []

@@ -51,3 +51,7 @@ void     sxl_rt_error(SxlLoc loc, const char *fmt, ...);
 /* v1.11.0 JIT: free an object whose refcount was already decremented to
  * zero by inline machine code (native GET_LIST_O fast path). */
 void sxl_rt_release_assume_zero(SxlObject *o);
+
+/* ---- v1.12.0 AOT boot support (eval.c) ---- */
+SxlScope *sxl_rt_globals_init(void);                    /* globals + builtins (register_builtins) */
+bool sxl_error_take(SxlLoc *loc, char **msg);           /* pending runtime error */
