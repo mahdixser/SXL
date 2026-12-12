@@ -682,6 +682,8 @@ static AstNode *parse_fstring(Parser *p, const SxlToken *t) {
     return node;
 }
 
+static AstNode *parse_postfix(Parser *p);
+
 static AstNode *parse_atom(Parser *p) {
     const SxlToken *t = peek(p);
     switch (t->kind) {
@@ -710,11 +712,14 @@ static AstNode *parse_atom(Parser *p) {
         case T_NAME:   advance(p); return ast_name(p->arena, t->name, t->name_len, t->loc);
         case T_MOVE: {
             /* `move <expr>` - explicit ownership transfer expression. The
-             * inner expr is parsed at the same precedence level as any
-             * atom, so `move x` and `move xs[i]` both work; `move` itself
-             * is a prefix marker, not an operator. */
+             * inner expr is parsed at postfix precedence so `move x` and
+             * `move xs[i]` both move the postfix expression itself
+             * (v1.7.0 parsed only the atom here, so `move xs[i]` was
+             * silently `(move xs)[i]` - moving the whole container and
+             * then indexing it. Fixed in v1.10.0). Arithmetic still binds
+             * looser: `move x + 1` is `(move x) + 1`. */
             SxlLoc loc = advance(p)->loc;
-            AstNode *inner = parse_atom(p);
+            AstNode *inner = parse_postfix(p);
             return ast_move(p->arena, inner, loc);
         }
         case T_FSTRING: {
