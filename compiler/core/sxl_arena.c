@@ -117,6 +117,12 @@ static __thread SxlArenaScope *g_scope = NULL;
 static __thread SxlArena g_default_arena;
 static __thread bool g_default_arena_inited = false;
 
+/* Eviction callback (implemented by the evaluator): called for every
+ * object still registered in a scope when the scope is left. */
+static SxlArenaEvictFn g_evict = NULL;
+
+void sxl_arena_set_evict(SxlArenaEvictFn fn) { g_evict = fn; }
+
 SxlArenaScope *sxl_arena_enter(SxlArena *a) {
     if (!a) {
         if (!g_default_arena_inited) {
@@ -130,6 +136,7 @@ SxlArenaScope *sxl_arena_enter(SxlArena *a) {
     s->saved_head = a->head;
     s->saved_used = a->head ? a->head->used : 0;
     s->parent = g_scope;
+    s->objs_head = NULL;
     g_scope = s;
     return s;
 }
@@ -137,6 +144,18 @@ SxlArenaScope *sxl_arena_enter(SxlArena *a) {
 void sxl_arena_leave(SxlArenaScope *scope) {
     if (!scope) return;
     SxlArena *a = scope->arena;
+    /* Phase 4: every object still registered in this scope is about to
+     * lose its backing memory. Objects that died inside the scope were
+     * already unlinked by the refcounted free path; what remains is
+     * alive and escapes - hand each one to the eviction callback (which
+     * copies the backing arrays to the heap and unlinks it) BEFORE the
+     * bump pointer is rolled back. The callback unlinks as it goes, so
+     * popping the head is safe. */
+    while (scope->objs_head && g_evict) {
+        void *obj = scope->objs_head;
+        g_evict(obj);
+    }
+    scope->objs_head = NULL;
     /* Free every chunk allocated since enter, restoring the head to the
      * saved chunk and the bump pointer to the saved offset. */
     SxlArenaChunk *c = a->head;
@@ -154,6 +173,10 @@ void sxl_arena_leave(SxlArenaScope *scope) {
 
 SxlArena *sxl_arena_current(void) {
     return g_scope ? g_scope->arena : NULL;
+}
+
+SxlArenaScope *sxl_arena_scope_current(void) {
+    return g_scope;
 }
 
 void sxl_arena_stats(const SxlArena *a, size_t *alloc_bytes, size_t *chunks) {

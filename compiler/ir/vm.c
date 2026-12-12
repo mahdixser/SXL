@@ -530,6 +530,10 @@ static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
 /* ---- the interpreter loop ---- */
 SxlValue sxl_vm_call(IrFunc *fn, SxlValue *args, int n_args,
                      SxlScope *globals, SxlLoc loc, bool *ok) {
+    /* Phase 4 (v1.10.0): with --arena, every VM call gets a scratch-arena
+     * scope; list/dict backing arrays built during the call are reclaimed
+     * in one shot at leave (escaping objects are evacuated to the heap). */
+    sxl_rt_arena_enter();
     size_t need = (size_t)(fn->n_i64 ? fn->n_i64 : 1) * sizeof(s64)
                 + (size_t)(fn->n_f64 ? fn->n_f64 : 1) * sizeof(f64)
                 + (size_t)(fn->n_obj  ? fn->n_obj  : 1) * sizeof(SxlValue);
@@ -550,11 +554,11 @@ SxlValue sxl_vm_call(IrFunc *fn, SxlValue *args, int n_args,
         switch (fn->param_kinds[p]) {
             case RK_I64: { s64 v; if (!unbox_i(av, &v)) {
                 sxl_rt_error(loc, "expected integer argument %d", p + 1);
-                *ok = false; frame_free(&f, fn, base); return box_i(0); }
+                *ok = false; frame_free(&f, fn, base); sxl_rt_arena_leave(); return box_i(0); }
                 f.ri[p] = v; break; }
             case RK_F64: { f64 v; if (!unbox_f(av, &v)) {
                 sxl_rt_error(loc, "expected numeric argument %d", p + 1);
-                *ok = false; frame_free(&f, fn, base); return box_f(0); }
+                *ok = false; frame_free(&f, fn, base); sxl_rt_arena_leave(); return box_f(0); }
                 f.rf[p] = v; break; }
             case RK_OBJ: f.ro[p] = sxl_rt_retain(av); break;
         }
@@ -578,6 +582,7 @@ SxlValue sxl_vm_call(IrFunc *fn, SxlValue *args, int n_args,
             if (fn->param_kinds[p] == RK_OBJ) sxl_rt_release(f.ro[p]);
         for (s32 i = fn->n_params; i < fn->n_obj; i++) sxl_rt_release(f.ro[i]);
         frame_recycle(base);
+        sxl_rt_arena_leave();
         return r;
     }
 
@@ -594,6 +599,7 @@ SxlValue sxl_vm_call(IrFunc *fn, SxlValue *args, int n_args,
 
     free(argbuf);
     frame_free(&f, fn, base);
+    sxl_rt_arena_leave();
     return result;
 }
 

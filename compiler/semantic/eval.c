@@ -393,6 +393,128 @@ static SxlValue obj_wrap(SxlObject *o) {
     return v;
 }
 
+/* ---- Phase 4 (v1.10.0): arena-backed list/dict/set backing arrays ----
+ *
+ * While a scratch-arena scope is active (one per user-function call, when
+ * --arena is on), list/dict/set backing arrays are bump-allocated from the
+ * arena instead of malloc/realloc. Each backed object is linked into the
+ * scope's registry. On object death the arrays are NOT free()d - they are
+ * reclaimed when the scope ends. On scope leave, objects still alive are
+ * evacuated to the refcounted heap (arrays copied out, link dropped).
+ * Backing arrays larger than ARENA_MAX_BACKING bytes go straight to the
+ * heap: arena growth is copy-based, so huge arrays would waste memory. */
+#define ARENA_MAX_BACKING (64 * 1024)
+
+static void arena_link(SxlObject *o, SxlArenaScope *scope) {
+    if (!scope || o->arena_prev || o->arena_next) return;
+    SxlObject *head = (SxlObject *)scope->objs_head;
+    o->arena_prev = NULL;
+    o->arena_next = head;
+    if (head) head->arena_prev = o;
+    scope->objs_head = o;
+}
+
+static void arena_unlink(SxlObject *o) {
+    /* Called only while o->backing_arena is still set (both callers
+     * guard on it), so a NULL prev always means "o is the head of its
+     * scope's registry" - including the single-object case (next ==
+     * NULL), which MUST be unlinked too or the leave-time eviction
+     * never terminates. */
+    if (o->arena_prev) {
+        if (o->arena_next) o->arena_next->arena_prev = o->arena_prev;
+        o->arena_prev->arena_next = o->arena_next;
+    } else {
+        SxlArenaScope *s = sxl_arena_scope_current();
+        while (s && (SxlObject *)s->objs_head != o) s = s->parent;
+        if (s) s->objs_head = o->arena_next;
+        if (o->arena_next) o->arena_next->arena_prev = NULL;
+    }
+    o->arena_prev = o->arena_next = NULL;
+    o->backing_arena = 0;
+}
+
+/* Copy every arena-backed array of o to the heap and unlink. Called from
+ * the arena eviction callback (scope leave) and before array handoffs. */
+static void obj_evacuate(SxlObject *o) {
+    if (!o->backing_arena) return;
+    if (o->list) {
+        size_t cap = o->list_cap ? o->list_cap : o->list_count;
+        SxlValue *nu = (SxlValue *)malloc(cap * sizeof(SxlValue));
+        if (o->list_count) memcpy(nu, o->list, o->list_count * sizeof(SxlValue));
+        o->list = nu;
+    }
+    if (o->keys) {
+        size_t cap = o->key_cap ? o->key_cap : o->key_count;
+        SxlValue *nk = (SxlValue *)malloc(cap * sizeof(SxlValue));
+        SxlValue *nv = (SxlValue *)malloc(cap * sizeof(SxlValue));
+        if (o->key_count) {
+            memcpy(nk, o->keys, o->key_count * sizeof(SxlValue));
+            memcpy(nv, o->vals, o->key_count * sizeof(SxlValue));
+        }
+        o->keys = nk; o->vals = nv;
+    }
+    arena_unlink(o);
+}
+
+/* Eviction callback handed to the arena layer: runs for every object
+ * still linked into a scope when the scope ends. */
+static void rt_arena_evict(void *p) {
+    obj_evacuate((SxlObject *)p);
+}
+
+/* Grow (or allocate) o->list to new_cap elements. */
+static void obj_grow_list(SxlObject *o, size_t new_cap) {
+    size_t bytes = new_cap * sizeof(SxlValue);
+    if (o->backing_arena) {
+        SxlArenaScope *sc = sxl_arena_scope_current();
+        if (sc && bytes <= ARENA_MAX_BACKING) {
+            SxlValue *nu = (SxlValue *)sxl_arena_alloc(sc->arena, bytes);
+            if (o->list && o->list_count)
+                memcpy(nu, o->list, o->list_count * sizeof(SxlValue));
+            o->list = nu;
+            return;
+        }
+        /* no scope active anymore, or too big: evacuate once */
+        obj_evacuate(o);
+        o->list = (SxlValue *)realloc(o->list, bytes);
+        return;
+    }
+    o->list = (SxlValue *)realloc(o->list, bytes);
+}
+
+/* Grow (or allocate) o->keys + o->vals to new_cap elements. */
+static void obj_grow_dict(SxlObject *o, size_t new_cap) {
+    size_t bytes = new_cap * sizeof(SxlValue);
+    if (o->backing_arena) {
+        SxlArenaScope *sc = sxl_arena_scope_current();
+        if (sc && bytes <= ARENA_MAX_BACKING) {
+            SxlValue *nk = (SxlValue *)sxl_arena_alloc(sc->arena, bytes);
+            SxlValue *nv = (SxlValue *)sxl_arena_alloc(sc->arena, bytes);
+            if (o->keys && o->key_count) {
+                memcpy(nk, o->keys, o->key_count * sizeof(SxlValue));
+                memcpy(nv, o->vals, o->key_count * sizeof(SxlValue));
+            }
+            o->keys = nk; o->vals = nv;
+            return;
+        }
+        obj_evacuate(o);
+        o->keys = (SxlValue *)realloc(o->keys, bytes);
+        o->vals = (SxlValue *)realloc(o->vals, bytes);
+        return;
+    }
+    o->keys = (SxlValue *)realloc(o->keys, bytes);
+    o->vals = (SxlValue *)realloc(o->vals, bytes);
+}
+
+/* Mark a fresh list/dict/set object as arena-backed when a scope is
+ * active and --arena is on. */
+static void obj_maybe_arena(SxlObject *o) {
+    if (sxl_arena_enabled && sxl_arena_scope_current()) {
+        o->backing_arena = 1;
+        arena_link(o, sxl_arena_scope_current());
+    }
+}
+
 static void obj_retain(SxlObject *o) {
     if (o) o->refcount++;
 }
@@ -401,19 +523,23 @@ static void obj_release(SxlObject *o) {
     if (!o) return;
     o->refcount--;
     if (o->refcount > 0) return;
-    /* free contents */
+    /* free contents. Arena-backed arrays are not free()d: their memory
+     * belongs to the scratch arena and is reclaimed when the scope ends.
+     * The flag must be captured BEFORE arena_unlink clears it. */
     free(o->str);
+    int was_arena = o->backing_arena;
+    if (was_arena) arena_unlink(o);
     if (o->list) {
         for (size_t i = 0; i < o->list_count; i++) value_release(o->list[i]);
-        free(o->list);
+        if (!was_arena) free(o->list);
     }
     if (o->keys) {
         for (size_t i = 0; i < o->key_count; i++) value_release(o->keys[i]);
-        free(o->keys);
+        if (!was_arena) free(o->keys);
     }
     if (o->vals) {
         for (size_t i = 0; i < o->val_count; i++) value_release(o->vals[i]);
-        free(o->vals);
+        if (!was_arena) free(o->vals);
     }
     if (o->closure) env_free(o->closure);
     if (o->class_env) env_free(o->class_env);
@@ -475,18 +601,21 @@ static SxlValue make_list(void) {
     SxlValue v = {0};
     v.kind = VAL_LIST;
     v.u.obj = obj_new(VAL_LIST);
+    obj_maybe_arena(v.u.obj);
     return v;
 }
 static SxlValue make_dict(void) {
     SxlValue v = {0};
     v.kind = VAL_DICT;
     v.u.obj = obj_new(VAL_DICT);
+    obj_maybe_arena(v.u.obj);
     return v;
 }
 static SxlValue make_set(void) {
     SxlValue v = {0};
     v.kind = VAL_SET;
     v.u.obj = obj_new(VAL_SET);
+    obj_maybe_arena(v.u.obj);
     return v;
 }
 static bool set_contains(SxlValue set, SxlValue item) {
@@ -502,7 +631,7 @@ static void set_add(SxlValue set, SxlValue item) {
     SxlObject *o = set.u.obj;
     if (o->list_count >= o->list_cap) {
         o->list_cap = o->list_cap ? o->list_cap * 2 : 8;
-        o->list = realloc(o->list, o->list_cap * sizeof(SxlValue));
+        obj_grow_list(o, o->list_cap);
     }
     o->list[o->list_count++] = value_retain(item);
 }
@@ -520,7 +649,7 @@ static void list_push(SxlValue list, SxlValue item) {
     SxlObject *o = list.u.obj;
     if (o->list_count >= o->list_cap) {
         o->list_cap = o->list_cap ? o->list_cap * 2 : 8;
-        o->list = realloc(o->list, o->list_cap * sizeof(SxlValue));
+        obj_grow_list(o, o->list_cap);
     }
     o->list[o->list_count++] = value_retain(item);
 }
@@ -558,8 +687,7 @@ static bool dict_set(SxlValue dict, SxlValue key, SxlValue val) {
     }
     if (o->key_count >= o->key_cap) {
         o->key_cap = o->key_cap ? o->key_cap * 2 : 8;
-        o->keys = realloc(o->keys, o->key_cap * sizeof(SxlValue));
-        o->vals = realloc(o->vals, o->key_cap * sizeof(SxlValue));
+        obj_grow_dict(o, o->key_cap);
     }
     SxlValue k = (key.kind == VAL_STRING) ? value_retain(key) : make_string(kstr, kstrlen);
     o->keys[o->key_count] = k;
@@ -1736,7 +1864,7 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
                 size_t pos = (size_t)idx;
                 if (obj.u.obj->list_count >= obj.u.obj->list_cap) {
                     obj.u.obj->list_cap = obj.u.obj->list_cap ? obj.u.obj->list_cap * 2 : 8;
-                    obj.u.obj->list = realloc(obj.u.obj->list, obj.u.obj->list_cap * sizeof(SxlValue));
+                    obj_grow_list(obj.u.obj, obj.u.obj->list_cap);
                 }
                 memmove(obj.u.obj->list + pos + 1, obj.u.obj->list + pos,
                         (obj.u.obj->list_count - pos) * sizeof(SxlValue));
@@ -1874,7 +2002,12 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
                             dict_set(newd, obj.u.obj->keys[i], obj.u.obj->vals[i]);
                         }
                     }
-                    /* Replace obj contents with newd contents in place. */
+                    /* Replace obj contents with newd contents in place.
+                     * Evacuate both to the heap first: the arrays are
+                     * about to be free()d / handed across objects, which
+                     * the arena-owned memory cannot tolerate. */
+                    obj_evacuate(obj.u.obj);
+                    obj_evacuate(newd.u.obj);
                     /* free old arrays */
                     for (size_t i = 0; i < obj.u.obj->key_count; i++) value_release(obj.u.obj->keys[i]);
                     for (size_t i = 0; i < obj.u.obj->val_count; i++) value_release(obj.u.obj->vals[i]);
@@ -2522,7 +2655,9 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
         }
         if (*ok) {
             bool bkok;
+            sxl_rt_arena_enter();
             Flow fl = eval_block(fnode->u.func.body, callenv, &bkok);
+            sxl_rt_arena_leave();
             if (!bkok) *ok = false;
             if (fl.kind == FLOW_RETURN) {
                 result = fl.value;  /* already retained by scope */
@@ -2551,7 +2686,9 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
                     scope_set(callenv->locals, init.u.obj->func_node->u.func.params[i+1], argvals[i]);
                 }
                 bool bkok;
+                sxl_rt_arena_enter();
                 eval_block(init.u.obj->func_node->u.func.body, callenv, &bkok);
+                sxl_rt_arena_leave();
                 if (!bkok) *ok = false;
                 env_free(callenv);
             }
@@ -2581,7 +2718,9 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
                     value_release(dv);
                 }
             }
+            sxl_rt_arena_enter();
             Flow fl = eval_block(fnode->u.func.body, callenv, &bok);
+            sxl_rt_arena_leave();
             if (!bok) *ok = false;
             if (fl.kind == FLOW_RETURN) { result = fl.value; value_retain(result); }
             env_free(callenv);
@@ -2956,6 +3095,34 @@ int sxl_eval_program(AstBlock *program, const char *file, SxlEvalResult *err) {
     return exit_code;
 }
 
+/* ---- Phase 4 (v1.10.0): per-call scratch-arena scopes ----
+ *
+ * sxl_vm_call and the evaluator's user-function call sites push a scope on
+ * entry and pop it on exit (when --arena is on). Lists/dicts/sets created
+ * during the call get arena-backed arrays; the leave-time eviction
+ * evacuates whatever escaped, and everything else is reclaimed in one
+ * shot instead of free() per object. */
+static SxlArenaScope *g_rt_scope = NULL;
+
+void sxl_rt_arena_enter(void) {
+    if (!sxl_arena_enabled) return;
+    if (!g_rt_arena_inited) {
+        sxl_arena_init(&g_rt_arena);
+        g_rt_arena_inited = true;
+    }
+    /* (Re-)registering is idempotent; run_program may already have created
+     * the arena for its stats report, so this cannot be tied to the init. */
+    sxl_arena_set_evict(rt_arena_evict);
+    g_rt_scope = sxl_arena_enter(&g_rt_arena);
+}
+
+void sxl_rt_arena_leave(void) {
+    if (!g_rt_scope) return;
+    SxlArenaScope *s = g_rt_scope;
+    g_rt_scope = NULL;
+    sxl_arena_leave(s);
+}
+
 /* ============================================================
  * Runtime bridge: IR VM <-> evaluator (see rt_bridge.h).
  * Implemented here because the value constructors, refcounting
@@ -3151,7 +3318,9 @@ SxlValue sxl_rt_call_value(SxlScope *globals, SxlValue fn,
         }
         if (*ok) {
             bool bkok;
+            sxl_rt_arena_enter();
             Flow fl = eval_block(fnode->u.func.body, callenv, &bkok);
+            sxl_rt_arena_leave();
             if (!bkok) *ok = false;
             SxlValue result;
             if (fl.kind == FLOW_RETURN) {

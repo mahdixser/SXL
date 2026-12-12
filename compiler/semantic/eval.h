@@ -71,6 +71,14 @@ struct SxlObject {
     /* IR fast path (Phase 1): when this function's body lowered to typed
      * register IR, calls come through the VM instead of the tree-walker. */
     void *ir_func;
+    /* Phase 4 (v1.10.0) arena routing: when backing_arena is set, the
+     * list/dict/set backing arrays live in the active scratch arena and
+     * this object is linked into that scope's registry (intrusive doubly-
+     * linked list). At scope leave still-alive objects are evacuated to
+     * the heap; on object death the arrays are reclaimed with the scope
+     * and the link is dropped. */
+    int   backing_arena;
+    struct SxlObject *arena_prev, *arena_next;
     /* Only one of these is active depending on what the object holds. */
     char  *str; size_t str_len;
     SxlValue *list; size_t list_count, list_cap;
@@ -119,6 +127,13 @@ struct SxlEnv {
     char    **gdecl; size_t gdecl_count, gdecl_cap;   /* global x, y */
     char    **ndecl; size_t ndecl_count, ndecl_cap;   /* nonlocal x, y */
 };
+
+/* Phase 4 (v1.10.0): per-call scratch-arena scopes. Pushed around every
+ * user-function body (VM call and evaluator paths) when --arena is on;
+ * list/dict/set backing arrays created inside route through the arena and
+ * are reclaimed (or evacuated) at leave. */
+void sxl_rt_arena_enter(void);
+void sxl_rt_arena_leave(void);
 
 /* Result of evaluating a program: an error string (NULL on success) plus
  * the source location of the error. */
