@@ -8,11 +8,11 @@ Every claim in CHANGELOG/ROADMAP must have a row in results.csv.
 
 | benchmark  | C      | CPython | tree-walker (v1.5.0) | IR VM + opt (v1.10) | JIT default (v1.11) | v1.11 vs CPython |
 |----------- |-------:|--------:|---------------------:|--------------------:|--------------------:|-----------------:|
-| fib(35)    | 0.014s | 1.43s   | 8.34s                | 1.40s               | ~1.13s              | 1.3x faster      |
-| loop_sum   | 0.141s | 26.2s   | 12.84s               | 4.75s               | ~0.94s              | ~29x faster      |
-| matmul 512 | 0.117s | 28.6s   | 31.30s               | 12.65s              | ~7.1s               | ~3.8x faster     |
-| tokenize   | 0.008s | 0.232s  | 0.588s               | 0.21s               | ~0.10s              | ~2.2x faster     |
-| bintree    | 0.006s | 0.069s  | 0.201s               | 0.10s               | see results.csv     | -                |
+| fib(35)    | 0.014s | 1.43s   | 8.34s                | 1.40s               | 1.143s              | 1.2x faster      |
+| loop_sum   | 0.141s | 26.2s   | 12.84s               | 4.75s               | 0.729s              | 36x faster       |
+| matmul 512 | 0.117s | 28.6s   | 31.30s               | 12.65s              | 6.728s              | 3.9x faster      |
+| tokenize   | 0.008s | 0.232s  | 0.588s               | 0.21s               | 0.114s              | 2.0x faster      |
+| bintree    | 0.006s | 0.069s  | 0.201s               | 0.10s               | 0.078s              | 0.85x (behind)   |
 
 v1.11.0 notes: the default `sxl run` is the x86-64 JIT with fully-native
 container reads and dynamic-int arithmetic; dict lookups are O(1) and

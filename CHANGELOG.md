@@ -294,15 +294,15 @@ change is guarded by the byte-identical backend-agreement harness
 
 | benchmark  | v1.10.0 (VM) | v1.11.0 (JIT default) | vs v1.10.0 | vs CPython      |
 |----------- |-------------:|----------------------:|-----------:|----------------:|
-| fib(35)    |       1.99s  |                ~1.13s |      1.8x  | 1.3x faster     |
-| loop_sum   |       4.75s  |                ~0.94s |      5.1x  | ~29x faster     |
-| matmul 512 |      12.65s  |                ~7.1s  |      1.8x  | ~3.8x faster    |
-| tokenize   |       0.21s  |                ~0.10s |      2.0x  | ~2.2x faster    |
-| bintree    |       0.10s  |              (suite)  |     -      | row in results.csv |
-| dict workload (100k insert+lookup) | 90.3s | ~0.05s | ~1900x  | -               |
+| fib(35)    |       1.99s  |               1.143s  |      1.7x  | 1.2x faster     |
+| loop_sum   |       4.75s  |               0.729s  |      6.5x  | 36x faster      |
+| matmul 512 |      12.65s  |               6.728s  |      1.9x  | 3.9x faster     |
+| tokenize   |       0.21s  |               0.114s  |      1.8x  | 2.0x faster     |
+| bintree    |       0.10s  |               0.078s  |      1.3x  | 0.85x (still behind CPython) |
+| dict workload (100k insert+lookup) | 90.3s | 0.048s | ~1900x  | -               |
 
-(Final numbers are recorded in `benchmarks/results.csv`; the table above
-is from the release run.)
+(bintree remains the honest laggard: refcount churn on every OBJ register
+still costs ~15% vs CPython there. Full rows in `benchmarks/results.csv`.)
 
 ### Verification
 
