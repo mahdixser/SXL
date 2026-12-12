@@ -1,0 +1,35 @@
+# v1.10.0 borrow checker: element move-out + interprocedural contracts.
+# Must PASS under --borrow-check (no false positives).
+
+# ---- element move-out with re-own ----
+xs = [1, 2, 3]
+move xs[0]
+xs[0] = 7
+print(xs[0], xs[1], xs[2])   # 7 2 3
+
+# ---- consuming parameters accept explicit moves ----
+def consume(a):
+    move a
+    return 1
+
+def take_two(a, b):
+    move a
+    del b
+    return 2
+
+ys = [4, 5]
+z1 = consume(move ys)
+print(z1)                    # 1
+
+zs = [6]
+zw = [7]
+z2 = take_two(move zs, move zw)
+print(z2)                    # 2
+
+# ---- return move (the callee consumes by returning its param) ----
+def passthru(a):
+    return move a
+
+w = [8, 9]
+w2 = passthru(move w)
+print(w2[0], w2[1])          # 8 9

@@ -33,10 +33,17 @@
  *   - The checker is opt-in (`sxl run --borrow-check` / `sxl check
  *     --borrow-check`). Without the flag, SXL behaves exactly as before.
  *
- * What this cut deliberately does NOT do (roadmap for 1.8+):
+ * What v1.10.0 added (Phase 4 completion):
+ *   - Interprocedural ownership contracts: function summaries record
+ *     which parameters the body consumes (`move p` / `del p`); passing
+ *     `move x` to a non-consuming parameter is an error.
+ *   - Element move-out: `move xs[i]` with a literal i tracks the slot -
+ *     reads of a moved slot are use-after-move, re-owning is assignment.
+ *
+ * What this cut still deliberately does NOT do:
  *   - Lifetimes / aliasing across function boundaries (no `&'a T` yet).
- *   - Move-out of `xs[i]` (only whole-name moves are tracked).
- *   - Borrow tracking on attribute / index accesses.
+ *   - Dynamic-index element moves (only literal indices are tracked).
+ *   - Borrow tracking on attribute accesses.
  *   - Move-out of struct fields (no structs in the typed subset yet).
  *
  * The checker reuses the same diagnostic sink as the type checker so error

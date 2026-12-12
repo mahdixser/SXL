@@ -29,7 +29,7 @@ fib peak RSS: 925 MB (tree-walker) -> 12.6 MB (VM).
   workload: mix-hash 20M + call loop + fib_iter(90)); VM, JIT and AOT
   outputs are asserted byte-identical by the benchmark script before
   timing.
-- Phase 2 passes (--opt=1..3, default 3): constant folding on
+- Phase 2 passes (--opt=1..3, default 3): since v1.10.0 - constant propagation + folding, copy propagation, DCE, LICM, CSE and inlining; previously constant folding on
   prologue-constant registers, DCE, CSE in straight-line regions, strength
   reduction, small-function inlining. Measured deltas on the current suite
   are small (the builder already emits tight code); the passes matter more

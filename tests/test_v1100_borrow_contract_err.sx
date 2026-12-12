@@ -1,0 +1,7 @@
+# MUST be rejected by --borrow-check: move into a non-consuming parameter.
+def read_only(a):
+    return len(a)
+
+xs = [1, 2, 3]
+y = read_only(move xs)
+print(y)

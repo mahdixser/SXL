@@ -236,6 +236,223 @@ call loop + fib_iter(90), mean of 5 runs, Linux x86-64, gcc -O2):
 All four backends produced byte-identical output on the same program -
 that invariant is what the new tests enforce.
 
+## [1.10.0] - 2026-12-12
+
+Phases 2 and 4 of the compiler roadmap are now **complete**. Phase 2
+(IR optimisation) gains general constant propagation, copy propagation,
+real loop-invariant code motion, a wider CSE and a wider inliner. Phase 4
+(ownership and memory) gains interprocedural ownership contracts and
+element move-out in the borrow checker, arena-backed list/dict/set
+backing arrays, and native ownership transfer at object returns. Together
+with the Phase 3 JIT (complete since v1.9.0), every compiler phase of the
+v1.6.0 plan has shipped.
+
+### Added (Phase 2 - IR optimisation)
+
+- **General constant propagation + folding** (`compiler/ir/opt.c`).
+  Beyond the v1.6.0 prologue-only folder, a region-based pass now tracks
+  i64/f64 constants and copy relationships and folds integer arithmetic,
+  shifts (guarded to [0, 63]), comparisons (int and float), negation,
+  bitwise ops and conversions in place. Trapping operations fold only
+  when the trap case is provably impossible: DIV/MOD by a non-zero
+  constant, F2I of a float that fits in s64. Regions are entered only
+  through a single predecessor - the map is cleared at every jump target,
+  every unconditional jump and every impure op, so loop-carried values
+  can never reach a fold across a back-edge.
+- **Copy propagation**: MOV chains are resolved and later uses rewritten
+  to the ultimate source, letting DCE delete the feeding MOVs (refcount-
+  neutral for OBJ copies).
+- **LICM (loop-invariant code motion)**: pure, non-trapping instructions
+  (LDC/MOV/BOX, + - * & | ^ neg, comparisons, I2F, TRUTHY) hoisted from
+  the straight spine of a loop body into a pre-header before the loop
+  header. Guards: invariance fixpoint, single-writer destination, loop-
+  header-untouched destination, no mid-body entry from outside. Hoisting
+  an OBJ write is refcount-neutral (the per-iteration retain/release
+  around the overwritten register collapses into the frame's one pair).
+  Jump fixups use an old-pc -> compacted-pc map plus the insertion shift.
+  On an invariant-heavy loop benchmark (300k iterations of `i * (a*b+7)`)
+  opt=3 runs ~1.5x faster than opt=1.
+- **CSE extension**: comparisons and float arithmetic are now commoned
+  alongside the existing integer ops.
+- **Inliner extension**: f64 parameters (UNBOX per kind), zero-parameter
+  callees, 48-instruction bodies, and trapping ops inside callees (the
+  body is moved, never duplicated). None-returning callees are rejected
+  (no None box in the caller's const pool).
+- **DCE to fixpoint**: constant propagation and DCE iterate until no
+  further change (two rounds), then LICM/CSE/strength-reduction, then a
+  final DCE.
+
+### Fixed (Phase 2)
+
+- `ir_uses` never accounted for the register reads of `DIV_I`,
+  `FLOORDIV_I`, `MOD_I`, `POW_I`, `DIV_F` and `BOX_RELEASE` - latent
+  since v1.6.0 and harmless while DCE was single-pass, but the new
+  fixpoint deleted producers that fed divisions (first caught by the
+  backend-agreement harness returning different sums at opt=2).
+- dst_gid now classifies `DIV_I` (f64 destination - int/int division
+  produces a float), `FLOORDIV_I`/`MOD_I`/`POW_I`/`CMP_OBJ` (i64), and
+  the dynamic/call/global ops (OBJ).
+
+### Added (Phase 4 - ownership, borrowing, refcounting)
+
+- **Interprocedural ownership contracts** (`compiler/semantic/borrow.c`).
+  The checker builds a per-function summary: a named function *consumes*
+  parameter i when its body explicitly transfers that parameter's
+  ownership (`move p` anywhere, or `del p`). Passing a parameter on
+  without `move` does not consume it - the callee owns its own reference,
+  exactly like the refcounted runtime. New diagnostic: `move x` into a
+  parameter the callee does not consume is an error ("unnecessary move -
+  the value would be released when the call returns"). Consuming
+  parameters accept `move` args silently.
+- **Element move-out**: `move xs[i]` with a literal index moves the SLOT,
+  not the container. Later reads of `xs[i]` are use-after-move, a second
+  move of the same slot is a double-move, and `xs[i] = v` re-owns the
+  slot. Soundness: the tracked set is cleared on re-binding, on any
+  method call on the container, and whenever the container escapes into a
+  call (insert/pop/sort can reorder). Dynamic indices are skipped
+  (documented under-approximation).
+- **Arena-backed list/dict/set backing arrays**
+  (`compiler/core/sxl_arena.{h,c}`, `compiler/semantic/eval.c`),
+  completing the item v1.7.0 deferred: "the evaluator does not yet route
+  list/dict backing arrays through it". With `--arena`, every
+  user-function call (the VM's `sxl_vm_call` and the evaluator's call
+  sites, including `__init__`) pushes a scratch-arena scope. Containers
+  created inside are arena-backed: growth goes through bump-alloc + copy
+  instead of realloc, bounded by a 64 KiB policy threshold after which
+  the object is evacuated to the heap once. Each scope keeps an intrusive
+  registry of backed objects; at scope leave, objects still alive are
+  evacuated to the refcounted heap BEFORE the bump pointer rolls back,
+  and dead ones were already unlinked by the refcounted free path (which
+  skips `free()` for arena-backed arrays).
+- **Native refcounting - ownership transfer at returns** (`vm.c`, `jit.c`).
+  `OP_RET` with an OBJ register (and the JIT's `sxl_jit_ret_obj`) moves
+  the frame's own reference into the result and clears the register
+  instead of retain-then-release-at-teardown: one retain + one release
+  saved per object return, refcounts unchanged.
+
+### Fixed (Phase 4)
+
+- **Parser**: `move xs[i]` parsed as `(move xs)[i]` - the whole container
+  was moved and then indexed - because `move` bound only to the atom.
+  `move` now binds to the full postfix chain; arithmetic still binds
+  looser (`move x + 1` is `(move x) + 1`). The v1.7.0 claim that
+  "`move xs[i]` works" is now actually true.
+
+### Verification
+
+- `make test` grows from 18 to 24 checks: a new `tests/test_v1100.sx`
+  agreement target (evaluator, VM opt=0/opt=2 and JIT byte-identical),
+  a `--arena` output-identity check (Phase 4a must not change behaviour),
+  a borrow-checker acceptance file and two must-be-rejected files
+  (element use-after-move, move into a non-consuming parameter).
+- AddressSanitizer (ASan + UBSan) clean on the full arena stress suite
+  (ephemeral containers, escaping containers, sets, nested loops); the
+  leak profile is byte-identical to v1.9.0.
+- Zero borrow-checker false positives on all 16 regression files.
+
+### Notes (honest list)
+
+- Arena routing is **output-identical and parity-level on wall-clock**:
+  glibc's small-chunk malloc/free was already fast, and containers that
+  escape their call pay one evacuation copy at scope leave. The value is
+  reclamation structure (one-shot scope reclaim instead of per-object
+  frees) and the completed Phase-4 foundation, not a benchmark win.
+- String backing arrays remain heap-allocated (strings are the most
+  pervasive allocation and need their own pass); the roadmap item
+  covered list/dict backing arrays, which now route through the arena.
+- The borrow checker's element tracking handles literal indices only;
+  dynamic-index element moves are not tracked (no false negatives are
+  introduced - the checks simply do not fire).
+- Pre-existing issues found by the ASan sweep, **not** fixed in this
+  release and worth tracking: `ir_build.c` has a heap-buffer-overflow in
+  the AST_WHILE jump patcher under ASan (present in v1.9.0 as well), and
+  `return [literal]` from an IR-compiled function yields None in some
+  shapes (present in v1.9.0 as well). Both reproduce on a pristine
+  v1.9.0 checkout.
+
+## [1.9.0] - 2026-12-12
+
+Phase 3 of the roadmap is now **complete**. The v1.8.0 JIT lowered only
+pure-typed numeric functions - any function containing a call, a float
+return, a division or a list access silently stayed on the interpreter.
+v1.9.0 closes the gap: the JIT compiles every IR function, the ops it
+does not lower natively become per-op calls into a shared
+single-instruction executor, and `make test` enforces byte-identical
+output across the evaluator, the VM (opt=0/opt=2) and the JIT. On the
+arithmetic + call-heavy benchmark the JIT moves from 4.1x to ~6x the VM.
+
+### Added
+
+- **Full-IR JIT coverage** (`compiler/jit/jit.c`). The all-or-nothing
+  precheck is gone; new native lowering for `DIV_I` (int/int -> f64 via
+  SSE), `FLOORDIV_I`, `MOD_I` (idiv + Python-style sign fixup), f64/OBJ
+  returns, `MOV`/`LDC_OBJ`/`BOX` on OBJ registers, and `CALL_USER`
+  straight into `sxl_vm_call`.
+- **Per-op step fallback** (`sxl_jit_step` in `compiler/ir/vm.c`) - one
+  semantics implementation shared by the interpreter loop and the JIT.
+- **Helper-op counter** in the `[jit]` stats line.
+- New `tests/test_v190.sx`, `tests/test_v190_zero.sx`,
+  `examples/v1.9_jit.sx`, `benchmarks/v190_jit.sx`. `make test` diffs 5
+  backends byte-for-byte and asserts zero-div still raises under `--jit`.
+
+### Fixed
+
+- 5 latent v1.8.0 JIT codegen bugs (SSE dest register, NEG_F store,
+  UCOMISD + signed SETcc never firing, EQ_F/NE_F jump offsets, SxlLoc
+  passed by value eating two argument registers) plus call-site stack
+  alignment.
+- DCE deleting instructions without remapping jump targets (since
+  v1.6.0); the inliner had the same bug at opt=3.
+- `--ir-dump` opcode name table shifted by 3 after `CALL_METHOD`.
+- Version major/minor/patch now consistent with the version string.
+
+### Performance
+
+| Backend             | Time (mean of 5) | vs VM  |
+| ------------------- | ---------------: | -----: |
+| Register VM opt=3   |           1.046s |   1.0x |
+| Register VM opt=0   |           1.043s |   1.0x |
+| JIT x86-64          |           0.172s |   6.1x |
+| AOT native (cc -O2) |           0.029s |  36.5x |
+
+All backends produced byte-identical output on the benchmark workload.
+
+## [1.8.0] - 2026-12-11
+
+Phase 3 of the compiler roadmap began: **an x86-64 JIT backend**, built
+on the Phase 1 register IR. Functions that lower to typed IR are
+compiled to native machine code at startup (a lazy per-function mmap'd
+code cache) and execute without the interpreter dispatch loop. Two
+correctness fixes landed for the Phase 2 passes and the Phase 4 borrow
+checker on the way.
+
+### Added
+
+- **x86-64 JIT** (`compiler/jit/jit.c`, `--jit`). Emits SSE-scalar
+  machine code for typed arithmetic, comparisons, unconditional and
+  conditional branches (short forward jumps, inverted condition), typed
+  list element access, integer/float returns and direct calls. Falls
+  back per-op to the shared interpreter step for anything not lowered,
+  so coverage can grow without all-or-nothing bail-outs.
+- **`[jit]` stats line** with `--ir-stats`: functions compiled, bytes
+  emitted, ops lowered natively vs via the step fallback.
+- `tests/test_v180.sx`, `examples/v1.8_jit.sx`, a `--jit` and `--opt=2`
+  line in `make test`, and `benchmarks/v180_jit.sx`.
+
+### Performance
+
+On the arithmetic + call-heavy benchmark workload: register VM ~1.05s,
+JIT ~0.25s (about 4.1x), AOT native ~0.03s.
+
+### Fixed
+
+- IR opt passes: `OP_MOV` source/destination register kinds were assumed
+  OBJ in `ir_uses`/`dst_gid`, so DCE deleted i64/f64 MOVs (the root
+  cause of an infinite loop at opt>=2 when a loop counter's
+  initialisation was removed).
+- Borrow checker: a `move` inside an `if` branch leaked into the
+  post-join state; branch snapshots now restore correctly.
+
 ## [1.7.0] - 2026-12-11
 
 Phase 5 of the roadmap landed: **ownership, borrowing, and an arena

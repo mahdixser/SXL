@@ -93,6 +93,34 @@ test: $(BIN)
 	diff -q /tmp/sxl_v190_eval.out /tmp/sxl_v190_opt2.out
 	diff -q /tmp/sxl_v190_eval.out /tmp/sxl_v190_jit.out
 	@echo "[PASS] backend agreement (evaluator/VM x3/JIT) on tests/test_v190.sx"
+	# v1.10.0: Phase 2 completion + Phase 4 runtime behaviour, same harness.
+	./$(BIN) test tests/test_v1100.sx
+	./$(BIN) run tests/test_v1100.sx > /tmp/sxl_v1100_eval.out
+	./$(BIN) run tests/test_v1100.sx --no-vm > /tmp/sxl_v1100_novm.out
+	./$(BIN) run tests/test_v1100.sx --opt=0 > /tmp/sxl_v1100_opt0.out
+	./$(BIN) run tests/test_v1100.sx --opt=2 > /tmp/sxl_v1100_opt2.out
+	./$(BIN) run tests/test_v1100.sx --jit > /tmp/sxl_v1100_jit.out
+	diff -q /tmp/sxl_v1100_eval.out /tmp/sxl_v1100_novm.out
+	diff -q /tmp/sxl_v1100_eval.out /tmp/sxl_v1100_opt0.out
+	diff -q /tmp/sxl_v1100_eval.out /tmp/sxl_v1100_opt2.out
+	diff -q /tmp/sxl_v1100_eval.out /tmp/sxl_v1100_jit.out
+	@echo "[PASS] backend agreement (evaluator/VM x3/JIT) on tests/test_v1100.sx"
+	# v1.10.0: --arena must not change observable behaviour (Phase 4a).
+	./$(BIN) run tests/test_v1100.sx --arena > /tmp/sxl_v1100_arena.out 2>/dev/null
+	diff -q /tmp/sxl_v1100_eval.out /tmp/sxl_v1100_arena.out
+	@echo "[PASS] --arena output identity on tests/test_v1100.sx"
+	# v1.10.0: borrow checker - no false positives, and the two error files
+	# must be rejected.
+	./$(BIN) run tests/test_v1100_borrow.sx --borrow-check
+	@echo "[PASS] tests/test_v1100_borrow.sx accepted by --borrow-check"
+	@if ./$(BIN) run tests/test_v1100_borrow_elem_err.sx --borrow-check >/dev/null 2>&1; then \
+		echo "[FAIL] element use-after-move was not caught"; exit 1; \
+	else \
+		echo "[PASS] tests/test_v1100_borrow_elem_err.sx rejected by --borrow-check"; fi
+	@if ./$(BIN) run tests/test_v1100_borrow_contract_err.sx --borrow-check >/dev/null 2>&1; then \
+		echo "[FAIL] move-to-non-consuming-param was not caught"; exit 1; \
+	else \
+		echo "[PASS] tests/test_v1100_borrow_contract_err.sx rejected by --borrow-check"; fi
 	# v1.9.0: divide-by-zero must still raise through the JIT escape hatch.
 	@./$(BIN) run tests/test_v190_zero.sx --jit >/dev/null 2>&1 && \
 	    { echo "[FAIL] zero-div did not raise under --jit"; exit 1; } || \

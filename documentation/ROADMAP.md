@@ -15,6 +15,20 @@ The versioning policy is `MAJOR.MINOR.PATCH`:
   constructs).
 - **PATCH** for small changes (bug fixes, minor improvements).
 
+## v1.6.0 - v1.10.0 — Compiler roadmap (complete)
+
+The Phase 0-4 plan introduced with the v1.6.0 compiler rewrite is
+complete as of v1.10.0:
+
+- Phase 0 (measurement): `benchmarks/` with SXL/C/Rust/Python workloads.
+- Phase 1: typed register IR + bytecode VM (`compiler/ir/`).
+- Phase 2: IR optimisation - constant folding/propagation, copy
+  propagation, DCE, CSE, strength reduction, LICM, inlining (`--opt`).
+- Phase 3: x86-64 JIT (`compiler/jit/`, `--jit`), full-IR coverage with
+  a shared per-op step fallback; byte-identical output enforced in CI.
+- Phase 4: ownership/borrow checking with interprocedural contracts,
+  arena-backed container storage, native ownership transfer at returns.
+
 ## v1.0.x — Stabilisation and polish
 
 - Bug fixes reported against the v1.0.0 interpreter. (v1.2.0 corrected
@@ -64,19 +78,19 @@ The versioning policy is `MAJOR.MINOR.PATCH`:
 - Inline assembly syntax for carefully selected performance-critical
   routines.
 - Manual memory management primitives: arenas, memory pools, custom
-  allocators. *(**Partially landed in v1.7.0**: the arena allocator
-  runtime ships in `compiler/core/sxl_arena.{h,c}`, with a process-wide
-  scratch arena activated by `--arena` and the `arena_info()` builtin for
-  introspection. List/dict backing arrays do not yet route through it;
-  that is tracked for v1.8.)*
+  allocators. *(Landed across v1.7.0 and v1.10.0: the arena allocator
+  runtime ships in `compiler/core/sxl_arena.{h,c}`, and since v1.10.0
+  list/dict/set backing arrays route through per-call scratch scopes
+  under `--arena`, with scope-leave evacuation for escaping objects.)*
 - A static type checker that enforces the `i32`/`f64`/... annotations v1
   accepts and ignores. *(**Landed in v1.5.0**: `sxl run --strict-types`.)*
 - Ownership and borrowing-inspired safety checks in safe mode.
-  *(**Landed in v1.7.0**: the borrow checker in
+  *(Landed in v1.7.0, completed in v1.10.0: the borrow checker in
   `compiler/semantic/borrow.{h,c}`, opt-in via `sxl run --borrow-check`.
-  Catches use-after-move, double-move, use-after-free, double-free at
-  compile time. Lifetimes across function boundaries are not yet modelled
-  and are tracked for a later release.)*
+  Catches use-after-move, double-move, use-after-free and double-free at
+  compile time; since v1.10.0 also interprocedural ownership contracts
+  (consuming-parameter summaries) and element move-out of `xs[i]` with
+  literal indices.)*
 
 ## v3.0 — Ecosystem
 

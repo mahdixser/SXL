@@ -1,0 +1,87 @@
+# v1.10.0: Phase 2 (constant propagation, LICM, CSE, inline) + Phase 4
+# (ownership transfer, arena routing, borrow contracts) runtime behaviour.
+# Every function below is lowered to IR on purpose: this file is the
+# backend-agreement target for the Phase 2 completion (evaluator, VM at
+# opt=0/2/3 and the JIT must all print identical output).
+
+# ---- LICM + constant propagation: invariant arithmetic in a hot loop ----
+def invariant_math(n: i64) -> i64:
+    a = 17
+    b = 23
+    s = 0
+    for i in range(0, n):
+        s += i * (a * b + 7) % 1000 - i // 3
+    return s
+
+# ---- inlining: i64 params, f64 params and a zero-param callee ----
+def inline_target(x: i64, y: i64) -> i64:
+    return x * 3 + y * 2 - 1
+
+def inline_f64(x: f64) -> f64:
+    return x * 2.5 + 1.0
+
+def inline_zero() -> i64:
+    return 42
+
+# ---- float loop with invariant terms (hoisted by LICM) ----
+def floats(n: i64) -> f64:
+    k = 2.5
+    s = 0.0
+    for i in range(0, n):
+        s += i * 0.5 + k * 3.0
+    return s
+
+# ---- guarded folding: division by a non-zero constant folds ----
+def fold_div() -> f64:
+    x = 100.0
+    y = 4.0
+    return x / y
+
+def fold_int() -> i64:
+    q = 100
+    r = 7
+    return q // r + q % r * 2
+
+# ---- comparisons on constants fold to 0/1 ----
+def fold_cmp() -> i64:
+    lo = 3
+    hi = 9
+    c1 = 0
+    c2 = 0
+    if lo < hi:
+        c1 = 1
+    if lo > hi:
+        c2 = 1
+    return c1 * 10 + c2
+
+print(invariant_math(1000))
+print(inline_target(10, 20))
+print(inline_f64(4.0))
+print(inline_zero())
+print(floats(100))
+print(fold_div())
+print(fold_int())
+print(fold_cmp())
+
+xs = []
+for i in range(0, 5):
+    xs.append(inline_target(i, i * 2))
+total = 0
+for v in xs:
+    total += v
+print(total)
+
+# ---- returned objects stay intact across call boundaries (Phase 4c
+# ownership transfer + Phase 4a arena evacuation must not disturb them) --
+def make_row(n: i64) -> list:
+    row = []
+    for i in range(0, n):
+        row.append(i * i)
+    return row
+
+rows = make_row(4)
+print(rows[0], rows[1], rows[2], rows[3])
+s = 0
+for v in rows:
+    s += v
+print(s)
