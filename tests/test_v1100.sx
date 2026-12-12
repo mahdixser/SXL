@@ -71,6 +71,16 @@ for v in xs:
     total += v
 print(total)
 
+# ---- regression (v1.11.0): list literals returned from typed functions
+# were degenerated to [None, ...] at opt>=2 because ir_uses missed
+# OP_BUILD_LIST's element registers (DCE deleted the element boxes) ----
+def literal_pair() -> list:
+    return [10, 20, 30]
+
+lp = literal_pair()
+print(lp[0], lp[1], lp[2])
+print(len(lp))
+
 # ---- returned objects stay intact across call boundaries (Phase 4c
 # ownership transfer + Phase 4a arena evacuation must not disturb them) --
 def make_row(n: i64) -> list:

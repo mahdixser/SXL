@@ -525,8 +525,9 @@ static void obj_release(SxlObject *o) {
     if (o->refcount > 0) return;
     /* free contents. Arena-backed arrays are not free()d: their memory
      * belongs to the scratch arena and is reclaimed when the scope ends.
-     * The flag must be captured BEFORE arena_unlink clears it. */
-    free(o->str);
+     * The flag must be captured BEFORE arena_unlink clears it. Inline
+     * (small) strings have no separate block to free. */
+    if (o->str && o->str != o->in_str) free(o->str);
     int was_arena = o->backing_arena;
     if (was_arena) arena_unlink(o);
     if (o->list) {
@@ -584,14 +585,23 @@ static SxlValue make_int(sxl_i64 i) {
 static SxlValue make_float(sxl_f64 f) {
     SxlValue v = {0}; v.kind = VAL_FLOAT; v.u.f = f; return v;
 }
+/* strings up to this many bytes are stored inline in the object */
+#define SXL_SSO_MAX 23
+
 static SxlValue make_string(const char *s, size_t n) {
     SxlValue v = {0};
     v.kind = VAL_STRING;
     SxlObject *o = obj_new(VAL_STRING);
-    o->str = malloc(n + 1);
-    memcpy(o->str, s, n);
-    o->str[n] = 0;
     o->str_len = n;
+    if (n <= SXL_SSO_MAX) {
+        memcpy(o->in_str, s, n);
+        o->in_str[n] = 0;
+        o->str = o->in_str;
+    } else {
+        o->str = malloc(n + 1);
+        memcpy(o->str, s, n);
+        o->str[n] = 0;
+    }
     v.u.obj = o;
     return v;
 }

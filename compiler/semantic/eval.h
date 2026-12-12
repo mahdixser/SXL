@@ -71,6 +71,11 @@ struct SxlObject {
     /* IR fast path (Phase 1): when this function's body lowered to typed
      * register IR, calls come through the VM instead of the tree-walker. */
     void *ir_func;
+    /* v1.11.0 small-string optimisation: strings of up to 23 bytes live
+     * inline in the object (str points at in_str) instead of a separate
+     * heap block - short strings dominate dynamic workloads (string
+     * chars, small keys, tokens). */
+    char  in_str[24];
     /* Phase 4 (v1.10.0) arena routing: when backing_arena is set, the
      * list/dict/set backing arrays live in the active scratch arena and
      * this object is linked into that scope's registry (intrusive doubly-

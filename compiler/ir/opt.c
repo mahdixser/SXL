@@ -142,6 +142,18 @@ static void ir_uses(IrFunc *fn, IrInstr *in, s32 use[4]) {
             for (s32 r = (s32)base; r < (s32)base + in->c && n < 4; r++, n++)
                 use[n] = gid_o(fn, r);
             break; }
+        case OP_BUILD_LIST:
+            /* elements live in OBJ registers [b, b+c) - b is the argbase,
+             * NOT imm. This case was missing from ir_uses since v1.6.0, so
+             * DCE saw the element BOX/LDC instructions as dead and deleted
+             * them: every list literal built from typed constants
+             * degenerated to [None, None, ...] at opt>=2 (the v1.9.0
+             * 'return [literal]' quirk, now fixed). */
+            if (in->c > 0) use[0] = gid_o(fn, in->b);
+            if (in->c > 1) use[1] = gid_o(fn, in->b + 1);
+            if (in->c > 2) use[2] = gid_o(fn, in->b + 2);
+            if (in->c > 3) use[3] = gid_o(fn, in->b + 3);
+            break;
         case OP_JMPIF: case OP_JMPIFNOT:
             use[0] = gid_i(fn, in->a); break;
         case OP_PRINT:
