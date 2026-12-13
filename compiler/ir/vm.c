@@ -713,6 +713,18 @@ __attribute__((flatten))
  * else (payload parse, registry rebuild, relocation, value runtime). */
 __attribute__((no_sanitize("address")))
 #endif
+/* v1.16.0 FIX: the IR builder assigns param slots PER KIND in discovery
+ * order (the i-th typed param -> ri[i], the i-th obj param -> ro[i]);
+ * locals take the later indices. Binding args by PARAM ORDER instead
+ * silently corrupted every function whose typed param follows an obj
+ * param (def m1(m: list, k: i64): k landed in ri[1] while the body read
+ * ri[0]). */
+static s32 param_slot_of(IrFunc *fn, s32 p, IrRegKind k) {
+    s32 c = 0;
+    for (s32 q = 0; q < p; q++) if (fn->param_kinds[q] == k) c++;
+    return c;
+}
+
 SxlValue sxl_vm_call(IrFunc *fn, SxlValue *args, int n_args,
                      SxlScope *globals, SxlLoc loc, bool *ok) {
     /* Phase 4 (v1.10.0): with --arena, every VM call gets a scratch-arena
@@ -755,12 +767,12 @@ SxlValue sxl_vm_call(IrFunc *fn, SxlValue *args, int n_args,
                 case RK_I64: { s64 dv; if (!unbox_i(fn->param_defaults[p], &dv)) {
                     sxl_rt_error(loc, "bad integer default for argument %d", p + 1);
                     *ok = false; frame_free(&f, fn, base); sxl_rt_arena_leave(); return box_i(0); }
-                    f.ri[p] = dv; break; }
+                    f.ri[param_slot_of(fn, p, RK_I64)] = dv; break; }
                 case RK_F64: { f64 dv; if (!unbox_f(fn->param_defaults[p], &dv)) {
                     sxl_rt_error(loc, "bad numeric default for argument %d", p + 1);
                     *ok = false; frame_free(&f, fn, base); sxl_rt_arena_leave(); return box_f(0); }
-                    f.rf[p] = dv; break; }
-                default: f.ro[p] = sxl_rt_retain(fn->param_defaults[p]); break;
+                    f.rf[param_slot_of(fn, p, RK_F64)] = dv; break; }
+                default: f.ro[param_slot_of(fn, p, RK_OBJ)] = sxl_rt_retain(fn->param_defaults[p]); break;
             }
         }
     }
@@ -772,12 +784,12 @@ SxlValue sxl_vm_call(IrFunc *fn, SxlValue *args, int n_args,
             case RK_I64: { s64 v; if (!unbox_i(av, &v)) {
                 sxl_rt_error(loc, "expected integer argument %d", p + 1);
                 *ok = false; frame_free(&f, fn, base); sxl_rt_arena_leave(); return box_i(0); }
-                f.ri[p] = v; break; }
+                f.ri[param_slot_of(fn, p, RK_I64)] = v; break; }
             case RK_F64: { f64 v; if (!unbox_f(av, &v)) {
                 sxl_rt_error(loc, "expected numeric argument %d", p + 1);
                 *ok = false; frame_free(&f, fn, base); sxl_rt_arena_leave(); return box_f(0); }
-                f.rf[p] = v; break; }
-            case RK_OBJ: f.ro[p] = sxl_rt_retain(av); break;
+                f.rf[param_slot_of(fn, p, RK_F64)] = v; break; }
+            case RK_OBJ: f.ro[param_slot_of(fn, p, RK_OBJ)] = sxl_rt_retain(av); break;
         }
     }
 
@@ -799,7 +811,8 @@ SxlValue sxl_vm_call(IrFunc *fn, SxlValue *args, int n_args,
             fprintf(stderr, "[td-bad] fn=%p name=%s n_params=%d pk=%p\n",
                     (void*)fn, fn->name ? fn->name : "?", fn->n_params, (void*)fn->param_kinds);
         for (s32 p = 0; p < fn->n_params; p++)
-            if (fn->param_kinds[p] == RK_OBJ) sxl_rt_release(f.ro[p]);
+            if (fn->param_kinds[p] == RK_OBJ)
+                sxl_rt_release(f.ro[param_slot_of(fn, p, RK_OBJ)]);
         for (s32 i = fn->n_params; i < fn->n_obj; i++) sxl_rt_release(f.ro[i]);
         frame_recycle(base);
         sxl_rt_arena_leave();
