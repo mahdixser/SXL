@@ -1,0 +1,12 @@
+class C:
+    def __init__(self):
+        self.count = 0
+    def inc(self):
+        self.count = self.count + 1
+    def value(self):
+        return self.count
+c = C()
+c.inc()
+c.inc()
+c.inc()
+print("v:", c.value())

@@ -555,6 +555,10 @@ static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
     case OP_INHERIT:
         sxl_rt_class_inherit(f->ro[in->a], f->ro[in->b]);
         return pc + 1;
+    case OP_UNPACKCHK:
+        sxl_rt_unpack_check(f->ro[in->b], (sxl_i64)in->a, loc, ok);
+        if (!*ok) return -1;
+        return pc + 1;
     case OP_IMPORT: {
         bool iok = true;
         SxlValue mv = sxl_rt_import(fn->names[in->b], loc, &iok);
@@ -562,10 +566,12 @@ static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
         frame_set_obj(f, in->a, mv);
         return pc + 1; }
     case OP_IN_OP: {
+        /* v1.14.0: the result is a REAL bool (VAL_BOOL) - boxing the I64
+         * flag made print(x in y) print 1 instead of True */
         bool mok = true;
         bool found = sxl_rt_membership(f->ro[in->b], f->ro[in->c], loc, &mok);
         if (!mok) { *ok = false; return -1; }
-        f->ri[in->a] = in->imm ? !found : found;
+        frame_set_obj(f, in->a, make_bool_exported(in->imm ? !found : found));
         return pc + 1; }
     case OP_SLICE: {
         int base = in->c;
@@ -718,6 +724,33 @@ SxlValue sxl_vm_call(IrFunc *fn, SxlValue *args, int n_args,
     for (s32 i = 0; i < fn->n_f64; i++) f.rf[i] = 0;
     for (s32 i = 0; i < fn->n_obj;  i++) { f.ro[i].kind = VAL_NONE; }
     for (s32 i = 0; i < fn->n_const_i; i++) f.ri[fn->const_i_regs[i]] = fn->const_i_vals[i];
+
+    /* v1.14.0: default parameters - missing trailing REAL params take
+     * the declared defaults (capture cells are always caller-supplied);
+     * a missing param WITHOUT a default errors exactly like the
+     * evaluator's missing-argument path */
+    {
+        s32 n_real = fn->n_params - (fn->n_caps > 0 ? fn->n_caps : 0);
+        for (s32 p = n_args; p < n_real; p++) {
+            if (!fn->param_has_default || !fn->param_has_default[p]) {
+                sxl_rt_error(loc, "missing argument %d in call to %s", p + 1, fn->name ? fn->name : "?");
+                *ok = false;
+                frame_free(&f, fn, base); sxl_rt_arena_leave();
+                return box_i(0);
+            }
+            switch (fn->param_kinds[p]) {
+                case RK_I64: { s64 dv; if (!unbox_i(fn->param_defaults[p], &dv)) {
+                    sxl_rt_error(loc, "bad integer default for argument %d", p + 1);
+                    *ok = false; frame_free(&f, fn, base); sxl_rt_arena_leave(); return box_i(0); }
+                    f.ri[p] = dv; break; }
+                case RK_F64: { f64 dv; if (!unbox_f(fn->param_defaults[p], &dv)) {
+                    sxl_rt_error(loc, "bad numeric default for argument %d", p + 1);
+                    *ok = false; frame_free(&f, fn, base); sxl_rt_arena_leave(); return box_f(0); }
+                    f.rf[p] = dv; break; }
+                default: f.ro[p] = sxl_rt_retain(fn->param_defaults[p]); break;
+            }
+        }
+    }
 
     /* bind parameters (unboxed when their kind is static) */
     for (s32 p = 0; p < fn->n_params && p < n_args; p++) {

@@ -1,0 +1,26 @@
+[getattr] greet
+[getattr] name
+[getattr] name
+[getattr] age
+[getattr] birthday
+[getattr] age
+[getattr] age
+[getattr] greet
+[getattr] name
+[getattr] can
+[getattr] permissions
+[getattr] can
+[getattr] permissions
+[getattr] inc
+[getattr] count
+SX Runtime Error:
+
+0:0
+
+Unsupported operand types for operator
+Hello, my name is Alice
+Alice is 30
+After birthday: 31
+Hello, my name is Bob
+Can delete? True
+Can deploy? False

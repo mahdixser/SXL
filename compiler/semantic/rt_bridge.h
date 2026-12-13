@@ -66,6 +66,10 @@ SxlValue sxl_rt_new_class(SxlScope *globals, const char *name);       /* v1.14.0
 void sxl_rt_class_add_method(SxlValue cls, const char *name, SxlValue method); /* v1.14.0 */
 void sxl_rt_class_inherit(SxlValue derived, SxlValue base);           /* v1.14.0 */
 bool sxl_rt_membership(SxlValue l, SxlValue r, SxlLoc loc, bool *ok);  /* v1.14.0 */
+bool sxl_rt_is_builtin_name(const char *name);                        /* v1.14.0 */
+SxlValue sxl_rt_make_ir_func_value(void *ir_callee);                  /* v1.14.0 */
+void sxl_rt_unpack_check(SxlValue v, sxl_i64 n, SxlLoc loc, bool *ok); /* v1.14.0 */
+SxlValue make_bool_exported(bool b);                                  /* v1.14.0 */
 SxlValue sxl_rt_import(const char *name, SxlLoc loc, bool *ok);        /* v1.14.0 */
 SxlValue sxl_rt_slice(SxlValue obj, sxl_i64 start, sxl_i64 stop, sxl_i64 step,
                       bool has_start, bool has_stop, bool has_step,

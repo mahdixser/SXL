@@ -4,6 +4,104 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.14.0] - 2026-12-13
+
+Phase B continues: the AOT's coverage grows from 8 to **15 byte-identical
+sources** - every program in the repository (all ten `tests/` agreement
+sources and all six `examples/`) now produces output byte-identical to the
+tree-walking evaluator, and the whole suite runs clean under
+AddressSanitizer/UBSan. Only the full-language stress file
+(`tests/test_v120.sx`) and the three borrow/move sources still reject, and
+they do so at COMPILE TIME with a named diagnostic - never silently wrong.
+
+### Runtime (evaluator + VM share one implementation)
+
+- **Fixed `dict.values()`**, broken since dicts shipped: the insert path
+  incremented `key_count` but never `val_count`. Also fixed the v1.13.0
+  core-method draft of `keys()`/`values()`, which read `list[]` pairs
+  while dicts store separate `keys[]`/`vals[]` arrays.
+- **`sort`/`copy`/`insert`/`remove`** list methods, **`items`/`update`/
+  `pop`** dict methods and **16 string methods** (`rfind count lstrip
+  rstrip starts_with ends_with title capitalize isdigit isalpha isalnum
+  isspace splitlines center zfill repeat format`) ported into
+  `sxl_rt_core_method` as exact mirrors of the evaluator's semantics,
+  including its error messages (`list.index: value not in list`,
+  `Value has no method`).
+- **Module attribute calls** (`math.sqrt`, `json.loads`, ...) route
+  through the module env plus a dynamic call, exactly like the evaluator.
+- **Membership `in` / `not in`** now lowered (`OP_IN_OP`), with the
+  evaluator's exact per-kind semantics (list scan, set containment,
+  string substring with the empty-needle rule, dict keys, range scan) in
+  `sxl_rt_membership`. The result is a real `VAL_BOOL`.
+- **Step slicing** (`t[0:6:2]`, `t[::-1]`, negative indices) lowered via
+  `OP_SLICE`; `sxl_rt_slice` mirrors the evaluator's index normalization
+  line for line. Bounds may be dynamic expressions.
+- **Tuple literals** (`OP_BUILD_TUPLE`) and `range(5)` single-argument
+  form in both the for-loop and comprehension lowerings.
+- **First-class module functions**: the boot binds every function as a
+  globals value (`apply(factorial, 6)` works; recursion already worked
+  through the registry patch).
+- **Literal default parameters** (`def f(start = 0)`) compile end to end:
+  `sxl_vm_call` fills missing trailing args from serialized defaults
+  (image version 3). Non-literal defaults still reject with a diagnostic.
+- **For-loop tuple unpacking** (`for num, word in pairs:`) with the
+  evaluator's exact unpack validation (`Cannot unpack non-iterable value`,
+  `Wrong number of values to unpack`).
+- `global x` declarations inside functions route reads and writes to the
+  module scope, exactly like the evaluator's `env_set`/`env_get`.
+
+### Closures (Phase B)
+
+- Nested `def`s and lambdas compile to their own IrFunc with hidden
+  capture params. Captured variables live in shared one-element LIST
+  cells (`OP_NEW_CELL`/`OP_CELL_GET`/`OP_CELL_SET`), so writes through a
+  closure are visible everywhere (the make_counter write-through pattern)
+  and late binding is exact (`[f() for f in late]` -> `[2, 2, 2]`).
+- `OP_MAKE_FUNC` binds the current cell registers into a fresh closure
+  scope at def time. The capture analysis implements SX's write-through
+  rule (an assignment updates the nearest enclosing binding, never the
+  globals scope) with parameter shadowing, and the build-time scan now
+  knows the static builtin name list - the runtime registry is empty
+  while compiling, so `print` was being captured as an ordinary variable.
+
+### Classes (Phase B)
+
+- `class` statements compile: methods build as their own IrFuncs,
+  `OP_NEW_CLASS`/`OP_ADD_METHOD` construct the class object,
+  `OP_INHERIT` copies the base's non-overridden members (the evaluator's
+  exact inheritance loop), and the class name binds as a module global.
+- Instantiation runs an IR-compiled `__init__` on the VM with `self` as
+  param 0; bound-method calls dispatch through the same path. Attribute
+  reads/writes use the v1.13.0 `OP_GET_ATTR`/`OP_SET_ATTR`.
+
+### Optimizer correctness (each new op is visible to every pass)
+
+- `OP_SET_ATTR`'s value operand was never liveness-marked, so DCE
+  deleted the BOX feeding it and every literal attribute assignment
+  (`self.count = 0`) stored None - a real v1.13.0 shipped bug the wider
+  matrix exposed. `OP_GET_ATTR`'s receiver is marked too.
+- Every v1.14.0 op (`ITER_SEQ BUILD_DICT BUILD_SET SET_ADDV NEW_CELL
+  CELL_GET CELL_SET MAKE_FUNC NEW_CLASS ADD_METHOD INHERIT IN_OP SLICE
+  BUILD_TUPLE IMPORT UNPACKCHK`) is registered in `ir_uses`, `dst_gid`
+  and the impure sets, and full-window marked in DCE.
+- Call/argument windows now allocate through the temp bump
+  (`n_o + t_o`), fixing six latent register-collision sites where a
+  window overwrote previously-allocated temps.
+- The slice bounds window is read sequentially (argument evaluation
+  order between `k++` side effects is unspecified in C).
+- Bool literals are real `VAL_BOOL` constants and `bool` annotations
+  box (print(True) printed 1 before, in v1.13.0 too).
+
+### Verification
+
+- `make test`: 41 checks green - the 15-source agreement matrix (byte
+  for byte, including error text and exit codes), the clean-rejection
+  assertions, the JIT escape-hatch raise and the image-format capsule
+  test (version 3).
+- AddressSanitizer + UBSan clean on every matrix source.
+- Benchmarks unchanged within noise (fib 2.35s, loop_sum 0.73s, matmul
+  6.6s, tokenize 0.11s, bintree 0.08s; AOT vs VM within a few percent).
+
 ## [1.9.0] - 2026-12-12
 
 Phase 3 of the roadmap is now **complete**. The v1.8.0 JIT lowered only

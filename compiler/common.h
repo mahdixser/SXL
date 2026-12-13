@@ -37,7 +37,7 @@ typedef double   sxl_f64;
 #define SXL_VERSION_MAJOR 1
 #define SXL_VERSION_MINOR 13
 #define SXL_VERSION_PATCH 0
-#define SXL_VERSION_STRING "1.13.0"
+#define SXL_VERSION_STRING "1.14.0"
 
 /* Exit codes returned by the SXL CLI. Keeping them stable lets scripts and CI
  * pipelines branch on the result of a run. */

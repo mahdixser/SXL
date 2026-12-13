@@ -1734,7 +1734,7 @@ bool sxl_aot_emit_program(SxlAotObject *out, const char **fail_fn, const char **
     if (entry_idx < 0) entry_idx = 0;
 
     /* ---- serialize the program image ---- */
-    SxlAotImageHdr ih = { 0x494C5853u /* 'SXLI' */, 2 /* v1.14.0: closure caps */, g_ir_registry_n, entry_idx };
+    SxlAotImageHdr ih = { 0x494C5853u /* 'SXLI' */, 3 /* v1.14.0: caps + default params */, g_ir_registry_n, entry_idx };
     ab_put(&img, &ih, sizeof(ih));
     for (int idx = 0; idx < g_ir_registry_n; idx++) {
         IrFunc *fn = g_ir_registry[idx];
@@ -1753,7 +1753,8 @@ bool sxl_aot_emit_program(SxlAotObject *out, const char **fail_fn, const char **
             SxlValue v = fn->consts[k];
             ab_u32(&img, (uint32_t)v.kind);
             if (v.kind == VAL_STRING) { ab_u32(&img, (uint32_t)v.u.obj->str_len); ab_put(&img, v.u.obj->str, v.u.obj->str_len); }
-            /* only string/none constants exist in the pool today */
+            else if (v.kind == VAL_BOOL) { ab_u32(&img, v.u.b ? 1u : 0u); }
+            /* only string/none/bool constants exist in the pool today */
         }
         ab_i32(&img, fn->n_names);
         for (s32 k = 0; k < fn->n_names; k++) ab_str(&img, fn->names[k]);
@@ -1762,6 +1763,19 @@ bool sxl_aot_emit_program(SxlAotObject *out, const char **fail_fn, const char **
         /* v1.14.0 closures: hidden capture params (name indices) */
         ab_i32(&img, fn->n_caps);
         for (s32 k = 0; k < fn->n_caps; k++) ab_i32(&img, fn->caps_name_idx[k]);
+        /* v1.14.0 default parameters */
+        for (s32 p = 0; p < fn->n_params; p++) {
+            int has = fn->param_has_default ? fn->param_has_default[p] : 0;
+            ab_u32(&img, (uint32_t)has);
+            if (has) {
+                SxlValue dv = fn->param_defaults[p];
+                ab_u32(&img, (uint32_t)dv.kind);
+                if (dv.kind == VAL_INT) ab_u64(&img, (uint64_t)dv.u.i);
+                else if (dv.kind == VAL_FLOAT) ab_put(&img, &dv.u.f, sizeof(f64));
+                else if (dv.kind == VAL_STRING) { ab_u32(&img, (uint32_t)dv.u.obj->str_len); ab_put(&img, dv.u.obj->str, dv.u.obj->str_len); }
+                else if (dv.kind == VAL_BOOL) ab_u32(&img, dv.u.b ? 1u : 0u);
+            }
+        }
     }
 
     /* DEBUG (temporary): per-fn code sizes + offsets */

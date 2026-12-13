@@ -120,7 +120,7 @@ test: $(BIN) $(BINRT)
 	# can compile; files using constructs the IR cannot express (closures,
 	# classes, borrow/move semantics, list iteration) are rejected at
 	# COMPILE TIME with a diagnostic - never silently wrong.
-	@for t in tests/test_v180.sx tests/test_v190.sx tests/test_v190_zero.sx tests/test_v1100.sx tests/test_basic.sx; do \
+	@for t in tests/test_v180.sx tests/test_v190.sx tests/test_v190_zero.sx tests/test_v1100.sx tests/test_basic.sx examples/hello.sx examples/variables.sx examples/functions.sx examples/loops.sx examples/classes.sx examples/stdlib.sx; do \
 	  ./$(BIN) run --no-vm $$t > /tmp/sxl_aot_ref.out; \
 	  ./$(BIN) build -o /tmp/sxl_aot.bin $$t || exit 1; \
 	  /tmp/sxl_aot.bin > /tmp/sxl_aot.out; \
@@ -142,7 +142,7 @@ test: $(BIN) $(BINRT)
 	/tmp/sxl_enc_test | tail -1
 	# payload structure check: trailer magic, image magic, reloc sanity
 	./$(BIN) build -o /tmp/sxl_aot.bin tests/test_v190.sx && \
-	python3 -c "import struct; d=open('/tmp/sxl_aot.bin','rb').read(); m,t,pl,_=struct.unpack_from('<IIII',d,len(d)-16); assert m==0x314C5853; c,i=struct.unpack_from('<II',d,t); ih=struct.unpack_from('<IIii',d,t+8+c); assert ih[0]==0x494C5853 and ih[1]==2 and ih[2]>0 and ih[3]>=0; no=ih[2]; end=t+8+c+i; tbl=struct.unpack_from('<'+str(1+no)+'I',d,end-4*(1+no)); assert tbl[0]==no and tbl[1]==0 and tbl[-1]<c; print('[PASS] AOT capsule structure (trailer/image header/fn offset table)')"
+	python3 -c "import struct; d=open('/tmp/sxl_aot.bin','rb').read(); m,t,pl,_=struct.unpack_from('<IIII',d,len(d)-16); assert m==0x314C5853; c,i=struct.unpack_from('<II',d,t); ih=struct.unpack_from('<IIii',d,t+8+c); assert ih[0]==0x494C5853 and ih[1]==3 and ih[2]>0 and ih[3]>=0; no=ih[2]; end=t+8+c+i; tbl=struct.unpack_from('<'+str(1+no)+'I',d,end-4*(1+no)); assert tbl[0]==no and tbl[1]==0 and tbl[-1]<c; print('[PASS] AOT capsule structure (trailer/image header/fn offset table)')"
 	# v1.10.0: Phase 2 completion + Phase 4 runtime behaviour, same harness.
 	./$(BIN) test tests/test_v1100.sx
 	./$(BIN) run tests/test_v1100.sx > /tmp/sxl_v1100_eval.out

@@ -177,6 +177,7 @@ typedef enum {
     OP_IN_OP,       /* v1.14.0: a(I64) = objregs[b] in objregs[c]; imm=1 inverts (not-in) */
     OP_BUILD_TUPLE, /* v1.14.0: a(OBJ) = tuple of the OBJ window [b, b+c) */
     OP_IMPORT,      /* v1.14.0: a(OBJ) = module value for names[b] (VAL_MODULE) */
+    OP_UNPACKCHK,   /* v1.14.0: objregs[b] must be a list/tuple of exactly a elements */
     OP_SLICE,       /* v1.14.0: a(OBJ) = objregs[b][slice]; c = I64 window base
                      * (start?,stop?,step? per imm flags), imm bits:
                      * bit0=has_start bit1=has_stop bit2=has_step */
@@ -236,6 +237,12 @@ typedef struct {
      * function's names table. Serialized with the image (version 2). */
     s32 n_caps;
     s32 *caps_name_idx;
+    /* v1.14.0: default parameters (literal defaults only). Entries without
+     * a default have has_default[p] == 0; sxl_vm_call fills missing
+     * trailing real params from these at call time (the evaluator's
+     * callenv semantics). Serialized with the image (version 3). */
+    char *param_has_default;
+    SxlValue *param_defaults;
 } IrFunc;
 
 /* v1.13.0 Phase D: interpreter->native promotion threshold */

@@ -167,8 +167,12 @@ static IrRegKind annot_to_kind(Builder *b, AstNode *ann, s8 *elem_out) {
     switch (t->kind) {
         case SXLT_I8: case SXLT_I16: case SXLT_I32: case SXLT_I64:
         case SXLT_U8: case SXLT_U16: case SXLT_U32: case SXLT_U64:
-        case SXLT_BOOL:
             return RK_I64;
+        case SXLT_BOOL:
+            /* v1.14.0 fix: bools must stay boxed as VAL_BOOL - an I64 slot
+             * loses the bool identity and print(True) degenerated to 1
+             * (variables.sx, broken since the annotation path shipped) */
+            return RK_OBJ;
         case SXLT_F32: case SXLT_F64:
             return RK_F64;
         case SXLT_LIST:
@@ -196,7 +200,8 @@ static IrRegKind infer_expr(Builder *b, AstNode *e, s8 *elem_out) {
     if (elem_out) *elem_out = -1;
     if (!e) return RK_OBJ;
     switch (e->kind) {
-        case AST_INT: case AST_BOOL: return RK_I64;
+        case AST_INT: return RK_I64;
+        case AST_BOOL: return RK_OBJ;
         case AST_FLOAT: return RK_F64;
         case AST_STRING: case AST_LIST: case AST_TUPLE: case AST_DICT:
         case AST_SET: case AST_FSTRING: case AST_LAMBDA:
@@ -457,7 +462,10 @@ static void refs_block(AstBlock *blk, NameSet *bound, NameSet *out) {
 static void refs_name_read(const char *name, NameSet *bound, NameSet *out) {
     if (ns_has(bound, name)) return;
     if (sxl_ir_name_is_global(name)) return;          /* module binding */
-    if (sxl_rt_builtin_lookup(name)) return;          /* builtin fn value */
+    /* v1.14.0 fix: the runtime builtin registry is EMPTY at build time -
+     * sxl_rt_builtin_lookup saw nothing, so closures captured 'print'
+     * etc. and the call failed with "closure variable not bound" */
+    if (sxl_rt_builtin_lookup(name) || sxl_rt_is_builtin_name(name)) return;
     if (!ns_has(out, name)) ns_add(out, name);
 }
 static void refs_expr(AstNode *e, NameSet *bound, NameSet *out) {
@@ -817,7 +825,8 @@ static void collect_expr(Builder *b, AstNode *e) {
                 refs_expr(e->u.lambda.body, &lam_eff, &lam_caps);
                 for (s32 i = 0; i < lam_caps.n; i++) {
                     if (ns_has(&encl2, lam_caps.v[i])) cell_mark(b, lam_caps.v[i]);
-                    else if (sxl_ir_name_is_global(lam_caps.v[i]) || sxl_rt_builtin_lookup(lam_caps.v[i])) {
+                    else if (sxl_ir_name_is_global(lam_caps.v[i]) || sxl_rt_builtin_lookup(lam_caps.v[i]) ||
+                             sxl_rt_is_builtin_name(lam_caps.v[i])) {
                         /* module global / builtin: no capture needed */
                     } else {
                         b->failed = true;
@@ -869,6 +878,13 @@ static void collect_stmt(Builder *b, AstNode *s) {
             if (s->u.for_stmt.target->kind == AST_NAME)
                 pin_local(b, s->u.for_stmt.target->u.name.name,
                           for_is_range(s) ? RK_I64 : RK_OBJ, -1);
+            else if (s->u.for_stmt.target->kind == AST_LIST || s->u.for_stmt.target->kind == AST_TUPLE) {
+                /* v1.14.0: tuple-unpacking for targets - each name is a
+                 * dynamic slot (element values are boxed) */
+                for (size_t ui = 0; ui < s->u.for_stmt.target->u.list.count; ui++)
+                    if (s->u.for_stmt.target->u.list.items[ui]->kind == AST_NAME)
+                        pin_local(b, s->u.for_stmt.target->u.list.items[ui]->u.name.name, RK_OBJ, -1);
+            }
             collect_block(b, s->u.for_stmt.body);
             break;
         case AST_FUNC: {
@@ -991,8 +1007,12 @@ static V emit_expr(Builder *b, AstNode *e) {
             emit(b, OP_LDC_F, RK_F64, v.r, 0, 0, 0, e->u.floating.v, e->loc.line);
             return v; }
         case AST_BOOL: {
-            V v = tempv(b, RK_I64);
-            emit(b, OP_LDC_I, RK_I64, v.r, 0, 0, e->u.boolean.v ? 1 : 0, 0, e->loc.line);
+            /* v1.14.0: bool literals are REAL VAL_BOOL consts - the I64
+             * 0/1 lost the bool identity and print(True) printed 1 */
+            SxlValue bv = {0}; bv.kind = VAL_BOOL; bv.u.b = e->u.boolean.v;
+            V v = tempv(b, RK_OBJ);
+            s32 ci = intern_const(b, bv);
+            emit(b, OP_LDC_OBJ, RK_OBJ, v.r, ci, 0, 0, 0, e->loc.line);
             return v; }
         case AST_STRING: {
             V v = tempv(b, RK_OBJ);
@@ -1060,7 +1080,17 @@ static V emit_expr(Builder *b, AstNode *e) {
                  * helper path). Anything else is a closure capture and
                  * keeps bailing - silently wrong output is never an
                  * option. */
-                if (!sxl_ir_name_is_global(e->u.name.name)) { BAIL(b, "reference to non-local name in expression"); return (V){ RK_OBJ, 0 }; }
+                if (!sxl_ir_name_is_global(e->u.name.name) && !sxl_rt_is_builtin_name(e->u.name.name)) {
+                    char nb[96];
+                    snprintf(nb, sizeof(nb), "reference to non-local name '%s'", e->u.name.name);
+                    BAIL(b, strdup(nb));
+                    return (V){ RK_OBJ, 0 };
+                }
+                if (sxl_rt_is_builtin_name(e->u.name.name) && !sxl_ir_name_is_global(e->u.name.name)) {
+                    /* v1.14.0: build-time builtin reference - resolve it
+                     * through the runtime global scope like the evaluator
+                     * (builtins are registered in globals at boot) */
+                }
                 s32 ni = intern_name(b, e->u.name.name);
                 V out = tempv(b, RK_OBJ);
                 emit(b, OP_GET_GLOBAL, RK_OBJ, out.r, ni, 0, 0, 0, e->loc.line);
@@ -1177,8 +1207,8 @@ static V emit_expr(Builder *b, AstNode *e) {
                 s32 lo = l.r, ro = r.r;
                 if (l.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)l.k, t, l.r, 0, 0, 0, e->loc.line); lo = t; }
                 if (r.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)r.k, t, r.r, 0, 0, 0, e->loc.line); ro = t; }
-                V out = tempv(b, RK_I64);
-                emit(b, OP_IN_OP, RK_I64, out.r, lo, ro, 0, op == CMP_NOTIN ? 1 : 0, e->loc.line);
+                V out = tempv(b, RK_OBJ);
+                emit(b, OP_IN_OP, RK_OBJ, out.r, lo, ro, 0, op == CMP_NOTIN ? 1 : 0, e->loc.line);
                 return out;
             }
             V l = emit_expr(b, e->u.compare.lhs);
@@ -1892,14 +1922,21 @@ static void emit_stmt(Builder *b, AstNode *s) {
         case AST_FOR: {
             /* for i in range(a, b[, step]) over typed i64 slots */
             AstNode *iter = s->u.for_stmt.iterable;
-            if (!for_is_range(s) && s->u.for_stmt.target->kind == AST_NAME && !s->u.for_stmt.else_branch) {
+            if (!for_is_range(s) &&
+                (s->u.for_stmt.target->kind == AST_NAME ||
+                 s->u.for_stmt.target->kind == AST_LIST ||
+                 s->u.for_stmt.target->kind == AST_TUPLE) &&
+                !s->u.for_stmt.else_branch) {
                 /* v1.13.0 Phase B: for v in <list/tuple/string> - lowered
                  * with OP_LEN + OP_INDEX_DYN, which carry the exact
                  * evaluator's iterator: OP_ITER_SEQ normalizes dicts to
                  * their keys and lets sets iterate their element storage;
                  * range-valued iterables still bail (use range(...)). */
-                Slot *ti = slot_of(b, s->u.for_stmt.target->u.name.name);
-                if (!ti || ti->k != RK_OBJ) { BAIL(b, "for target is not an object local"); return; }
+                Slot *ti = s->u.for_stmt.target->kind == AST_NAME
+                     ? slot_of(b, s->u.for_stmt.target->u.name.name) : NULL;
+                /* v1.14.0: tuple-unpacking targets validate per element */
+                if (s->u.for_stmt.target->kind == AST_NAME &&
+                    (!ti || ti->k != RK_OBJ)) { BAIL(b, "for target is not an object local"); return; }
                 V src = emit_expr(b, iter);
                 if (src.k != RK_OBJ) { BAIL(b, "for-in source is not an object"); return; }
                 /* v1.14.0: OP_ITER_SEQ normalizes the iterable with the
@@ -1920,9 +1957,30 @@ static void emit_stmt(Builder *b, AstNode *s) {
                 emit(b, OP_BOX, RK_I64, ib, idxr, 0, 0, 0, s->loc.line);
                 s32 el = tempv(b, RK_OBJ).r;
                 emit(b, OP_INDEX_DYN, RK_OBJ, el, seqr, ib, 0, 0, s->loc.line);
+                if (s->u.for_stmt.target->kind == AST_LIST || s->u.for_stmt.target->kind == AST_TUPLE) {
+                    /* v1.14.0: for-loop tuple unpacking - validate then
+                     * index out each element (exact evaluator messages
+                     * via sxl_rt_unpack_check + INDEX_DYN) */
+                    size_t nn = s->u.for_stmt.target->u.list.count;
+                    emit(b, OP_UNPACKCHK, RK_I64, (s32)nn, el, 0, 0, 0, s->loc.line);
+                    for (size_t ui = 0; ui < nn; ui++) {
+                        AstNode *tn = s->u.for_stmt.target->u.list.items[ui];
+                        if (tn->kind != AST_NAME) { BAIL(b, "nested unpack in for target"); return; }
+                        Slot *us = slot_of(b, tn->u.name.name);
+                        if (!us) { BAIL(b, "unpack target is not a local"); return; }
+                        s32 ibx = tempv(b, RK_OBJ).r;
+                        emit(b, OP_BOX, RK_I64, ibx, const_i_reg(b, (s64)ui), 0, 0, 0, s->loc.line);
+                        s32 ev = tempv(b, RK_OBJ).r;
+                        emit(b, OP_INDEX_DYN, RK_OBJ, ev, el, ibx, 0, 0, s->loc.line);
+                        V udst = { us->k, us->idx }, usrc = { RK_OBJ, ev };
+                        emit_copy(b, udst, usrc, s->loc.line);
+                        if (b->is_top) top_global_mirror(b, tn->u.name.name, ev, s->loc.line);
+                    }
+                } else {
                 V tdst = { RK_OBJ, ti->idx }, tsrc = { RK_OBJ, el };
                 emit_copy(b, tdst, tsrc, s->loc.line);
                 if (b->is_top) top_global_mirror(b, s->u.for_stmt.target->u.name.name, el, s->loc.line);
+                }
                 emit_block_stmts(b, s->u.for_stmt.body);
                 s32 incr = fn_code(b)->n_code;      /* continue lands here */
                 s32 one = tempv(b, RK_I64).r;
@@ -1942,7 +2000,8 @@ static void emit_stmt(Builder *b, AstNode *s) {
             }
             /* v1.14.0: 1-arg range(n) == range(0, n) */
             bool rng_one = iter->u.call.arg_count == 1;
-            Slot *ti = slot_of(b, s->u.for_stmt.target->u.name.name);
+            Slot *ti = s->u.for_stmt.target->kind == AST_NAME
+                     ? slot_of(b, s->u.for_stmt.target->u.name.name) : NULL;
             if (!ti || ti->k != RK_I64) { BAIL(b, "for target is not an integer local"); return; }
             V endv  = emit_expr(b, iter->u.call.args[rng_one ? 0 : 1]);
             /* step must be a literal for now */
@@ -2209,7 +2268,11 @@ static void scan_globals_stmt(AstNode *s) {
             }
             break;
         case AST_FUNC: {
-            /* v1.14.0: `global x` declarations inside any function bind x
+            /* v1.14.0: a module function's name is a globals binding (the
+             * evaluator env_set's the fn value) - first-class use sites
+             * (apply(factorial, 6)) read it via GET_GLOBAL */
+            if (s->u.func.name) mod_global_add(s->u.func.name);
+            /* `global x` declarations inside any function bind x
              * in the module scope at runtime */
             AstBlock *fb = s->u.func.body;
             for (size_t k = 0; fb && k < fb->count; k++) {
@@ -2275,9 +2338,17 @@ IrFunc *sxl_ir_build_func_caps(AstNode *func_node, char **caps_names, s32 n_caps
     if (!func_node || func_node->kind != AST_FUNC) return NULL;
     if (!sxl_vm_enabled) return NULL;
     if (func_node->u.func.is_async) return NULL;
-    /* default parameters are interpreter territory for now */
-    for (size_t i = 0; i < func_node->u.func.param_count; i++)
-        if (func_node->u.func.defaults && func_node->u.func.defaults[i]) return NULL;
+    /* v1.14.0: literal default parameters are supported end to end
+     * (sxl_vm_call fills missing trailing args at call time, the exact
+     * evaluator semantics); non-literal defaults keep bailing honestly. */
+    if (func_node->u.func.defaults) {
+        for (size_t i = 0; i < func_node->u.func.param_count; i++) {
+            AstNode *d = func_node->u.func.defaults[i];
+            if (!d) continue;
+            if (d->kind != AST_INT && d->kind != AST_FLOAT && d->kind != AST_STRING &&
+                d->kind != AST_BOOL && d->kind != AST_NONE) return NULL;
+        }
+    }
 
     Builder b; memset(&b, 0, sizeof(b));
     b.fname = func_node->u.func.name;
@@ -2311,6 +2382,25 @@ IrFunc *sxl_ir_build_func_caps(AstNode *func_node, char **caps_names, s32 n_caps
     s32 n_pslots = b.n_slots;   /* param slots precede collect-discovered locals */
     b.own_body = func_node->u.func.body;
     b.n_params_slots = b.n_slots;
+    /* literal defaults -> carried on the IrFunc for sxl_vm_call */
+    if (func_node->u.func.defaults) {
+        b.fn->param_has_default = calloc((size_t)(b.fn->n_params ? b.fn->n_params : 1), 1);
+        b.fn->param_defaults = calloc((size_t)(b.fn->n_params ? b.fn->n_params : 1), sizeof(SxlValue));
+        for (size_t i = 0; i < func_node->u.func.param_count; i++) {
+            AstNode *d = func_node->u.func.defaults[i];
+            if (!d) continue;
+            SxlValue v = {0};
+            switch (d->kind) {
+                case AST_INT:    v.kind = VAL_INT; v.u.i = d->u.integer.v; break;
+                case AST_FLOAT:  v.kind = VAL_FLOAT; v.u.f = d->u.floating.v; break;
+                case AST_STRING: v = sxl_rt_make_string(d->u.string.v, d->u.string.len); break;
+                case AST_BOOL:   v.kind = VAL_BOOL; v.u.b = d->u.boolean.v; break;
+                default:         v.kind = VAL_NONE; break;
+            }
+            b.fn->param_has_default[i] = 1;
+            b.fn->param_defaults[i] = v;
+        }
+    }
     /* collect locals (pass 1) */
     collect_block(&b, func_node->u.func.body);
     if (b.failed) goto bail;

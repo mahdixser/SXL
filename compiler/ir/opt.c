@@ -72,6 +72,7 @@ static bool op_impure(u8 op) {
         case OP_ITER_SEQ: case OP_BUILD_DICT: case OP_BUILD_SET: case OP_SET_ADDV:
         case OP_NEW_CELL: case OP_CELL_GET: case OP_CELL_SET: case OP_MAKE_FUNC:
         case OP_NEW_CLASS: case OP_ADD_METHOD: case OP_INHERIT:
+        case OP_UNPACKCHK:
         case OP_BIN_DYN: case OP_UN_DYN:
         case OP_LEN: case OP_BUILD_LIST: case OP_PRINT:
         case OP_GET_GLOBAL: case OP_SET_GLOBAL:
@@ -200,6 +201,20 @@ static void ir_uses(IrFunc *fn, IrInstr *in, s32 use[4]) {
             /* container in b (OBJ), item in c (OBJ) */
             use[0] = gid_o(fn, in->b);
             use[1] = gid_o(fn, in->c);
+            break;
+        case OP_UNPACKCHK:
+            use[0] = gid_o(fn, in->b);
+            break;
+        case OP_SET_ATTR:
+            /* v1.14.0 fix: the attribute VALUE in c was never marked -
+             * DCE deleted the BOX feeding it and every literal attribute
+             * assignment (self.count = 0) stored garbage/None */
+            use[0] = gid_o(fn, in->a);
+            use[1] = gid_o(fn, in->c);
+            break;
+        case OP_GET_ATTR:
+            /* receiver in a (b = name index) */
+            use[0] = gid_o(fn, in->a);
             break;
         case OP_SLICE: {
             /* obj in b (OBJ); I64 bound window at [c, c+popcount(imm)) */

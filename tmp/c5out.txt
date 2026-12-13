@@ -1,0 +1,6 @@
+SX Runtime Error:
+
+0:0
+
+Unsupported operand types for operator
+made
