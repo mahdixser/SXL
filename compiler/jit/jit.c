@@ -1118,6 +1118,9 @@ static void emit_get_list(JitCompiler *c, IrInstr *in, uint32_t elkind, bool is_
  * sxl_rt_release_assume_zero), then store. Retain-before-release is what
  * makes self-aliasing reads (`x = x[0]`) safe, exactly like the VM. */
 static void emit_get_list_obj(JitCompiler *c, IrInstr *in) {
+    /* v1.16.0: clobbers the whole caller pool (RDI via retain/release arg
+     * staging, R8-R11 for el.u/obj) - drop every caller-saved cache */
+    { static const int scr[] = { RAX, RCX, RDX, RDI, R8, R9, R10, R11 }; ra_kill_scratch(c, scr, 8); }
     /* Native OBJ element read (`row = matrix[i]`). Order matters:
      *   1. checks (container kind, bounds)  -> escape to sxl_jit_op on any
      *      error shape (it raises the VM's exact diagnostics)
@@ -1285,6 +1288,8 @@ static void emit_get_list_obj(JitCompiler *c, IrInstr *in) {
  * INDEX_DYN). Every other op / type combination falls back to vm_step's
  * sxl_rt_arith, which stays the exact-semantics authority. */
 static void emit_bin_dyn(JitCompiler *c, IrInstr *in) {
+    /* v1.16.0: clobbers RDI as operand staging + R8-R11 - kill the pool */
+    { static const int scr[] = { RAX, RCX, RDX, RDI, R8, R9, R10, R11 }; ra_kill_scratch(c, scr, 8); }
     size_t sk[4]; int n_sk = 0;
     size_t jrel2_store = 0;
     /* only ADD/SUB/MUL get the fast path (imm is BinOpKind) */
@@ -2132,6 +2137,9 @@ static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
         case OP_TRUTHY: case OP_UNBOX: case OP_GET_STRCHAR:
         case OP_CALL_BUILTIN: case OP_CALL_GNAME:
             emit_op_helper(c, in);
+            /* v1.16.0: the step writes typed registers through memory -
+             * every cached copy in the caller pool is stale now */
+            ra_kill_caller(c);
             return;
         default:
             emit_fallback(c, pc);
@@ -2182,19 +2190,12 @@ static bool jit_compile_core(JitCompiler *c) {
     /* v1.15.0 Phase C1: allocator setup - per-vreg last-use pcs, join
      * flags (jump targets with >1 predecessor), then linear-scan state.
      * SXL_NO_REGALLOC=1 keeps the plain v1.14 frame-based codegen. */
+    /* v1.16.0: container ops are allocator-safe now - their fastpaths
+     * kill the caller pool at entry (get_list / get_list_obj / bin_dyn)
+     * and the step-based ops kill after the unconditional helper call;
+     * typed fastpath writes drop the dst cache. Only __top__ stays
+     * frame-based. */
     bool ra_ok = strcmp(fn->name, "__top__") != 0;
-    if (ra_ok) {
-        for (s32 pc = 0; pc < fn->n_code && ra_ok; pc++) {
-            switch (fn->code[pc].op) {
-                case OP_GET_LIST_I: case OP_GET_LIST_F: case OP_GET_LIST_O:
-                case OP_SET_LIST_I: case OP_SET_LIST_F: case OP_SET_LIST_O:
-                case OP_INDEX_DYN: case OP_GET_STRCHAR: case OP_APPEND:
-                case OP_BIN_DYN:
-                    ra_ok = false; break;
-                default: break;
-            }
-        }
-    }
     if (!getenv("SXL_NO_REGALLOC") && ra_ok &&
         (fn->n_i64 > 0 || fn->n_f64 > 0)) {
         RegAlloc *ra = malloc(sizeof(RegAlloc));
