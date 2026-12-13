@@ -79,6 +79,11 @@ typedef struct {
     struct { char *name; s32 reg; } *cells; s32 n_cells, cap_cells;
     AstBlock *own_body;   /* this function's body (enclosing-bind scans) */
     s32 n_params_slots;   /* param slots precede locals (enclosing scans) */
+    /* v1.15.0 Phase B1: the whole module AST (only set for __top__). `del`
+     * of a module global needs a program-wide read scan - a nested def
+     * reading the deleted name must keep the AOT compiler from emitting a
+     * stale-value read the evaluator would have turned into NameError. */
+    AstBlock *prog_root;
     /* v1.14.0: names declared `global x` in this function - reads AND
      * writes route to the module globals scope exactly like the
      * evaluator's env_get/env_set global route. */
@@ -340,6 +345,23 @@ static s32 cell_reg(Builder *b, const char *name) {
     return -1;
 }
 
+/* v1.15.0 Phase B3: unpack-assignment targets bind every leaf name as a
+ * dynamic (boxed) local - elements come out of a list/tuple through
+ * INDEX_DYN, so their static kind is unknown. `global x` targets route
+ * through the globals scope instead of a slot. */
+static void collect_unpack_targets(Builder *b, AstNode *tgt) {
+    if (b->failed || !tgt) return;
+    if (tgt->kind == AST_NAME) {
+        if (!gdecl_has(b, tgt->u.name.name))
+            pin_local(b, tgt->u.name.name, RK_OBJ, -1);
+        return;
+    }
+    if (tgt->kind == AST_LIST || tgt->kind == AST_TUPLE) {
+        for (size_t i = 0; i < tgt->u.list.count; i++)
+            collect_unpack_targets(b, tgt->u.list.items[i]);
+    }
+}
+
 /* names bound by a scope: params, assignment/loop/comprehension targets,
  * nested def names, global/nonlocal declarations */
 typedef struct { char **v; s32 n, cap; } NameSet;
@@ -443,6 +465,14 @@ static void collect_bound_stmts(NameSet *bound, AstBlock *blk) {
             case AST_GLOBAL: case AST_NONLOCAL:
                 for (size_t k = 0; k < s->u.names_list.name_count; k++)
                     ns_add(bound, s->u.names_list.names[k]);
+                break;
+            case AST_TRY:
+                /* v1.15.0 Phase B3: try body + handlers bind into the
+                 * enclosing scope (the evaluator's shared env) */
+                collect_bound_stmts(bound, (AstBlock *)s->u.try_stmt.try_body);
+                for (size_t hi = 0; hi < s->u.try_stmt.handler_count; hi++)
+                    collect_bound_stmts(bound, (AstBlock *)s->u.try_stmt.handlers[hi]->u.kwarg.value);
+                collect_bound_stmts(bound, s->u.try_stmt.else_branch);
                 break;
             default: break;
         }
@@ -557,6 +587,14 @@ static void refs_stmt(AstNode *s, NameSet *bound, NameSet *out) {
             refs_block(s->u.if_stmt.else_branch, bound, out);
             break;
         case AST_RETURN: if (s->u.ret.value) refs_expr(s->u.ret.value, bound, out); break;
+        case AST_TRY:
+            /* v1.15.0 Phase B3: reads in the try body and handlers count
+             * (used by the del scan and capture analysis) */
+            refs_block((AstBlock *)s->u.try_stmt.try_body, bound, out);
+            for (size_t hi = 0; hi < s->u.try_stmt.handler_count; hi++)
+                refs_block((AstBlock *)s->u.try_stmt.handlers[hi]->u.kwarg.value, bound, out);
+            refs_block(s->u.try_stmt.else_branch, bound, out);
+            break;
         case AST_FUNC: {
             /* v1.14.0 nested def under the write-through rule: names H2
              * assigns that the ENCLOSING scopes bind are captures; its
@@ -672,6 +710,14 @@ static void scan_assigned_stmts(AstBlock *blk, NameSet *out) {
                 break;
             case AST_RETURN: if (s->u.ret.value) scan_assigned_expr(s->u.ret.value, out); break;
             case AST_LISTCOMP: case AST_SETCOMP: scan_assigned_expr(s, out); break;
+            case AST_TRY:
+                /* v1.15.0 Phase B3: try body + handlers bind in the
+                 * enclosing scope */
+                scan_assigned_stmts((AstBlock *)s->u.try_stmt.try_body, out);
+                for (size_t hi = 0; hi < s->u.try_stmt.handler_count; hi++)
+                    scan_assigned_stmts((AstBlock *)s->u.try_stmt.handlers[hi]->u.kwarg.value, out);
+                scan_assigned_stmts(s->u.try_stmt.else_branch, out);
+                break;
             default: break;
         }
     }
@@ -849,6 +895,11 @@ static void collect_stmt(Builder *b, AstNode *s) {
             collect_expr(b, s->u.assign.value);
             collect_expr(b, s->u.assign.target);
             if (b->is_top) break;   /* top-level names are globals, not slots */
+            /* v1.15.0 Phase B3: unpack targets bind each leaf name */
+            if (s->u.assign.target->kind == AST_LIST || s->u.assign.target->kind == AST_TUPLE) {
+                collect_unpack_targets(b, s->u.assign.target);
+                break;
+            }
             if (s->u.assign.target->kind != AST_NAME) break;
             IrRegKind k; s8 el = -1;
             if (s->u.assign.annotation) {
@@ -944,6 +995,16 @@ static void collect_stmt(Builder *b, AstNode *s) {
             collect_expr(b, s->u.while_stmt.cond);
             collect_block(b, s->u.while_stmt.body);
             break;
+        case AST_TRY:
+            /* v1.15.0 Phase B3: names bound in the try body and the
+             * handler are locals of the enclosing scope (the evaluator
+             * runs both in the same env) */
+            collect_block(b, (AstBlock *)s->u.try_stmt.try_body);
+            for (size_t hi = 0; hi < s->u.try_stmt.handler_count; hi++)
+                collect_block(b, (AstBlock *)s->u.try_stmt.handlers[hi]->u.kwarg.value);
+            collect_block(b, s->u.try_stmt.else_branch);
+            collect_block(b, s->u.try_stmt.finally_branch);
+            break;
         case AST_IF:
             for (size_t i = 0; i < s->u.if_stmt.clause_count; i++) {
                 collect_expr(b, s->u.if_stmt.clauses[i]->u.ternary.cond);
@@ -1025,6 +1086,54 @@ static V emit_expr(Builder *b, AstNode *e) {
             s32 c = intern_const(b, none);
             emit(b, OP_LDC_OBJ, RK_OBJ, v.r, c, 0, 0, 0, e->loc.line);
             return v; }
+        case AST_FSTRING: {
+            /* v1.15.0 Phase B3: f-strings fold to a string-concat chain.
+             * Each embedded expression goes through the str() builtin -
+             * bi_str is exactly the evaluator's sxl_value_str(v, repr=false)
+             * - and the fold runs through BIN_DYN's string+string add
+             * branch, the evaluator's own concatenation. Literal chunks
+             * intern into the const pool like any string literal. */
+            V acc = { RK_OBJ, -1 };
+            for (size_t i = 0; i < e->u.list.count; i++) {
+                AstNode *part = e->u.list.items[i];
+                V pv;
+                if (part->kind == AST_STRING) {
+                    pv.k = RK_OBJ;
+                    pv.r = tempv(b, RK_OBJ).r;
+                    s32 c = intern_const(b, sxl_rt_make_string(part->u.string.v, part->u.string.len));
+                    emit(b, OP_LDC_OBJ, RK_OBJ, pv.r, c, 0, 0, 0, e->loc.line);
+                } else {
+                    V raw = emit_expr(b, part);
+                    if (b->failed) return (V){ RK_OBJ, 0 };
+                    s32 base = b->n_o + b->t_o;
+                    b->t_o += 1;
+                    if (raw.k != RK_OBJ) emit(b, OP_BOX, (u8)raw.k, base, raw.r, 0, 0, 0, part->loc.line);
+                    else emit(b, OP_MOV, RK_OBJ, base, raw.r, 0, 0, 0, part->loc.line);
+                    /* str() goes through CALL_GNAME like every user-visible
+                     * builtin: sxl build runs before the runtime globals
+                     * exist, so build-time lookup is not guaranteed - the
+                     * runtime resolves the name identically for both paths. */
+                    s32 ni = intern_name(b, "str");
+                    pv.k = RK_OBJ;
+                    pv.r = tempv(b, RK_OBJ).r;
+                    emit(b, OP_CALL_GNAME, RK_OBJ, pv.r, ni, 1, base, 0, part->loc.line);
+                }
+                if (acc.r < 0) acc = pv;
+                else {
+                    V out = tempv(b, RK_OBJ);
+                    emit(b, OP_BIN_DYN, RK_OBJ, out.r, acc.r, pv.r, BIN_ADD, 0, e->loc.line);
+                    acc = out;
+                }
+            }
+            if (acc.r < 0) {
+                /* degenerate f"" - one empty-string constant */
+                acc.k = RK_OBJ;
+                acc.r = tempv(b, RK_OBJ).r;
+                s32 c = intern_const(b, sxl_rt_make_string("", 0));
+                emit(b, OP_LDC_OBJ, RK_OBJ, acc.r, c, 0, 0, 0, e->loc.line);
+            }
+            return acc;
+        }
         case AST_LIST: {
             /* [a, b, ...] - elements go into a CONTIGUOUS run of obj temps.
              * Evaluate the elements first (their own lowering allocates
@@ -1208,7 +1317,11 @@ static V emit_expr(Builder *b, AstNode *e) {
                 if (l.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)l.k, t, l.r, 0, 0, 0, e->loc.line); lo = t; }
                 if (r.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)r.k, t, r.r, 0, 0, 0, e->loc.line); ro = t; }
                 V out = tempv(b, RK_OBJ);
-                emit(b, OP_IN_OP, RK_OBJ, out.r, lo, ro, 0, op == CMP_NOTIN ? 1 : 0, e->loc.line);
+                /* v1.15.0 fix: the not-in flag must travel in `imm` - it
+                 * was passed in the fimm slot (a double), so vm_step's
+                 * `in->imm ? !found : found` always saw 0 and `not in`
+                 * silently behaved like `in` on the IR paths */
+                emit(b, OP_IN_OP, RK_OBJ, out.r, lo, ro, op == CMP_NOTIN ? 1 : 0, 0, e->loc.line);
                 return out;
             }
             V l = emit_expr(b, e->u.compare.lhs);
@@ -1548,6 +1661,16 @@ static V emit_expr(Builder *b, AstNode *e) {
             emit(b, OP_GET_ATTR, RK_OBJ, out.r, recv.r, mi, 0, 0, e->loc.line);
             return out;
         }
+        case AST_MOVE: {
+            /* v1.15.0 Phase B1: `move e` - explicit ownership transfer.
+             * Dynamic semantics are the evaluator's: evaluate the inner
+             * expression and yield its value. Under refcounting a move is
+             * observationally identical to a copy (the transfer only
+             * matters to the borrow checker), so the lowering is the inner
+             * expression itself - `move xs[0]`, `consume(move ys)` and
+             * `return move a` all take the exact evaluator shapes. */
+            return emit_expr(b, e->u.move_expr.expr);
+        }
         default: {
             char buf[80];
             snprintf(buf, sizeof(buf), "unsupported expression kind %d (line %d)", e->kind, e->loc.line);
@@ -1573,6 +1696,53 @@ static void emit_copy(Builder *b, V out, V r, int line) {
 
 /* Forward decls used earlier. */
 static IrFunc *fn_code(Builder *b) { return b->fn; }
+
+/* v1.15.0 Phase B3: lower one unpack-assignment target against the OBJ
+ * register holding the sequence (exactly the expected element count,
+ * validated by OP_UNPACKCHK with the evaluator's exact error messages).
+ * Supports nested list/tuple targets recursively - x, (y, z) = ... */
+static void emit_unpack_target(Builder *b, AstNode *tgt, s32 seqr, int line) {
+    if (b->failed) return;
+    if (tgt->kind == AST_NAME) {
+        Slot *us = slot_of(b, tgt->u.name.name);
+        if (!us) {
+            /* v1.15.0: module-level leaf names land in the globals scope
+             * via the same mirror every top-level assignment uses;
+             * `global x`-declared leaves route directly to SET_GLOBAL. */
+            if (gdecl_has(b, tgt->u.name.name)) {
+                s32 ni = intern_name(b, tgt->u.name.name);
+                emit(b, OP_SET_GLOBAL, RK_OBJ, seqr, ni, 0, 0, 0, line);
+                return;
+            }
+            if (!b->is_top || !sxl_ir_name_is_global(tgt->u.name.name)) {
+                BAIL(b, "unpack target is not a local"); return;
+            }
+            top_global_mirror(b, tgt->u.name.name, seqr, line);
+            return;
+        }
+        V udst = { us->k, us->idx }, usrc = { RK_OBJ, seqr };
+        emit_copy(b, udst, usrc, line);
+        if (b->is_top) top_global_mirror(b, tgt->u.name.name, seqr, line);
+        return;
+    }
+    if (tgt->kind == AST_LIST || tgt->kind == AST_TUPLE) {
+        size_t nn = tgt->u.list.count;
+        emit(b, OP_UNPACKCHK, RK_I64, (s32)nn, seqr, 0, 0, 0, line);
+        for (size_t ui = 0; ui < nn; ui++) {
+            AstNode *tn = tgt->u.list.items[ui];
+            if (tn->kind != AST_NAME && tn->kind != AST_LIST && tn->kind != AST_TUPLE) {
+                BAIL(b, "unsupported unpack target"); return;
+            }
+            s32 ibx = tempv(b, RK_OBJ).r;
+            emit(b, OP_BOX, RK_I64, ibx, const_i_reg(b, (s64)ui), 0, 0, 0, line);
+            s32 ev = tempv(b, RK_OBJ).r;
+            emit(b, OP_INDEX_DYN, RK_OBJ, ev, seqr, ibx, 0, 0, line);
+            emit_unpack_target(b, tn, ev, line);
+        }
+        return;
+    }
+    BAIL(b, "unsupported unpack target");
+}
 
 /* ---- calls ---- */
 static V emit_call(Builder *b, AstNode *e) {
@@ -1647,6 +1817,28 @@ static V emit_call(Builder *b, AstNode *e) {
         return out;
     }
 
+    if (callee->kind == AST_LAMBDA) {
+        /* v1.15.0 Phase B3: immediately-invoked lambdas - `(lambda x: e)(v)`.
+         * The lambda lowers through the same path as a lambda bound to a
+         * local (its own IrFunc + MAKE_FUNC with shared cells); calling the
+         * fresh func value is OP_CALL_DYN, exactly the evaluator's
+         * callenv semantics. */
+        V fv = emit_expr(b, callee);
+        if (fv.k != RK_OBJ || b->failed) { BAIL(b, "lambda callee did not lower"); return (V){ RK_OBJ, 0 }; }
+        s32 argc = (s32)e->u.call.arg_count;
+        s32 base = b->n_o + b->t_o;
+        b->t_o += argc > 0 ? argc : 1;
+        for (size_t i = 0; i < e->u.call.arg_count; i++) {
+            V a = emit_expr(b, e->u.call.args[i]);
+            if (a.k != RK_OBJ) emit(b, OP_BOX, (u8)a.k, base + (s32)i, a.r, 0, 0, 0, e->u.call.args[i]->loc.line);
+            else emit(b, OP_MOV, RK_OBJ, base + (s32)i, a.r, 0, 0, 0, e->u.call.args[i]->loc.line);
+        }
+        if (argc == 0) base = 0;
+        V out = tempv(b, RK_OBJ);
+        emit(b, OP_CALL_DYN, RK_OBJ, out.r, fv.r, argc, base, 0, line);
+        return out;
+    }
+
     if (callee->kind == AST_ATTR) {
         /* list.append(v) keeps its dedicated fast path; every other
          * attribute call lowers to GET_ATTR + CALL_DYN, which route
@@ -1714,6 +1906,15 @@ static void emit_assign_to(Builder *b, AstNode *target, V val, int line) {
         }
         Slot *s = slot_of(b, target->u.name.name);
         if (!s) {
+            /* v1.15.0 Phase B3: `global x` plain assignment (the compound
+             * path already had it) - route to the module globals scope. */
+            if (gdecl_has(b, target->u.name.name)) {
+                s32 ni = intern_name(b, target->u.name.name);
+                s32 vo = val.r;
+                if (val.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)val.k, t, val.r, 0, 0, 0, line); vo = t; }
+                emit(b, OP_SET_GLOBAL, RK_OBJ, vo, ni, 0, 0, 0, line);
+                return;
+            }
             /* v1.13.0 Phase B: only module-level statements bind globals.
              * Inside a function the evaluator creates a NEW local on
              * assignment to an unbound name; we cannot add named slots
@@ -1786,6 +1987,8 @@ static void mark_continue(Builder *b, s32 jmp_pos) {
     else BAIL(b, "too many continues in one loop");
 }
 
+/* v1.15.0 Phase B3: try/except lowering (defined below emit_stmt) */
+static void lower_try(Builder *b, AstNode *s);
 static void emit_stmt(Builder *b, AstNode *s) {
     if (b->failed || !s) return;
     switch (s->kind) {
@@ -1794,6 +1997,21 @@ static void emit_stmt(Builder *b, AstNode *s) {
                 emit_expr(b, s->u.block.body->items[0]);
             break;
         case AST_ASSIGN: {
+            /* v1.15.0 Phase B3: tuple-unpacking assignment - a, b = rhs
+             * (targets that are list/tuple patterns; nested patterns
+             * recurse). Same UNPACKCHK + INDEX_DYN shape as the v1.14.0
+             * for-loop unpacking, with the evaluator's exact messages. */
+            if (s->u.assign.target->kind == AST_LIST || s->u.assign.target->kind == AST_TUPLE) {
+                V v = emit_expr(b, s->u.assign.value);
+                if (b->failed) break;
+                if (v.k != RK_OBJ) {
+                    s32 t = tempv(b, RK_OBJ).r;
+                    emit(b, OP_BOX, (u8)v.k, t, v.r, 0, 0, 0, s->loc.line);
+                    v.r = t; v.k = RK_OBJ;
+                }
+                emit_unpack_target(b, s->u.assign.target, v.r, s->loc.line);
+                break;
+            }
             /* v1.14.0: AST_ATTR targets pass through - emit_assign_to
              * lowers them to OP_SET_ATTR (exact evaluator semantics) and
              * bails honestly on shapes it cannot express. */
@@ -2207,16 +2425,104 @@ static void emit_stmt(Builder *b, AstNode *s) {
                 emit(b, OP_SET_GLOBAL, RK_OBJ, mv.r, bi, 0, 0, 0, s->loc.line);
             }
             break;
+        case AST_TRY:
+            /* v1.15.0 Phase B3: single catch-all handler (see lower_try) */
+            lower_try(b, s);
+            break;
         case AST_GLOBAL: case AST_NONLOCAL:
             /* v1.14.0: pure compile-time declarations - the read/write
              * routing was wired at collect time; nothing to emit. */
             break;
+        case AST_DELETE: {
+            /* v1.15.0 Phase B1: `del a, b`. The evaluator unbinds the name
+             * from the enclosing scope; a later read raises NameError. The
+             * IR has a static register file, so a binding cannot be
+             * unbound - del lowers to no code ONLY when nothing can ever
+             * read the binding again: no read of the name anywhere in this
+             * function (locals) or anywhere in the program (globals -
+             * nested defs run later than the del). Anything else bails
+             * honestly instead of silently returning a stale value. */
+            for (size_t di = 0; di < s->u.names_list.name_count; di++) {
+                const char *nm = s->u.names_list.names[di];
+                if (cell_reg(b, nm) >= 0) { BAIL(b, "del of a closure-captured name"); return; }
+                bool is_local = slot_of(b, nm) != NULL;
+                bool is_global = gdecl_has(b, nm) || (b->is_top && sxl_ir_name_is_global(nm));
+                if (!is_local && !is_global) { BAIL(b, "del of a name that is not bound"); return; }
+                /* write-aware read scan: refs_* counts reads only (assign
+                 * targets, for-targets and defs are rebinds, not reads) */
+                AstBlock *scan = (is_global && b->prog_root) ? b->prog_root : b->own_body;
+                NameSet reads = {0}, bound = {0};
+                refs_block(scan, &bound, &reads);
+                ns_free(&bound);
+                bool read_later = ns_has(&reads, nm);
+                ns_free(&reads);
+                if (read_later) { BAIL(b, "del of a name that is read later"); return; }
+            }
+            break;
+        }
         default: {
             char buf[80];
             snprintf(buf, sizeof(buf), "unsupported statement kind %d", s->kind);
             BAIL(b, strdup(buf));
             break; }
     }
+}
+
+/* v1.15.0 Phase B3: does anything escape this try body with a break or
+ * continue? Those jump straight to a loop's end/next pc and would skip
+ * the OP_TRY_POP (and leave the handler active forever), so such try
+ * bodies bail honestly instead. Loops reset break/continue binding, so
+ * the scan does NOT descend into nested while/for bodies; it does
+ * descend into if/try (a break there still targets the outer loop). */
+static bool stmt_escapes_try(AstNode *s);
+static bool block_escapes_try(AstBlock *blk) {
+    if (!blk) return false;
+    for (size_t i = 0; i < blk->count; i++)
+        if (stmt_escapes_try(blk->items[i])) return true;
+    return false;
+}
+static bool stmt_escapes_try(AstNode *s) {
+    if (!s) return false;
+    switch (s->kind) {
+        case AST_BREAK: case AST_CONTINUE: return true;
+        case AST_IF:
+            for (size_t c = 0; c < s->u.if_stmt.clause_count; c++)
+                if (block_escapes_try((AstBlock *)s->u.if_stmt.clauses[c]->u.ternary.then_branch)) return true;
+            return block_escapes_try(s->u.if_stmt.else_branch);
+        case AST_TRY:
+            return block_escapes_try((AstBlock *)s->u.try_stmt.try_body) ||
+                   block_escapes_try(s->u.try_stmt.else_branch);
+        case AST_WITH:
+            return block_escapes_try((AstBlock *)s->u.try_stmt.try_body);
+        default: return false;
+    }
+}
+
+/* v1.15.0 Phase B3: lower `try: BODY except [name]: HANDLER` (single
+ * catch-all handler, no else/finally, no break/continue in the body).
+ * The handler pc is patched into OP_TRY_PUSH like a jump target. The
+ * evaluator runs try bodies in the enclosing scope, and so does the IR:
+ * registers mutated before the failure stay mutated when the handler
+ * runs. The interpreter owns the handler stack (VmFrame.try_stack);
+ * functions containing try are interpret-only in both JIT and AOT. */
+static void lower_try(Builder *b, AstNode *s) {
+    if (s->u.try_stmt.handler_count != 1) { BAIL(b, "try with multiple/zero except clauses"); return; }
+    if (s->u.try_stmt.finally_branch) { BAIL(b, "try/finally"); return; }
+    if (s->u.try_stmt.else_branch) { BAIL(b, "try/else"); return; }
+    if (block_escapes_try((AstBlock *)s->u.try_stmt.try_body)) {
+        BAIL(b, "break/continue inside a try body"); return;
+    }
+    s32 push_pc = emit(b, OP_TRY_PUSH, RK_I64, 0, 0, 0, 0, 0, s->loc.line);
+    emit_block_stmts(b, (AstBlock *)s->u.try_stmt.try_body);
+    if (b->failed) return;
+    emit(b, OP_TRY_POP, RK_I64, 0, 0, 0, 0, 0, s->loc.line);
+    s32 jover = emit(b, OP_JMP, RK_I64, 0, 0, 0, 0, 0, s->loc.line);
+    s32 handler_pc = fn_code(b)->n_code;
+    fn_code(b)->code[push_pc].imm = handler_pc;
+    AstNode *h = s->u.try_stmt.handlers[0];
+    emit_block_stmts(b, (AstBlock *)h->u.kwarg.value);
+    s32 end_pc = fn_code(b)->n_code;
+    fn_code(b)->code[jover].imm = end_pc;
 }
 
 static void emit_block_stmts(Builder *b, AstBlock *blk) {
@@ -2242,14 +2548,35 @@ bool sxl_ir_name_is_global(const char *name) {
 }
 static void scan_globals_block(AstBlock *blk);
 
+/* v1.15.0 Phase B3: leaf names of an unpack target bind module globals
+ * (mirrors the evaluator's sequential env_set of each element). */
+static void scan_unpack_names(AstNode *tgt) {
+    if (!tgt) return;
+    if (tgt->kind == AST_NAME) { mod_global_add(tgt->u.name.name); return; }
+    if (tgt->kind == AST_LIST || tgt->kind == AST_TUPLE) {
+        for (size_t i = 0; i < tgt->u.list.count; i++) scan_unpack_names(tgt->u.list.items[i]);
+    }
+}
+
 static void scan_globals_stmt(AstNode *s) {
     if (!s) return;
     switch (s->kind) {
         case AST_ASSIGN:
             if (s->u.assign.target->kind == AST_NAME) mod_global_add(s->u.assign.target->u.name.name);
+            /* v1.15.0 Phase B3: unpack assignment binds each leaf name */
+            if (s->u.assign.target->kind == AST_LIST || s->u.assign.target->kind == AST_TUPLE)
+                scan_unpack_names(s->u.assign.target);
             break;
         case AST_AUGASSIGN:
             if (s->u.augassign.target->kind == AST_NAME) mod_global_add(s->u.augassign.target->u.name.name);
+            break;
+        case AST_TRY:
+            /* v1.15.0 Phase B3: try body + handlers bind in the module
+             * scope at top level (the evaluator's shared env) */
+            scan_globals_block((AstBlock *)s->u.try_stmt.try_body);
+            for (size_t hi = 0; hi < s->u.try_stmt.handler_count; hi++)
+                scan_globals_block((AstBlock *)s->u.try_stmt.handlers[hi]->u.kwarg.value);
+            scan_globals_block(s->u.try_stmt.else_branch);
             break;
         case AST_FOR:
             if (s->u.for_stmt.target->kind == AST_NAME) mod_global_add(s->u.for_stmt.target->u.name.name);
@@ -2548,6 +2875,7 @@ IrFunc *sxl_ir_build_top(AstBlock *prog) {
     Builder b; memset(&b, 0, sizeof(b));
     b.fname = "__top__";
     b.is_top = true;
+    b.prog_root = prog;   /* v1.15.0: whole-program scan root for `del` */
     b.fn = calloc(1, sizeof(IrFunc));
     b.fn->name = strdup("__top__");
     b.ret_kind = RK_OBJ;

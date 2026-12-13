@@ -47,6 +47,11 @@ typedef struct {
      * makes JIT and AOT emissions identical. */
     SxlLoc   *loc;
     bool     *ok;
+    /* v1.15.0 Phase B3: handler pcs of the active try blocks in THIS
+     * activation (innermost last). Only the interpreter touches it -
+     * functions containing try/except are interpret-only. */
+    s32       try_stack[8];
+    s32       try_n;
 } SxlVmFrame;
 
 /* ---- register kinds ---- */
@@ -181,6 +186,16 @@ typedef enum {
     OP_SLICE,       /* v1.14.0: a(OBJ) = objregs[b][slice]; c = I64 window base
                      * (start?,stop?,step? per imm flags), imm bits:
                      * bit0=has_start bit1=has_stop bit2=has_step */
+
+    /* v1.15.0 Phase B3: try/except. imm of OP_TRY_PUSH is the handler pc
+     * (patched like a jump target). The interpreter keeps the ACTIVE
+     * handler stack per frame (VmFrame.try_stack); on any op error it
+     * unwinds to the innermost handler, clears the pending error and
+     * continues there - the evaluator's catch-all except semantics.
+     * Functions containing try/except never run native (JIT + AOT native
+     * emit skip them: interpret-only), so no native unwind machinery. */
+    OP_TRY_PUSH,    /* push handler pc = imm                        */
+    OP_TRY_POP,     /* leave the try body normally                  */
 } IrOp;
 
 #define IR_RET_NONE 255

@@ -672,6 +672,18 @@ static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
         free(out);
         return pc + 1; }
 
+    /* v1.15.0 Phase B3: try/except unwinding (interpreter only) */
+    case OP_TRY_PUSH:
+        if (f->try_n >= (s32)(sizeof(f->try_stack) / sizeof(f->try_stack[0]))) {
+            sxl_rt_error(loc, "try blocks nested too deeply, line %d", in->line);
+            *ok = false; return -1;
+        }
+        f->try_stack[f->try_n++] = (s32)in->imm;
+        return pc + 1;
+    case OP_TRY_POP:
+        if (f->try_n > 0) f->try_n--;
+        return pc + 1;
+
     default:
         sxl_rt_error(loc, "internal: unknown opcode %d", in->op);
         *ok = false;
@@ -798,10 +810,28 @@ SxlValue sxl_vm_call(IrFunc *fn, SxlValue *args, int n_args,
     SxlValue *argbuf = NULL; int argbuf_cap = 0;
 
     int pc = 0;
+    f.try_n = 0;
     while (pc >= 0 && pc < fn->n_code) {
         pc = vm_step(&f, fn, pc, globals, benv, &argbuf, &argbuf_cap,
                      loc, ok, &result);
-        if (pc == SXL_VM_DONE || pc < 0) break;
+        if (pc == SXL_VM_DONE) break;
+        if (pc < 0) {
+            /* v1.15.0 Phase B3: try/except unwinding. An op failed
+             * (*ok false, error pending); when this activation has an
+             * active handler, clear the error exactly like the
+             * evaluator's handler path and continue at the handler pc.
+             * State mutated before the failure stays mutated - the
+             * tree-walker behaves the same (its env persists). */
+            if (!*ok && f.try_n > 0) {
+                s32 hpc = f.try_stack[--f.try_n];
+                SxlLoc eloc; char *emsg = NULL;
+                if (sxl_error_take(&eloc, &emsg)) free(emsg);
+                *ok = true;
+                pc = hpc;
+                continue;
+            }
+            break;
+        }
     }
 
     free(argbuf);

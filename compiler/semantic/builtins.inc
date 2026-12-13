@@ -1838,6 +1838,14 @@ static SxlValue call_function_value(SxlValue fn, SxlValue *args, int n_args,
         bool bok = true;
         return fn.u.obj->builtin(env, args, n_args, NULL, 0, &bok);
     }
+    if (fn.kind == VAL_FUNC && fn.u.obj->ir_func) {
+        /* v1.15.0 Phase B3: an IR-backed function value (the AOT boot
+         * binds every module fn as one; OP_MAKE_FUNC builds closure ones).
+         * Higher-order builtins (map/filter/...) must route through the
+         * VM, honoring capture cells - the AST path below dereferences
+         * func_node, which is NULL for these values. */
+        return sxl_rt_call_ir_captures(env->globals, fn, args, n_args, loc, ok);
+    }
     if (fn.kind == VAL_FUNC) {
         AstNode *fnode = fn.u.obj->func_node;
         SxlEnv *callenv = env_new(env->globals);

@@ -3671,14 +3671,17 @@ SxlValue sxl_rt_method_call(SxlValue recv, const char *m, SxlValue *args, int n_
     }
     /* v1.14.0: module methods (math.sqrt, json.loads, ...) - the evaluator
      * lowers obj.method(args) to an attr lookup on the module env plus a
-     * dynamic call; mirror that exactly. */
+     * dynamic call; mirror that exactly.
+     * v1.15.0 fix: scope_get returns a BORROWED value - the release here
+     * dropped the MODULE's own reference, so the second call to the same
+     * module function used a freed builtin (heap-use-after-free; only the
+     * IR/AOT path reaches this code, which is why the tree-walker hid it
+     * - the OP_CALL_GNAME helper had the identical bug, fixed in v1.12.0). */
     if (recv.kind == VAL_MODULE) {
         SxlValue callee_v;
         if (scope_get(recv.u.obj->module_env->locals, m, &callee_v) &&
             callee_v.kind == VAL_BUILTIN) {
-            SxlValue r = sxl_rt_call_value(globals, callee_v, args, n_args, loc, ok);
-            sxl_rt_release(callee_v);
-            return r;
+            return sxl_rt_call_value(globals, callee_v, args, n_args, loc, ok);
         }
     }
     return sxl_rt_core_method(recv, m, args, n_args, loc, ok);
@@ -4195,6 +4198,121 @@ SxlValue sxl_rt_core_method(SxlValue obj, const char *m, SxlValue *args, int n_a
             if (dict_get(obj, args[0], &out)) return out;
             if (n_args == 2) return args[1];
             return make_none();
+        }
+        if (strcmp(m, "clear") == 0 && n_args == 0) {
+            for (size_t i = 0; i < obj.u.obj->key_count; i++) {
+                value_release(obj.u.obj->keys[i]);
+                value_release(obj.u.obj->vals[i]);
+            }
+            obj.u.obj->key_count = obj.u.obj->val_count = 0;
+            dict_index_free(obj.u.obj);
+            return make_none();
+        }
+    }
+    /* ---- v1.15.0 Phase B2: set methods through the VM/JIT bridge ----
+     * The tree-walker's set dispatch (above) covered add/remove/discard/
+     * clear/copy/contains/union/intersection/difference/
+     * symmetric_difference/issubset/issuperset, but sxl_rt_core_method -
+     * the only method table the IR (VM/JIT/AOT) path uses - was missing
+     * every one of them, so `s.add(v)` raised "unsupported method 'add'"
+     * even though plain `for x in s:` iteration worked. Exact mirrors of
+     * the evaluator's implementations (insertion-ordered element storage,
+     * same error messages). obj is borrowed here, like every other branch. */
+    if (obj.kind == VAL_SET) {
+        if (strcmp(m, "add") == 0 && n_args == 1) {
+            set_add(obj, args[0]);
+            return make_none();
+        }
+        if ((strcmp(m, "remove") == 0 || strcmp(m, "discard") == 0) && n_args == 1) {
+            bool found = false;
+            for (size_t i = 0; i < obj.u.obj->list_count; i++) {
+                bool eq;
+                if (value_equals(obj.u.obj->list[i], args[0], &eq) && eq) {
+                    value_release(obj.u.obj->list[i]);
+                    memmove(obj.u.obj->list + i, obj.u.obj->list + i + 1,
+                            (obj.u.obj->list_count - i - 1) * sizeof(SxlValue));
+                    obj.u.obj->list_count--;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found && strcmp(m, "remove") == 0) {
+                sxl_rt_error(loc, "set.remove: element not in set");
+                *ok = false; return make_none();
+            }
+            return make_none();
+        }
+        if (strcmp(m, "clear") == 0 && n_args == 0) {
+            for (size_t i = 0; i < obj.u.obj->list_count; i++)
+                value_release(obj.u.obj->list[i]);
+            obj.u.obj->list_count = 0;
+            return make_none();
+        }
+        if (strcmp(m, "copy") == 0 && n_args == 0) {
+            SxlValue out = make_set();
+            for (size_t i = 0; i < obj.u.obj->list_count; i++)
+                set_add(out, obj.u.obj->list[i]);
+            return out;
+        }
+        if (strcmp(m, "contains") == 0 && n_args == 1) {
+            return make_bool(set_contains(obj, args[0]));
+        }
+        if (strcmp(m, "union") == 0 && n_args == 1) {
+            SxlValue other = args[0];
+            if (other.kind != VAL_SET && other.kind != VAL_LIST && other.kind != VAL_TUPLE) {
+                sxl_rt_error(loc, "set.union expects a set or list");
+                *ok = false; return make_none();
+            }
+            SxlValue out = make_set();
+            for (size_t i = 0; i < obj.u.obj->list_count; i++) set_add(out, obj.u.obj->list[i]);
+            for (size_t i = 0; i < other.u.obj->list_count; i++) set_add(out, other.u.obj->list[i]);
+            return out;
+        }
+        if ((strcmp(m, "intersection") == 0 || strcmp(m, "difference") == 0) && n_args == 1) {
+            SxlValue other = args[0];
+            bool inter = (strcmp(m, "intersection") == 0);
+            SxlValue out = make_set();
+            for (size_t i = 0; i < obj.u.obj->list_count; i++) {
+                SxlValue el = obj.u.obj->list[i];
+                bool in_other = false;
+                if (other.kind == VAL_SET) in_other = set_contains(other, el);
+                else if (other.kind == VAL_LIST || other.kind == VAL_TUPLE) {
+                    for (size_t j = 0; j < other.u.obj->list_count; j++) {
+                        bool eq; if (value_equals(el, other.u.obj->list[j], &eq) && eq) { in_other = true; break; }
+                    }
+                }
+                if (in_other == inter) set_add(out, el);
+            }
+            return out;
+        }
+        if (strcmp(m, "symmetric_difference") == 0 && n_args == 1) {
+            SxlValue other = args[0];
+            if (other.kind != VAL_SET) {
+                sxl_rt_error(loc, "set.symmetric_difference expects a set");
+                *ok = false; return make_none();
+            }
+            SxlValue out = make_set();
+            for (size_t i = 0; i < obj.u.obj->list_count; i++)
+                if (!set_contains(other, obj.u.obj->list[i])) set_add(out, obj.u.obj->list[i]);
+            for (size_t i = 0; i < other.u.obj->list_count; i++)
+                if (!set_contains(obj, other.u.obj->list[i])) set_add(out, other.u.obj->list[i]);
+            return out;
+        }
+        if ((strcmp(m, "issubset") == 0 || strcmp(m, "issuperset") == 0) && n_args == 1) {
+            SxlValue other = args[0];
+            if (other.kind != VAL_SET) {
+                sxl_rt_error(loc, "set.%s expects a set", m);
+                *ok = false; return make_none();
+            }
+            bool result = true;
+            if (strcmp(m, "issubset") == 0) {
+                for (size_t i = 0; i < obj.u.obj->list_count && result; i++)
+                    if (!set_contains(other, obj.u.obj->list[i])) result = false;
+            } else {
+                for (size_t i = 0; i < other.u.obj->list_count && result; i++)
+                    if (!set_contains(obj, other.u.obj->list[i])) result = false;
+            }
+            return make_bool(result);
         }
     }
     sxl_rt_error(loc, "unsupported method '%s'", m);

@@ -1581,12 +1581,24 @@ static bool jit_compile_core(JitCompiler *c) {
     return true;
 }
 
+/* v1.15.0 Phase B3: functions containing try/except are interpret-only.
+ * The interpreter owns the handler stack (VmFrame.try_stack) and unwinds
+ * errors to the active handler; native code has no such machinery, so any
+ * function with a try op stays off the native paths (JIT + AOT emit).
+ * try/except is a cold construct - the bytecode interpreter is exact. */
+static bool fn_has_try(IrFunc *fn) {
+    for (s32 pc = 0; pc < fn->n_code; pc++)
+        if (fn->code[pc].op == OP_TRY_PUSH || fn->code[pc].op == OP_TRY_POP) return true;
+    return false;
+}
+
 bool sxl_jit_compile(SxlJitCtx *ctx, IrFunc *fn) {
     /* v1.9.0: the JIT covers the full IR - every op either lowers natively
      * or becomes a per-op call to sxl_jit_step (exact interpreter
      * semantics). Only an internal size cap keeps pathological bodies on
-     * the interpreter. */
-    if (fn->n_code == 0 || fn->n_code > 8192) { ctx->stats.fell_back++; return false; }
+     * the interpreter. v1.15.0: try/except functions are interpret-only
+     * (the handler stack + error unwind live in sxl_vm_call). */
+    if (fn->n_code == 0 || fn->n_code > 8192 || fn_has_try(fn)) { ctx->stats.fell_back++; return false; }
 
     JitCompiler c = {0};
     c.fn = fn;
@@ -1701,9 +1713,17 @@ bool sxl_aot_emit_program(SxlAotObject *out, const char **fail_fn, const char **
     for (int idx = 0; idx < g_ir_registry_n; idx++) {
         IrFunc *fn = g_ir_registry[idx];
         if (!fn) continue;
-        if (fn->n_code == 0 || fn->n_code > 8192) {
-            *fail_fn = fn->name; *fail_why = "function too large for the native backend";
-            free(fn_off); free(code.b); free(img.b); return false;
+        if (strcmp(fn->name, "main") == 0 && entry_idx < 0) entry_idx = idx;
+        if (strcmp(fn->name, "__top__") == 0) top_idx = idx;
+        /* v1.15.0: try/except functions are interpret-only - the offset
+         * table carries the sentinel and the boot leaves jit_entry NULL. */
+        if (fn->n_code == 0 || fn->n_code > 8192 || fn_has_try(fn)) {
+            if (!fn_has_try(fn)) {
+                *fail_fn = fn->name; *fail_why = "function too large for the native backend";
+                free(fn_off); free(code.b); free(img.b); return false;
+            }
+            fn_off[idx] = 0xFFFFFFFFu;
+            continue;
         }
         JitCompiler c = {0};
         c.fn = fn; c.fn_idx = idx; c.aot_mode = 1;
@@ -1734,7 +1754,7 @@ bool sxl_aot_emit_program(SxlAotObject *out, const char **fail_fn, const char **
     if (entry_idx < 0) entry_idx = 0;
 
     /* ---- serialize the program image ---- */
-    SxlAotImageHdr ih = { 0x494C5853u /* 'SXLI' */, 3 /* v1.14.0: caps + default params */, g_ir_registry_n, entry_idx };
+    SxlAotImageHdr ih = { 0x494C5853u /* 'SXLI' */, 4 /* v1.15.0: caps + default params + interpret-only sentinel fns */, g_ir_registry_n, entry_idx };
     ab_put(&img, &ih, sizeof(ih));
     for (int idx = 0; idx < g_ir_registry_n; idx++) {
         IrFunc *fn = g_ir_registry[idx];

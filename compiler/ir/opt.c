@@ -83,10 +83,16 @@ static bool op_impure(u8 op) {
     }
 }
 
-/* registers an instruction reads, as global ids */
-static void ir_uses(IrFunc *fn, IrInstr *in, s32 use[4]) {
-    use[0] = use[1] = use[2] = use[3] = -1;   /* callers read all 4 slots */
-    use[0] = use[1] = use[2] = use[3] = -1;
+/* registers an instruction reads, as global ids.
+ * v1.15.0: the array was 4 slots, which silently truncated the ARGUMENT
+ * WINDOW marking of every call op at argc >= 4 (the receiver overwrite in
+ * the CALL case then dropped the last mark entirely) - DCE deleted the
+ * BOX feeding the 4th argument and re.sub(a,b,c,1) lost its count.
+ * 130 slots cover the largest windows the builder emits (62 call args,
+ * 64 dict key/value pairs). */
+#define SXL_IR_MAX_USE 130
+static void ir_uses(IrFunc *fn, IrInstr *in, s32 use[SXL_IR_MAX_USE]) {
+    for (int i = 0; i < SXL_IR_MAX_USE; i++) use[i] = -1;
     switch (in->op) {
         case OP_MOV:
             /* MOV's source register is in the file named by in->k, NOT
@@ -157,12 +163,12 @@ static void ir_uses(IrFunc *fn, IrInstr *in, s32 use[4]) {
              * deleted the argument setup). */
             s64 base = in->op == OP_CALL_METHOD ? (in->imm & 0xFFFFF) : in->imm;
             int n = 0;
-            for (s32 r = (s32)base; r < (s32)base + in->c && n < 4; r++, n++)
+            for (s32 r = (s32)base; r < (s32)base + in->c && n < SXL_IR_MAX_USE - 1; r++, n++)
                 use[n] = gid_o(fn, r);
             /* CALL_DYN reads the callee register (b);
              * CALL_METHOD reads the receiver register (b). */
             if (in->op == OP_CALL_DYN || in->op == OP_CALL_METHOD)
-                use[n < 4 ? n : 3] = gid_o(fn, in->b);
+                use[n] = gid_o(fn, in->b);
             break; }
         case OP_BUILD_LIST:
             /* elements live in OBJ registers [b, b+c) - b is the argbase,
@@ -171,10 +177,8 @@ static void ir_uses(IrFunc *fn, IrInstr *in, s32 use[4]) {
              * them: every list literal built from typed constants
              * degenerated to [None, None, ...] at opt>=2 (the v1.9.0
              * 'return [literal]' quirk, now fixed). */
-            if (in->c > 0) use[0] = gid_o(fn, in->b);
-            if (in->c > 1) use[1] = gid_o(fn, in->b + 1);
-            if (in->c > 2) use[2] = gid_o(fn, in->b + 2);
-            if (in->c > 3) use[3] = gid_o(fn, in->b + 3);
+            for (s32 i = 0; i < in->c && i < SXL_IR_MAX_USE; i++)
+                use[i] = gid_o(fn, in->b + i);
             break;
         case OP_ITER_SEQ:
             use[0] = gid_o(fn, in->b);
@@ -403,11 +407,13 @@ static s32 cmap_resolve(ConstMap *m, s32 g) {
 static void pass_constprop(IrFunc *fn, int *changes) {
     s32 G = GIDS(fn);
     ConstMap m; cmap_init(&m, G);
-    /* jump-target bitmap: a region boundary */
+    /* jump-target bitmap: a region boundary. OP_TRY_PUSH's imm is the
+     * handler pc - the unwinder can enter there after ANY failing op in
+     * the body, so its constant state is not the sequential one. */
     char *target = calloc((size_t)fn->n_code + 1, 1);
     for (s32 pc = 0; pc < fn->n_code; pc++) {
         u8 op = fn->code[pc].op;
-        if (op == OP_JMP || op == OP_JMPIF || op == OP_JMPIFNOT) {
+        if (op == OP_JMP || op == OP_JMPIF || op == OP_JMPIFNOT || op == OP_TRY_PUSH) {
             s64 t = fn->code[pc].imm;
             if (t >= 0 && t < fn->n_code) target[t] = 1;
         }
@@ -632,9 +638,9 @@ static int pass_dce(IrFunc *fn) {
     s32 G = GIDS(fn);
     char *used = calloc(G + 1, 1);
     for (s32 pc = 0; pc < fn->n_code; pc++) {
-        s32 u[4];
+        s32 u[SXL_IR_MAX_USE];
         ir_uses(fn, &fn->code[pc], u);
-        for (int k = 0; k < 4; k++)
+        for (int k = 0; k < SXL_IR_MAX_USE; k++)
             if (u[k] >= 0 && u[k] <= G) used[u[k]] = 1;
         /* BUILD_LIST reads its element window [b, b+c) which can exceed
          * the 4-slot use[] array (the v1.9.0 fix marked only the first
@@ -703,7 +709,12 @@ static int pass_dce(IrFunc *fn) {
     fn->n_code = w;
     for (s32 pc = 0; pc < fn->n_code; pc++) {
         IrInstr *in = &fn->code[pc];
-        if (in->op != OP_JMP && in->op != OP_JMPIF && in->op != OP_JMPIFNOT)
+        /* OP_TRY_PUSH carries the handler pc in imm - remap it exactly
+         * like a jump target (v1.15.0: it was missed, so a DCE compaction
+         * shifted the handler landing site and try/except silently skipped
+         * its handler). */
+        if (in->op != OP_JMP && in->op != OP_JMPIF && in->op != OP_JMPIFNOT &&
+            in->op != OP_TRY_PUSH)
             continue;
         s32 t = (s32)in->imm;
         if (t < 0) t = 0;
@@ -770,9 +781,9 @@ static void pass_strength(IrFunc *fn) {
                 bool other_use = false;
                 for (s32 z = 0; z < fn->n_code && !other_use; z++) {
                     if (z == pc) continue;
-                    s32 u[4];
+                    s32 u[SXL_IR_MAX_USE];
                     ir_uses(fn, &fn->code[z], u);
-                    for (int t = 0; t < 4; t++)
+                    for (int t = 0; t < SXL_IR_MAX_USE; t++)
                         if (u[t] == gid_i(fn, l->a)) other_use = true;
                 }
                 if (other_use) break;
@@ -901,9 +912,9 @@ static void pass_licm(IrFunc *fn) {
          * writes - hoisted destinations must avoid all of them */
         char *hdr = calloc((size_t)G + 1, 1);
         for (s32 pc = header; pc <= jend; pc++) {
-            s32 u[4];
+            s32 u[SXL_IR_MAX_USE];
             ir_uses(fn, &fn->code[pc], u);
-            for (int k = 0; k < 4; k++)
+            for (int k = 0; k < SXL_IR_MAX_USE; k++)
                 if (u[k] >= 0 && u[k] <= G) hdr[u[k]] = 1;
             s32 d = dst_gid(fn, &fn->code[pc]);
             if (d >= 0 && d <= G) hdr[d] = 1;
@@ -920,10 +931,10 @@ static void pass_licm(IrFunc *fn) {
             if (d < 0 || d > G) continue;
             if (wcount[d] != 1) continue;               /* single writer   */
             if (hdr[d]) continue;                       /* header-untouched */
-            s32 u[4];
+            s32 u[SXL_IR_MAX_USE];
             ir_uses(fn, in, u);
             bool inv = true;
-            for (int k = 0; k < 4 && inv; k++) {
+            for (int k = 0; k < SXL_IR_MAX_USE && inv; k++) {
                 s32 g = u[k];
                 if (g < 0 || g > G) continue;
                 if (wcount[g] == 0) continue;           /* param/prologue  */
