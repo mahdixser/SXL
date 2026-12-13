@@ -283,6 +283,77 @@ static size_t pom_lookup(PcOffMap *m, int32_t pc) {
     return 0;
 }
 
+/* ====================================================================
+ * v1.15.0 Phase C1: linear-scan register allocation for the shared
+ * codegen core.
+ *
+ * The v1.14 emitter treated the VmFrame as the register file: every op
+ * loaded its operands into RAX/RCX (or XMM0/XMM1), computed, and stored
+ * the result back through [r13+idx*8] / [r14+idx*8]. Hot loops therefore
+ * paid ~3 memory accesses per instruction.
+ *
+ * The allocator below keeps I64 and F64 IR registers in CPU registers
+ * across their live ranges:
+ *
+ *   - Physical pools: GPR {RBX, RBP, R15, R14*} (callee-saved: survive
+ *     helper calls) + {RSI, RDI, R8, R9, R10, R11} (caller-saved: dead
+ *     at every call); XMM {xmm2..xmm11} (all caller-saved on SysV).
+ *     R12 stays the frame pointer, R13 the ri base, R14 the rf base
+ *     unless the function has no F64 registers, RBX is freed because the
+     * globals scope now travels in the frame ([f+40]).
+ *   - Liveness: backward dataflow over basic blocks (per file). Live-in
+ *     cached registers at join blocks are reloaded from memory, which
+ *     keeps the "cached register == frame slot" invariant sound across
+ *     every control-flow join; on single-predecessor blocks the
+ *     fall-through cache state carries over untouched.
+ *   - Sync discipline: every cache entry is either CLEAN (register ==
+ *     frame slot) or DIRTY (register newer). Dirty entries are stored
+ *     back before any op that reads the frame (helper calls, container
+ *     fast paths, jumps); after a helper call the destination register's
+ *     cache entry is invalidated because only it can change.
+ *
+ * Every op that participates keeps the exact VM semantics; the backend
+ * agreement matrix guards behaviour byte-for-byte.
+ * ==================================================================== */
+
+/* physical GPR pool indices into the pool table */
+#define GPR_POOL_MAX 10
+static const int gpr_pool[GPR_POOL_MAX] = {
+    RBX, RBP, R15,          /* callee-saved (always free: see frame.globals) */
+    RSI, RDI, R8, R9, R10, R11, /* caller-saved */
+    R14,                    /* callee-saved, used only when fn->n_f64 == 0 */
+};
+#define GPR_N_CALLEE 3          /* RBX, RBP, R15 (R14 appended conditionally) */
+#define GPR_N_CALLER 6          /* RSI..R11 live in slots 3..8 */
+
+#define XMM_POOL_MAX 10
+/* xmm0/xmm1 are compute scratch; xmm2..xmm11 are allocatable */
+static const int xmm_pool[XMM_POOL_MAX] = { 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+
+typedef struct {
+    s32 vreg;      /* IR register currently held, -1 when empty */
+    bool dirty;    /* register newer than the frame slot */
+} PhysReg;
+
+typedef struct {
+    /* vreg -> physical pool slot (+1; 0 = not cached) */
+    s32 *loc_i, *loc_f;
+    PhysReg gpr[GPR_POOL_MAX];
+    PhysReg xmm[XMM_POOL_MAX];
+    s32 n_gpr, n_xmm;
+    bool n_f64_zero;       /* R14 joinable to the pool */
+} RegAlloc;
+
+/* ---- liveness ----
+ * Backward AND per basic block over the I64 and F64 register files.
+ * Block boundaries: function entry, every jump target and every pc after
+ * a conditional branch. OBJ registers stay in the frame and are not
+ * tracked. */
+
+typedef struct {
+    s32 start, end;        /* pc range (inclusive) */
+} Interval;
+
 /* ---- the compiler ---- */
 
 typedef struct {
@@ -291,6 +362,13 @@ typedef struct {
     PatchList patches;
     IrFunc *fn;
     bool failed;
+    /* v1.15.0 Phase C1: register allocator state. NULL = allocation
+     * disabled (SXL_NO_REGALLOC) - every helper below then falls back to
+     * the plain frame load/store, i.e. the exact v1.14 codegen. */
+    RegAlloc *ra;
+    s32 *end_i, *end_f;       /* last pc that reads/writes each vreg */
+    u8  *is_join;             /* per pc: jump target with >1 predecessor */
+    s32  cur_pc;
     /* v1.12.0 AOT mode: when set, every pointer site is emitted as a zero
      * imm64 plus a relocation record instead of a resolved address, so the
      * SAME generator serves `sxl run` (patch now, run now) and `sxl build`
@@ -299,6 +377,27 @@ typedef struct {
     s32   fn_idx;             /* fn's registry index (for REF_FN/REF_FUNC) */
     SxlAotReloc *aot; size_t n_aot, cap_aot;
 } JitCompiler;
+
+/* ---- v1.15.0 Phase C1 forward decls (bodies live below the helpers) ---- */
+static void ld_i64_l(JitCompiler *c, int dst, int vreg);
+static void st_i64_l(JitCompiler *c, int vreg, int src);
+static void ld_f64_l(JitCompiler *c, int dst_xmm, int vreg);
+static void st_f64_l(JitCompiler *c, int vreg, int src_xmm);
+static void ra_flush_dirty(JitCompiler *c);
+static void ra_drop_i(JitCompiler *c, int vreg);
+static void ra_drop_f(JitCompiler *c, int vreg);
+static void ra_kill_caller(JitCompiler *c);
+static void ra_kill_scratch(JitCompiler *c, const int *regs, int n);
+static void ra_before_call(JitCompiler *c);
+static void ra_sync_at_fork(JitCompiler *c);
+static void ra_ensure_i(JitCompiler *c, int vreg, bool preload);
+static void ra_ensure_f(JitCompiler *c, int vreg, bool preload);
+static void ra_prelude(JitCompiler *c, int pc);
+typedef enum {
+    AI_ADD, AI_SUB, AI_MUL, AI_AND, AI_OR, AI_XOR,
+} ArithOp;
+
+static void emit_iop_form(JitCompiler *c, ArithOp op, int dst, int src_reg, int src_vreg);
 
 static void aot_add(JitCompiler *c, size_t patch_off, int kind, int32_t a, int64_t b) {
     if (c->n_aot >= c->cap_aot) { c->cap_aot = c->cap_aot ? c->cap_aot * 2 : 32; c->aot = realloc(c->aot, c->cap_aot * sizeof(SxlAotReloc)); }
@@ -410,9 +509,10 @@ extern int sxl_jit_step(SxlVmFrame *f, IrFunc *fn, SxlScope *globals,
  * error flag. Args: rdi=frame(r12), rsi=fn(imm64), rdx=globals(rbx),
  * rcx=ok([rsp+8]), r8=&loc([rsp+0]), r9d=pc(imm32). */
 static void emit_fallback(JitCompiler *c, int pc) {
+    ra_sync_at_fork(c);         /* conditional path: sync, never kill */
     mov_rr(&c->code, RDI, R12);
     emit_ptr(c, RSI, PREF_FN, c->fn_idx, 0);
-    mov_rr(&c->code, RDX, RBX);
+    ld_frame(&c->code, RDX, 40);                   /* globals (frame field, v1.15.0) */
     ld_frame(&c->code, RCX, 32);                   /* ok    (frame field) */
     ld_frame(&c->code, R8, 24);                    /* &loc  (frame field) */
     mov_imm32(&c->code, R9, (uint32_t)pc);
@@ -443,7 +543,7 @@ static void emit_ret_i64(JitCompiler *c, int reg_with_value) {
     emit_epilogue(&c->code);
 }
 static void emit_ret_f64(JitCompiler *c, int reg_idx) {
-    ld_f64(&c->code, 0, reg_idx);                  /* arg: xmm0 = rf[a] */
+    ld_f64_l(c, 0, reg_idx);                       /* arg: xmm0 = rf[a] */
     emit_call_ptr(c, PREF_HELPER, SXH_BOX_F, 0);
     emit_epilogue(&c->code);
 }
@@ -458,38 +558,105 @@ static void emit_ret_none(JitCompiler *c) {
     emit_epilogue(&c->code);
 }
 
-/* Emit a comparison: load b,c into rax,rcx; cmp; setcc al; movzx eax, al;
- * store eax to ri[a]. cc is the SETcc opcode low byte (e.g. 0x94=SETE).
- * CMP rax, rcx computes rax - rcx, so SETcc reads as ri[b] <op> ri[c]. */
+/* Emit a comparison: compute ri[b] - ri[c] into the flags (one operand
+ * may stay in memory - CMP r64, r/m64 or CMP r/m64, r64 - v1.15.0 Phase
+ * C1), setcc, movzx, then store through the allocator (cache write when
+ * the destination is cached). cc is the SETcc opcode low byte. */
 static void emit_icmp(JitCompiler *c, uint8_t setcc, IrInstr *in) {
-    ld_i64(&c->code, RAX, in->b);
-    ld_i64(&c->code, RCX, in->c);
-    rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x39); modrm(&c->code, 3, RCX, RAX); /* cmp rax, rcx */
+    RegAlloc *ra = c->ra;
+    if (ra) ra_ensure_i(c, in->a, false);   /* setcc overwrites the slot */
+    s32 sb = ra ? ra->loc_i[in->b] : 0, sc = ra ? ra->loc_i[in->c] : 0;
+    int db = sb ? gpr_pool[sb - 1] : -1, dc = sc ? gpr_pool[sc - 1] : -1;
+    if (db >= 0 && dc >= 0) {
+        /* cmp db, dc -> flags = db - dc */
+        rex(&c->code, true, dc >= 8, false, db >= 8);
+        eb_byte(&c->code, 0x39); modrm(&c->code, 3, dc & 7, db & 7);
+    } else if (db >= 0) {
+        /* cmp db, [r13 + c*8] -> db - c */
+        rex(&c->code, true, db >= 8, false, true);
+        eb_byte(&c->code, 0x3B); modrm(&c->code, 2, db & 7, 4);
+        sib(&c->code, 3, 4, R13);
+        eb_dword(&c->code, (uint32_t)(in->c * 8));
+    } else if (dc >= 0) {
+        /* cmp [r13 + b*8], dc -> b - dc */
+        rex(&c->code, true, dc >= 8, false, true);
+        eb_byte(&c->code, 0x39); modrm(&c->code, 2, dc & 7, 4);
+        sib(&c->code, 3, 4, R13);
+        eb_dword(&c->code, (uint32_t)(in->b * 8));
+    } else {
+        ld_i64(&c->code, RAX, in->b);
+        ld_i64(&c->code, RCX, in->c);
+        rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x39); modrm(&c->code, 3, RCX, RAX);
+    }
     eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x90 | (setcc & 0xf)); modrm(&c->code, 3, 0, RAX); /* setcc al */
     eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0xB6); modrm(&c->code, 3, 0, RAX); /* movzx eax, al */
-    st_i64(&c->code, in->a, RAX);
+    st_i64_l(c, in->a, RAX);
 }
 
 /* Emit a 2-operand i64 op: ld b->rax, ld c->rcx, op, st rax->a.
  * The op is emitted by a callback to keep this compact. We use RAX as
  * accumulator. */
-typedef enum {
-    AI_ADD, AI_SUB, AI_MUL, AI_AND, AI_OR, AI_XOR,
-} ArithOp;
+/* Emit "OP dst, src" for the pool-register world: dst is any physical
+ * GPR; src is either a physical GPR (src_reg >= 0) or the frame slot
+ * src_vreg (memory operand form - one instruction, no separate load).
+ * v1.15.0 Phase C1. rm-form opcodes (dst = r/m): ADD 01, SUB 29, AND 21,
+ * OR 09, XOR 31; reg-form counterparts (dst = reg): 03, 2B, 23, 0B, 33;
+ * IMUL is reg-only (0F AF, dst = reg, src = r/m). */
+/* indexed by ArithOp (AI_ADD, AI_SUB, AI_MUL, AI_AND, AI_OR, AI_XOR);
+ * AI_MUL is handled by the IMUL form in emit_iop_form, never these. */
+static const uint8_t rm_form[6] = { 0x01, 0x29, 0, 0x21, 0x09, 0x31 };
+static const uint8_t reg_form[6] = { 0x03, 0x2B, 0, 0x23, 0x0B, 0x33 };
+
+static void emit_iop_form(JitCompiler *c, ArithOp op, int dst, int src_reg, int src_vreg) {
+    EmitBuf *e = &c->code;
+    if (op == AI_MUL) {
+        rex(e, true, dst >= 8, false, src_reg >= 8 || src_reg < 0);
+        eb_byte(e, 0x0F); eb_byte(e, 0xAF);
+        if (src_reg >= 0) modrm(e, 3, dst & 7, src_reg & 7);
+        else { modrm(e, 2, dst & 7, 4); sib(e, 3, 4, R13); eb_dword(e, (uint32_t)(src_vreg * 8)); }
+        return;
+    }
+    if (src_reg >= 0) {
+        /* OP dst, src  (dst in r/m, src in reg) */
+        rex(e, true, src_reg >= 8, false, dst >= 8);
+        eb_byte(e, rm_form[op]);
+        modrm(e, 3, src_reg & 7, dst & 7);
+    } else {
+        /* OP dst, [r13 + vreg*8]  (dst in reg, src in memory) */
+        rex(e, true, dst >= 8, false, true);
+        eb_byte(e, reg_form[op]);
+        modrm(e, 2, dst & 7, 4);
+        sib(e, 3, 4, R13);
+        eb_dword(e, (uint32_t)(src_vreg * 8));
+    }
+}
 
 static void emit_iarith(JitCompiler *c, ArithOp op, IrInstr *in) {
-    ld_i64(&c->code, RAX, in->b);
-    ld_i64(&c->code, RCX, in->c);
-    /* Two-operand form "OP rax, rcx": reg field = src (rcx), rm field =
-     * dst (rax), except IMUL which is "imul dst, src" (dst = reg field). */
-    rex(&c->code, true, false, false, false);
-    switch (op) {
-        case AI_ADD: eb_byte(&c->code, 0x01); modrm(&c->code, 3, RCX, RAX); break;
-        case AI_SUB: eb_byte(&c->code, 0x29); modrm(&c->code, 3, RCX, RAX); break;
-        case AI_MUL: eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0xAF); modrm(&c->code, 3, RAX, RCX); break; /* imul rax, rcx */
-        case AI_AND: eb_byte(&c->code, 0x21); modrm(&c->code, 3, RCX, RAX); break;
-        case AI_OR:  eb_byte(&c->code, 0x09); modrm(&c->code, 3, RCX, RAX); break;
-        case AI_XOR: eb_byte(&c->code, 0x31); modrm(&c->code, 3, RCX, RAX); break;
+    RegAlloc *ra = c->ra;
+    /* the direct forms use the destination as an operand (a == b
+     * accumulators), so a freshly assigned slot must hold the value */
+    if (ra) ra_ensure_i(c, in->a, true);
+    s32 sa = ra ? ra->loc_i[in->a] : 0, sb = ra ? ra->loc_i[in->b] : 0, sc = ra ? ra->loc_i[in->c] : 0;
+    int da = sa ? gpr_pool[sa - 1] : -1, db = sb ? gpr_pool[sb - 1] : -1, dc = sc ? gpr_pool[sc - 1] : -1;
+    bool comm = (op != AI_SUB);
+    if (da >= 0) {
+        if (da == db) emit_iop_form(c, op, da, dc, in->c);            /* dst already holds b */
+        else if (comm && da == dc) emit_iop_form(c, op, da, db, in->b);
+        else {
+            if (db >= 0) mov_rr(&c->code, da, db);
+            else ld_i64(&c->code, da, in->b);
+            emit_iop_form(c, op, da, dc, in->c);
+        }
+        c->ra->gpr[sa - 1].dirty = true;
+        return;
+    }
+    /* dst uncached: accumulate in RAX, store to the frame */
+    ld_i64_l(c, RAX, in->b);
+    if (sc) {
+        emit_iop_form(c, op, RAX, dc, -1);
+    } else {
+        ld_i64_l(c, RCX, in->c);
+        emit_iop_form(c, op, RAX, RCX, -1);   /* imul takes the reg form */
     }
     st_i64(&c->code, in->a, RAX);
 }
@@ -500,7 +667,9 @@ static void emit_iarith(JitCompiler *c, ArithOp op, IrInstr *in) {
  * "0F 5x /r" is the reg field, so "addsd xmm0, xmm1" is ModRM(3, 0, 1).
  * We always compute into xmm0 and store xmm0. */
 static void emit_farith(JitCompiler *c, uint8_t op, IrInstr *in) {
-    ld_f64(&c->code, 0, in->b); ld_f64(&c->code, 1, in->c);
+    /* v1.15.0: cache-aware loads - a dirty cached operand lives only in
+     * its XMM register, memory is stale until the next flush */
+    ld_f64_l(c, 0, in->b); ld_f64_l(c, 1, in->c);
     eb_byte(&c->code, 0xF2); eb_byte(&c->code, 0x0F); eb_byte(&c->code, op);
     modrm(&c->code, 3, 0, 1);                      /* op xmm0, xmm1 */
     st_f64(&c->code, in->a, 0);
@@ -524,14 +693,14 @@ static void emit_farith(JitCompiler *c, uint8_t op, IrInstr *in) {
 static void emit_fcmp(JitCompiler *c, bool reversed, uint8_t setcc, IrInstr *in) {
     if (reversed) {
         /* UCOMISD xmm1(c), xmm0(b) - flags describe c vs b */
-        ld_f64(&c->code, 1, in->c);
-        ld_f64(&c->code, 0, in->b);
+        ld_f64_l(c, 1, in->c);
+        ld_f64_l(c, 0, in->b);
         eb_byte(&c->code, 0x66); eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x2E);
         modrm(&c->code, 3, 1, 0);   /* ucomisd xmm1, xmm0 */
     } else {
         /* UCOMISD xmm0(b), xmm1(c) - flags describe b vs c */
-        ld_f64(&c->code, 0, in->b);
-        ld_f64(&c->code, 1, in->c);
+        ld_f64_l(c, 0, in->b);
+        ld_f64_l(c, 1, in->c);
         eb_byte(&c->code, 0x66); eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x2E);
         modrm(&c->code, 3, 0, 1);   /* ucomisd xmm0, xmm1 */
     }
@@ -545,8 +714,8 @@ static void emit_fcmp(JitCompiler *c, bool reversed, uint8_t setcc, IrInstr *in)
  * NE_F: 1 when b != c INCLUDING unordered (NaN != anything -> 1),
  * matching the interpreter's C `!=` on doubles. */
 static void emit_feq(JitCompiler *c, bool eq, IrInstr *in) {
-    ld_f64(&c->code, 0, in->b);
-    ld_f64(&c->code, 1, in->c);
+    ld_f64_l(c, 0, in->b);
+    ld_f64_l(c, 1, in->c);
     eb_byte(&c->code, 0x66); eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x2E);
     modrm(&c->code, 3, 0, 1);                      /* ucomisd xmm0, xmm1 */
     if (eq) {
@@ -618,6 +787,7 @@ int sxl_jit_call_user(SxlVmFrame *f, int dst, IrFunc *callee, int argbase,
  * compile time from the registry), ecx argbase(imm32), r8d argc(imm32),
  * r9 globals(rbx), stack: &loc, ok (copied from the prologue slots). */
 static void emit_call_user(JitCompiler *c, IrInstr *in, int pc) {
+    ra_before_call(c);          /* v1.15.0: the callee reads the frame */
     IrFunc *callee = (in->b >= 0 && in->b < g_ir_registry_n)
                      ? g_ir_registry[in->b] : NULL;
     if (!callee) { emit_fallback(c, pc); return; }  /* step raises the error */
@@ -626,7 +796,7 @@ static void emit_call_user(JitCompiler *c, IrInstr *in, int pc) {
     emit_ptr(c, RDX, PREF_FUNC, in->b, 0);
     mov_imm32(&c->code, RCX, (uint32_t)(int32_t)in->imm);
     mov_imm32(&c->code, R8, (uint32_t)in->c);
-    mov_rr(&c->code, R9, RBX);
+    ld_frame(&c->code, R9, 40);                   /* globals (frame field, v1.15.0) */
     /* 7th/8th args on the stack, read straight from the frame (v1.12.0).
      * The window is 16 bytes: st_stack(8) writes the second qword, and
      * with the 6-push prologue that address is the saved-R15 slot when
@@ -846,6 +1016,7 @@ static void emit_op_helper(JitCompiler *c, IrInstr *in);
  * this). Registers used on the fast path: rax, rcx, rdx, r10, r11 - all
  * caller-saved; the prologue's r12/r13/r14/rbx are never touched. */
 static void emit_get_list(JitCompiler *c, IrInstr *in, uint32_t elkind, bool is_f64) {
+    { static const int scr[] = { RAX, RCX, RDX, R10, R11 }; ra_kill_scratch(c, scr, 5); }
     size_t sk[6]; int n_sk = 0;
     /* r10 = f->ro : mov r10, [r12 + offsetof(SxlVmFrame, ro)] */
     rex(&c->code, true, true, false, true);
@@ -875,7 +1046,7 @@ static void emit_get_list(JitCompiler *c, IrInstr *in, uint32_t elkind, bool is_
     sib(&c->code, 0, 4, R10);
     eb_dword(&c->code, (uint32_t)((size_t)in->b * sizeof(SxlValue) + offsetof(SxlValue, u)));
     /* rcx = ri[c] */
-    ld_i64(&c->code, RCX, in->c);
+    ld_i64_l(c, RCX, in->c);   /* cache-aware (v1.15.0) */
     /* if (rcx < 0) rcx += [r11 + list_count]; jns skips ONLY the add */
     rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x85);
     modrm(&c->code, 3, RCX, RCX);                       /* test rcx, rcx */
@@ -985,7 +1156,7 @@ static void emit_get_list_obj(JitCompiler *c, IrInstr *in) {
     sib(&c->code, 0, 4, R10);
     eb_dword(&c->code, (uint32_t)((size_t)in->b * sizeof(SxlValue) + offsetof(SxlValue, u)));
     /* idx = ri[c] */
-    ld_i64(&c->code, RCX, in->c);
+    ld_i64_l(c, RCX, in->c);   /* cache-aware (v1.15.0) */
     /* negative fixup: jns skips only the add */
     rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x85);
     modrm(&c->code, 3, RCX, RCX);
@@ -1013,26 +1184,29 @@ static void emit_get_list_obj(JitCompiler *c, IrInstr *in) {
     eb_dword(&c->code, (uint32_t)offsetof(SxlObject, list));
     rex(&c->code, true, false, false, false);
     eb_byte(&c->code, 0xD1); modrm(&c->code, 3, 4, RCX);
-    /* el.kind -> r15d ; el.obj -> r11 ; el.u -> rbp */
+    /* v1.15.0 Phase C1: el.kind -> r8d, el.u -> r9, both PUSHED across
+     * the possible free call (RBP/R15 are now allocator pool registers).
+     * Alignment: rsp%16==8 in the body; two pushes keep it at 8, so
+     * emit_call_ptr's sub rsp,8 still reaches the ABI's required 0. */
+    rex(&c->code, false, true, false, false);          /* REX.R: reg=r8 */
     eb_byte(&c->code, 0x8B);
-    modrm(&c->code, 2, R15, 4);
+    modrm(&c->code, 2, R8 & 7, 4);
     sib(&c->code, 3, RCX, RAX);
-    eb_dword(&c->code, 0);
-    rex(&c->code, true, true, false, false);
+    eb_dword(&c->code, 0);                              /* mov r8d, el.kind */
+    rex(&c->code, true, true, false, false);           /* REX.W+R: reg=r9 */
     eb_byte(&c->code, 0x8B);
-    modrm(&c->code, 2, R11, 4);
+    modrm(&c->code, 2, R9 & 7, 4);
     sib(&c->code, 3, RCX, RAX);
-    eb_dword(&c->code, (uint32_t)offsetof(SxlValue, u));
-    rex(&c->code, true, false, false, false);
-    eb_byte(&c->code, 0x8B);
-    modrm(&c->code, 2, RBP, 4);
-    sib(&c->code, 3, RCX, RAX);
-    eb_dword(&c->code, (uint32_t)offsetof(SxlValue, u));
-    /* retain el (obj kinds): cmp r15d, VAL_STRING; jl +3; inc dword [r11] */
-    eb_byte(&c->code, 0x41); eb_byte(&c->code, 0x81); modrm(&c->code, 3, 7, R15); eb_dword(&c->code, (uint32_t)VAL_STRING);
+    eb_dword(&c->code, (uint32_t)offsetof(SxlValue, u)); /* mov r9, el.u */
+    /* retain el (obj kinds): cmp r8d, VAL_STRING; jl +3; inc dword [r11] */
+    rex(&c->code, false, false, false, true);          /* REX.B: rm=r8 */
+    eb_byte(&c->code, 0x81); modrm(&c->code, 3, 7, R8 & 7); eb_dword(&c->code, (uint32_t)VAL_STRING);
     eb_byte(&c->code, 0x7C); eb_byte(&c->code, 0x03);
     rex(&c->code, false, false, false, true);  /* B=1: rm is R11, not RBX */
     eb_byte(&c->code, 0xFF); modrm(&c->code, 3, 0, R11); /* inc dword [r11] */
+    /* push el across the release call: push r9; push r8 */
+    eb_byte(&c->code, 0x41); eb_byte(&c->code, 0x51);
+    eb_byte(&c->code, 0x41); eb_byte(&c->code, 0x50);
     /* release old dst (obj kinds): mov edx, [r10 + a*16]; cmp edx,
      * VAL_STRING; jl rel32 skip; mov rcx, [r10 + a*16 + 8]; dec dword
      * [rcx]; jne rel32 skip; mov rdi, rcx; call sxl_rt_release_assume_zero
@@ -1056,21 +1230,26 @@ static void emit_get_list_obj(JitCompiler *c, IrInstr *in) {
     size_t jne_p = eb_pos(&c->code); eb_dword(&c->code, 0);
     mov_rr(&c->code, RDI, RCX);
     emit_call_ptr(c, PREF_HELPER, SXH_REL_ZERO, 0);
-    { size_t after_call = eb_pos(&c->code); pl_add_abs(&c->patches, jrel, after_call); pl_add_abs(&c->patches, jne_p, after_call); }
-    /* re-derive r10, store el.kind from r15d and el.u from rbp */
+    /* pop el back: pop r8; pop r9 - BOTH skip paths land here so the
+     * stack stays balanced no matter which way the release went */
+    size_t pop_pos = eb_pos(&c->code);
+    eb_byte(&c->code, 0x41); eb_byte(&c->code, 0x58);
+    eb_byte(&c->code, 0x41); eb_byte(&c->code, 0x59);
+    { pl_add_abs(&c->patches, jrel, pop_pos); pl_add_abs(&c->patches, jne_p, pop_pos); }
+    /* re-derive r10, store el.kind from r8d and el.u from r9 */
     rex(&c->code, true, true, false, true);
     eb_byte(&c->code, 0x8B);
     modrm(&c->code, 2, R10, 4);
     sib(&c->code, 0, 4, R12);
     eb_dword(&c->code, (uint32_t)offsetof(SxlVmFrame, ro));
-    rex(&c->code, false, false, false, true);
+    rex(&c->code, false, true, false, true);           /* REX.R|B: reg=r8, base=r10 */
     eb_byte(&c->code, 0x89);
-    modrm(&c->code, 2, R15, 4);
+    modrm(&c->code, 2, R8 & 7, 4);
     sib(&c->code, 0, 4, R10);
     eb_dword(&c->code, (uint32_t)((size_t)in->a * sizeof(SxlValue)));
-    rex(&c->code, true, false, false, true);
+    rex(&c->code, true, true, false, true);            /* REX.W|R|B */
     eb_byte(&c->code, 0x89);
-    modrm(&c->code, 2, RBP, 4);
+    modrm(&c->code, 2, R9 & 7, 4);
     sib(&c->code, 0, 4, R10);
     eb_dword(&c->code, (uint32_t)((size_t)in->a * sizeof(SxlValue) + offsetof(SxlValue, u)));
     /* skip cold */
@@ -1160,8 +1339,9 @@ static void emit_bin_dyn(JitCompiler *c, IrInstr *in) {
         rex(&c->code, true, false, false, false);
         eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0xAF); modrm(&c->code, 3, RAX, RCX); /* imul rax, rcx (reg dst) */
     }
-    /* result in RAX -> pin in RBP before the possible free call */
-    mov_rr(&c->code, RBP, RAX);
+    /* result in RAX -> PUSH it across the possible free call (RBP is an
+     * allocator pool register since v1.15.0; two pushes keep rsp%16==8) */
+    eb_byte(&c->code, 0x50); eb_byte(&c->code, 0x50);  /* push rax; push rax */
     /* release old dst (obj kinds): mov edx, [r10 + a*16]; cmp STRING;
      * jl +9 (mov rcx,[mem]=8 + dec=3 + jnz=2 ... recount below);
      * mov rcx, [r10 + a*16 + 8]; dec dword [rcx]; jnz skip;
@@ -1190,9 +1370,12 @@ static void emit_bin_dyn(JitCompiler *c, IrInstr *in) {
     { size_t p2 = eb_pos(&c->code); eb_dword(&c->code, 0); jrel2_store = p2; }
     mov_rr(&c->code, RDI, RCX);
     emit_call_ptr(c, PREF_HELPER, SXH_REL_ZERO, 0);
-    { size_t after_call = eb_pos(&c->code); pl_add_abs(&c->patches, jrel, after_call); pl_add_abs(&c->patches, jrel2_store, after_call); }
+    /* pop the result back: pop rax; pop rax - both skip paths land here */
+    size_t pop2_pos = eb_pos(&c->code);
+    eb_byte(&c->code, 0x58); eb_byte(&c->code, 0x58);
+    { pl_add_abs(&c->patches, jrel, pop2_pos); pl_add_abs(&c->patches, jrel2_store, pop2_pos); }
     /* re-derive r10 (REX.B=1) and store the int box:
-     * [r10 + a*16] = VAL_INT ; [r10 + a*16 + 8] = result */
+     * [r10 + a*16] = VAL_INT ; [r10 + a*16 + 8] = result (rax) */
     rex(&c->code, true, true, false, true);
     eb_byte(&c->code, 0x8B);
     modrm(&c->code, 2, R10, 4);
@@ -1206,7 +1389,7 @@ static void emit_bin_dyn(JitCompiler *c, IrInstr *in) {
     eb_dword(&c->code, (uint32_t)((size_t)in->a * sizeof(SxlValue)));
     rex(&c->code, true, false, false, true);
     eb_byte(&c->code, 0x89);
-    modrm(&c->code, 2, RBP, 4);
+    modrm(&c->code, 2, RAX, 4);
     sib(&c->code, 0, 4, R10);
     eb_dword(&c->code, (uint32_t)((size_t)in->a * sizeof(SxlValue) + offsetof(SxlValue, u)));
     /* skip cold */
@@ -1226,90 +1409,30 @@ static void emit_bin_dyn(JitCompiler *c, IrInstr *in) {
  * juggling. js rel32 escapes to the error path (patched to the next
  * instruction's offset like call_user). */
 static void emit_op_helper(JitCompiler *c, IrInstr *in) {
+    ra_sync_at_fork(c);     /* also the cold tail of conditional fast paths */
     mov_rr(&c->code, RDI, R12);
     emit_ptr(c, RSI, PREF_INSTR, c->fn_idx, in - c->fn->code);
     emit_ptr(c, RDX, PREF_FN, c->fn_idx, 0);
-    mov_rr(&c->code, RCX, RBX);
+    ld_frame(&c->code, RCX, 40);                  /* globals (frame field, v1.15.0) */
     ld_frame(&c->code, R8, 24);                    /* &loc (frame field) */
     ld_frame(&c->code, R9, 32);                    /* ok   (frame field) */
     emit_call_ptr(c, PREF_HELPER, SXH_OP, 0);
+    /* v1.15.0: ops whose destination is a TYPED register wrote it through
+     * the helper (memory) - drop any stale cache copy */
+    if (c->ra) {
+        if (in->op == OP_UNBOX) {
+            /* the destination file follows k: I64 or F64 */
+            if (in->k == RK_F64) ra_drop_f(c, in->a); else ra_drop_i(c, in->a);
+        } else if (in->op == OP_LEN || in->op == OP_TRUTHY || in->op == OP_CMP_OBJ) {
+            ra_drop_i(c, in->a);
+        }
+    }
     eb_byte(&c->code, 0x85); modrm(&c->code, 3, RAX, RAX);   /* test eax, eax */
     eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x88);        /* js rel32     */
     size_t patch = eb_pos(&c->code);
     eb_dword(&c->code, 0);
     pl_add_abs(&c->patches, patch, 0);
 }
-
-/* ====================================================================
- * v1.15.0 Phase C1: linear-scan register allocation for the shared
- * codegen core.
- *
- * The v1.14 emitter treated the VmFrame as the register file: every op
- * loaded its operands into RAX/RCX (or XMM0/XMM1), computed, and stored
- * the result back through [r13+idx*8] / [r14+idx*8]. Hot loops therefore
- * paid ~3 memory accesses per instruction.
- *
- * The allocator below keeps I64 and F64 IR registers in CPU registers
- * across their live ranges:
- *
- *   - Physical pools: GPR {RBX, RBP, R15, R14*} (callee-saved: survive
- *     helper calls) + {RSI, RDI, R8, R9, R10, R11} (caller-saved: dead
- *     at every call); XMM {xmm2..xmm11} (all caller-saved on SysV).
- *     R12 stays the frame pointer, R13 the ri base, R14 the rf base
- *     unless the function has no F64 registers, RBX is freed because the
-     * globals scope now travels in the frame ([f+40]).
- *   - Liveness: backward dataflow over basic blocks (per file). Live-in
- *     cached registers at join blocks are reloaded from memory, which
- *     keeps the "cached register == frame slot" invariant sound across
- *     every control-flow join; on single-predecessor blocks the
- *     fall-through cache state carries over untouched.
- *   - Sync discipline: every cache entry is either CLEAN (register ==
- *     frame slot) or DIRTY (register newer). Dirty entries are stored
- *     back before any op that reads the frame (helper calls, container
- *     fast paths, jumps); after a helper call the destination register's
- *     cache entry is invalidated because only it can change.
- *
- * Every op that participates keeps the exact VM semantics; the backend
- * agreement matrix guards behaviour byte-for-byte.
- * ==================================================================== */
-
-/* physical GPR pool indices into the pool table */
-#define GPR_POOL_MAX 10
-static const int gpr_pool[GPR_POOL_MAX] = {
-    RBX, RBP, R15,          /* callee-saved (always free: see frame.globals) */
-    RSI, RDI, R8, R9, R10, R11, /* caller-saved */
-    R14,                    /* callee-saved, used only when fn->n_f64 == 0 */
-};
-#define GPR_N_CALLEE 3          /* RBX, RBP, R15 (R14 appended conditionally) */
-#define GPR_N_CALLER 6          /* RSI..R11 live in slots 3..8 */
-
-#define XMM_POOL_MAX 10
-/* xmm0/xmm1 are compute scratch; xmm2..xmm11 are allocatable */
-static const int xmm_pool[XMM_POOL_MAX] = { 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
-
-typedef struct {
-    s32 vreg;      /* IR register currently held, -1 when empty */
-    bool dirty;    /* register newer than the frame slot */
-} PhysReg;
-
-typedef struct {
-    /* vreg -> physical pool slot (+1; 0 = not cached) */
-    s32 *loc_i, *loc_f;
-    PhysReg gpr[GPR_POOL_MAX];
-    PhysReg xmm[XMM_POOL_MAX];
-    s32 n_gpr, n_xmm;
-    bool n_f64_zero;       /* R14 joinable to the pool */
-} RegAlloc;
-
-/* ---- liveness ----
- * Backward AND per basic block over the I64 and F64 register files.
- * Block boundaries: function entry, every jump target and every pc after
- * a conditional branch. OBJ registers stay in the frame and are not
- * tracked. */
-
-typedef struct {
-    s32 start, end;        /* pc range (inclusive) */
-} Interval;
 
 /* does instr `in` define/use I64 (file 0) / F64 (file 1) registers? */
 static void ir_def_use(IrInstr *in, int file, bool *def, bool *use_b, bool *use_c) {
@@ -1341,7 +1464,7 @@ static void ir_def_use(IrInstr *in, int file, bool *def, bool *use_b, bool *use_
                             * conservatively mark none - the helper loads
                             * straight from the frame */
                 break; }
-            case OP_JMPIF: case OP_JMPIFNOT: *use_b = true; break;
+            case OP_JMPIF: case OP_JMPIFNOT: break;   /* in->a handled by the caller */
             case OP_RET: if (in->k == RK_I64) *use_b = true; break;
             default: break;
         }
@@ -1401,6 +1524,9 @@ static u8 *compute_live_in(IrFunc *fn, int file) {
                 if (t < 0 || t >= fn->n_code) continue;
                 for (size_t k = 0; k < row; k++) next[k] |= live[t * row + k];
             }
+            /* the conditional branches test in->a */
+            if ((in->op == OP_JMPIF || in->op == OP_JMPIFNOT) && in->a >= 0 && in->a < n)
+                next[(size_t)in->a / 8] |= (u8)(1u << (in->a % 8));
             /* kill def, add uses */
             if (def && in->a >= 0 && in->a < n) {
                 size_t byte = (size_t)in->a / 8; u8 bit = (u8)(1u << (in->a % 8));
@@ -1436,61 +1562,349 @@ static void ra_init(RegAlloc *ra, IrFunc *fn) {
 }
 static void ra_free(RegAlloc *ra) { free(ra->loc_i); free(ra->loc_f); }
 
+/* ---- v1.15.0 Phase C1: location-aware accessors + sync discipline ----
+ * A cached entry is CLEAN (register == frame slot) or DIRTY (register
+ * newer). Reads may hit a dirty register (it is the newest value); every
+ * op that reads the FRAME (helpers, jumps to other blocks) first stores
+ * dirty entries back so memory is authoritative. */
+
+static int ra_gpr_of(RegAlloc *ra, s32 slot) { (void)ra; return gpr_pool[slot]; }
+
+/* load i64 vreg into physical register `dst` (elides when already there) */
+static void ld_i64_l(JitCompiler *c, int dst, int vreg) {
+    s32 slot = c->ra ? c->ra->loc_i[vreg] : 0;
+    if (slot) { int r = gpr_pool[slot - 1]; if (r != dst) mov_rr(&c->code, dst, r); }
+    else ld_i64(&c->code, dst, vreg);
+}
+/* store physical register `src` into i64 vreg (cache write marks dirty) */
+static void st_i64_l(JitCompiler *c, int vreg, int src) {
+    RegAlloc *ra = c->ra;
+    s32 slot = ra ? ra->loc_i[vreg] : 0;
+    if (slot) {
+        int r = gpr_pool[slot - 1];
+        if (r != src) mov_rr(&c->code, r, src);
+        ra->gpr[slot - 1].dirty = true;
+    } else st_i64(&c->code, vreg, src);
+}
+static void ld_f64_l(JitCompiler *c, int dst_xmm, int vreg) {
+    s32 slot = c->ra ? c->ra->loc_f[vreg] : 0;
+    if (slot) {
+        int x = xmm_pool[slot - 1];
+        if (x != dst_xmm) {
+            /* movsd dst, x : F2 (REX) 0F 10 /r, reg field = dst */
+            eb_byte(&c->code, 0xF2);
+            if ((dst_xmm | x) & 8) rex(&c->code, false, (dst_xmm & 8) != 0, false, (x & 8) != 0);
+            eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x10);
+            modrm(&c->code, 3, dst_xmm & 7, x & 7);
+        }
+    } else ld_f64(&c->code, dst_xmm, vreg);
+}
+static void st_f64_l(JitCompiler *c, int vreg, int src_xmm) {
+    RegAlloc *ra = c->ra;
+    s32 slot = ra ? ra->loc_f[vreg] : 0;
+    if (slot) {
+        int x = xmm_pool[slot - 1];
+        if (x != src_xmm) {
+            /* movsd x, src : F2 (REX) 0F 11 /r, reg field = x (dst) */
+            eb_byte(&c->code, 0xF2);
+            if ((src_xmm | x) & 8) rex(&c->code, false, (x & 8) != 0, false, (src_xmm & 8) != 0);
+            eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x11);
+            modrm(&c->code, 3, x & 7, src_xmm & 7);
+        }
+        ra->xmm[slot - 1].dirty = true;
+    } else st_f64(&c->code, vreg, src_xmm);
+}
+
+/* store every dirty cache entry back to the frame */
+static void ra_flush_dirty(JitCompiler *c) {
+    RegAlloc *ra = c->ra;
+    if (!ra) return;
+    for (s32 i = 0; i < ra->n_gpr; i++)
+        if (ra->gpr[i].vreg >= 0 && ra->gpr[i].dirty) {
+            st_i64(&c->code, ra->gpr[i].vreg, gpr_pool[i]);
+            ra->gpr[i].dirty = false;
+        }
+    for (s32 i = 0; i < ra->n_xmm; i++)
+        if (ra->xmm[i].vreg >= 0 && ra->xmm[i].dirty) {
+            st_f64(&c->code, ra->xmm[i].vreg, xmm_pool[i]);
+            ra->xmm[i].dirty = false;
+        }
+}
+
+/* drop one vreg's cache entry (storing it first when dirty) */
+static void ra_drop_i(JitCompiler *c, int vreg) {
+    RegAlloc *ra = c->ra;
+    if (!ra || vreg < 0) return;
+    s32 slot = ra->loc_i[vreg];
+    if (!slot) return;
+    if (ra->gpr[slot - 1].dirty) st_i64(&c->code, vreg, gpr_pool[slot - 1]);
+    ra->loc_i[vreg] = 0;
+    ra->gpr[slot - 1].vreg = -1;
+    ra->gpr[slot - 1].dirty = false;
+}
+static void ra_drop_f(JitCompiler *c, int vreg) {
+    RegAlloc *ra = c->ra;
+    if (!ra || vreg < 0) return;
+    s32 slot = ra->loc_f[vreg];
+    if (!slot) return;
+    if (ra->xmm[slot - 1].dirty) st_f64(&c->code, vreg, xmm_pool[slot - 1]);
+    ra->loc_f[vreg] = 0;
+    ra->xmm[slot - 1].vreg = -1;
+    ra->xmm[slot - 1].dirty = false;
+}
+
+/* after any C helper call: caller-saved GPRs and every XMM are dead */
+static void ra_kill_caller(JitCompiler *c) {
+    RegAlloc *ra = c->ra;
+    if (!ra) return;
+    for (s32 i = GPR_N_CALLEE; i < GPR_N_CALLEE + GPR_N_CALLER && i < ra->n_gpr; i++) {
+        if (ra->gpr[i].vreg >= 0) {
+            ra->loc_i[ra->gpr[i].vreg] = 0;
+            ra->gpr[i].vreg = -1;
+            ra->gpr[i].dirty = false;
+        }
+    }
+    for (s32 i = 0; i < ra->n_xmm; i++) {
+        if (ra->xmm[i].vreg >= 0) {
+            ra->loc_f[ra->xmm[i].vreg] = 0;
+            ra->xmm[i].vreg = -1;
+            ra->xmm[i].dirty = false;
+        }
+    }
+}
+
+/* fast-path scratch: the given physical registers were clobbered WITHOUT
+ * a call (so dirty entries must be stored, not just dropped) */
+static void ra_kill_scratch(JitCompiler *c, const int *regs, int n) {
+    RegAlloc *ra = c->ra;
+    if (!ra) return;
+    for (int k = 0; k < n; k++)
+        for (s32 i = 0; i < ra->n_gpr; i++)
+            if (ra->gpr[i].vreg >= 0 && gpr_pool[i] == regs[k]) ra_drop_i(c, ra->gpr[i].vreg);
+}
+
+/* standard pre-helper preamble: memory authoritative, caller-saved dead */
+static void ra_before_call(JitCompiler *c) {
+    ra_flush_dirty(c);
+    ra_kill_caller(c);
+}
+
+/* v1.15.0: sync for CONDITIONAL fallbacks (div-by-zero escapes, fast-path
+ * shape checks). The fallback runs only on the cold path, so a flush/kill
+ * there would desync the HOT path's registers from the compile-time map.
+ * The cold path stores every dirty entry AND reloads it: register ==
+ * memory on both paths afterwards. */
+static void ra_sync_at_fork(JitCompiler *c) {
+    RegAlloc *ra = c->ra;
+    if (!ra) return;
+    for (s32 i = 0; i < ra->n_gpr; i++)
+        if (ra->gpr[i].vreg >= 0 && ra->gpr[i].dirty) {
+            st_i64(&c->code, ra->gpr[i].vreg, gpr_pool[i]);
+            ld_i64(&c->code, gpr_pool[i], ra->gpr[i].vreg);
+            ra->gpr[i].dirty = false;
+        }
+    for (s32 i = 0; i < ra->n_xmm; i++)
+        if (ra->xmm[i].vreg >= 0 && ra->xmm[i].dirty) {
+            st_f64(&c->code, ra->xmm[i].vreg, xmm_pool[i]);
+            ld_f64(&c->code, xmm_pool[i], ra->xmm[i].vreg);
+            ra->xmm[i].dirty = false;
+        }
+}
+
+/* give vreg a free GPR slot at its def point (evict earliest-ending).
+ * preload=true also LOADS the frame value into the freshly assigned
+ * register: callers that treat the destination as an operand of the
+ * coming op (a == b accumulators like `i += 1`) need the real value
+ * there, not whatever garbage the register held (v1.15.0 fix). */
+static void ra_ensure_i(JitCompiler *c, int vreg, bool preload) {
+    RegAlloc *ra = c->ra;
+    if (!ra || vreg < 0) return;
+    if (ra->loc_i[vreg]) return;
+    bool long_range = c->end_i && c->cur_pc < c->end_i[vreg] &&
+                      (c->end_i[vreg] - c->cur_pc) > 12;
+    /* preference order: long ranges want callee-saved (survive calls),
+     * short region-local ranges take caller-saved first */
+    s32 order[GPR_POOL_MAX]; int n = 0;
+    if (long_range) {
+        for (s32 i = 0; i < GPR_N_CALLEE && i < ra->n_gpr; i++) order[n++] = i;
+        if (ra->n_gpr > GPR_N_CALLEE + GPR_N_CALLER) order[n++] = GPR_N_CALLEE + GPR_N_CALLER;
+        for (s32 i = GPR_N_CALLEE; i < GPR_N_CALLEE + GPR_N_CALLER; i++) order[n++] = i;
+    } else {
+        for (s32 i = GPR_N_CALLEE; i < GPR_N_CALLEE + GPR_N_CALLER; i++) order[n++] = i;
+        for (s32 i = 0; i < GPR_N_CALLEE && i < ra->n_gpr; i++) order[n++] = i;
+        if (ra->n_gpr > GPR_N_CALLEE + GPR_N_CALLER) order[n++] = GPR_N_CALLEE + GPR_N_CALLER;
+    }
+    for (int k = 0; k < n; k++) {
+        s32 i = order[k];
+        if (ra->gpr[i].vreg == -1) {
+            ra->gpr[i].vreg = vreg; ra->gpr[i].dirty = false;
+            ra->loc_i[vreg] = i + 1;
+            if (preload) ld_i64(&c->code, gpr_pool[i], vreg);
+            return;
+        }
+    }
+    /* no free slot: evict the entry whose vreg ends soonest */
+    s32 best = -1; s32 best_end = -1;
+    for (s32 i = 0; i < ra->n_gpr; i++) {
+        if (ra->gpr[i].vreg < 0) continue;
+        s32 e = c->end_i ? c->end_i[ra->gpr[i].vreg] : c->cur_pc;
+        if (best < 0 || e < best_end) { best = i; best_end = e; }
+    }
+    if (best >= 0) {
+        if (ra->gpr[best].dirty) st_i64(&c->code, ra->gpr[best].vreg, gpr_pool[best]);
+        ra->loc_i[ra->gpr[best].vreg] = 0;
+        ra->gpr[best].vreg = vreg; ra->gpr[best].dirty = false;
+        ra->loc_i[vreg] = best + 1;
+        if (preload) ld_i64(&c->code, gpr_pool[best], vreg);
+    }
+}
+static void ra_ensure_f(JitCompiler *c, int vreg, bool preload) {
+    RegAlloc *ra = c->ra;
+    if (!ra || vreg < 0) return;
+    if (ra->loc_f[vreg]) return;
+    for (s32 i = 0; i < ra->n_xmm; i++) {
+        if (ra->xmm[i].vreg == -1) {
+            ra->xmm[i].vreg = vreg; ra->xmm[i].dirty = false;
+            ra->loc_f[vreg] = i + 1;
+            if (preload) ld_f64(&c->code, xmm_pool[i], vreg);
+            return;
+        }
+    }
+    s32 best = -1; s32 best_end = -1;
+    for (s32 i = 0; i < ra->n_xmm; i++) {
+        if (ra->xmm[i].vreg < 0) continue;
+        s32 e = c->end_f ? c->end_f[ra->xmm[i].vreg] : c->cur_pc;
+        if (best < 0 || e < best_end) { best = i; best_end = e; }
+    }
+    if (best >= 0) {
+        if (ra->xmm[best].dirty) st_f64(&c->code, ra->xmm[best].vreg, xmm_pool[best]);
+        ra->loc_f[ra->xmm[best].vreg] = 0;
+        ra->xmm[best].vreg = vreg; ra->xmm[best].dirty = false;
+        ra->loc_f[vreg] = best + 1;
+        if (preload) ld_f64(&c->code, xmm_pool[best], vreg);
+    }
+}
+
+/* per-instruction allocator prelude: expire dead ranges, join resets */
+static void ra_prelude(JitCompiler *c, int pc) {
+    RegAlloc *ra = c->ra;
+    c->cur_pc = pc;
+    if (!ra) return;
+
+    /* v1.15.0: at a join, kill the caller-saved caches WITHOUT storing.
+     * Every dirty value was already flushed by the arrival edge itself:
+     * the fall-through runs the pre-entry flush (see compile_instr), and
+     * jump predecessors flush inside their JMPIF/JMPIF/JMP emission.
+     * Storing HERE would be wrong: the latch re-enters through pom(pc),
+     * past that flush, carrying DIFFERENT register contents - the
+     * original flush-at-join corrupted the hoisted header values. */
+    if (c->is_join && c->is_join[pc]) ra_kill_caller(c);
+}
+
 /* ---- the main compile loop ---- */
 
 static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
 
+    /* v1.15.0 ROOT-CAUSE FIX #2: the flush for a join's fall-through
+     * edge is emitted BEFORE pc's entry point. The fall-through executes
+     * it (linear flow), while every jump to pc lands on pom(pc) - AFTER
+     * the flush - carrying its own already-flushed state. */
+    if (c->ra && c->is_join && c->is_join[pc]) ra_flush_dirty(c);
     pom_add(&c->pc_off, pc, eb_pos(&c->code));
+    ra_prelude(c, pc);                     /* v1.15.0 Phase C1 */
     switch (in->op) {
         case OP_LDC_I: {
-            mov_imm64_or32(&c->code, RAX, (uint64_t)in->imm);
-            st_i64(&c->code, in->a, RAX);
+            ra_ensure_i(c, in->a, false);
+            s32 slot = c->ra ? c->ra->loc_i[in->a] : 0;
+            if (slot) {
+                mov_imm64_or32(&c->code, gpr_pool[slot - 1], (uint64_t)in->imm);
+                c->ra->gpr[slot - 1].dirty = true;
+            } else {
+                mov_imm64_or32(&c->code, RAX, (uint64_t)in->imm);
+                st_i64_l(c, in->a, RAX);
+            }
             return;
         }
         case OP_LDC_F: {
             /* Load the 64-bit bit pattern of the double into rax, then
-             * movq rax -> xmm0. The GPR->XMM form of movq is 66 REX.W
+             * movq rax -> xmm. The GPR->XMM form of movq is 66 REX.W
              * 0F 6E (REX.W widens the 32-bit movd to 64); without the
              * REX.W this assembles as MOVD and loads only the low half. */
             mov_imm64(&c->code, RAX, *(uint64_t*)&in->fimm);
-            eb_byte(&c->code, 0x66); rex(&c->code, true, false, false, false);
-            eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x6E);
-            modrm(&c->code, 3, 0, RAX);   /* movq xmm0, rax */
-            st_f64(&c->code, in->a, 0);
+            ra_ensure_f(c, in->a, false);
+            s32 slot = c->ra ? c->ra->loc_f[in->a] : 0;
+            if (slot) {
+                int x = xmm_pool[slot - 1];
+                eb_byte(&c->code, 0x66); rex(&c->code, true, (x & 8) != 0, false, false);
+                eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x6E);
+                modrm(&c->code, 3, x & 7, RAX);       /* movq xmm_x, rax */
+                c->ra->xmm[slot - 1].dirty = true;
+            } else {
+                eb_byte(&c->code, 0x66); rex(&c->code, true, false, false, false);
+                eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x6E);
+                modrm(&c->code, 3, 0, RAX);   /* movq xmm0, rax */
+                st_f64_l(c, in->a, 0);
+            }
             return;
         }
         case OP_LDC_OBJ: {
             /* sxl_jit_ldc_obj(frame, fn, dst, const_idx) - retained copy */
+            ra_before_call(c);
             mov_rr(&c->code, RDI, R12);
             emit_ptr(c, RSI, PREF_FN, c->fn_idx, 0);
             mov_imm32(&c->code, RDX, (uint32_t)in->a);   /* dst */
             mov_imm32(&c->code, RCX, (uint32_t)in->b);   /* const idx */
             emit_call_ptr(c, PREF_HELPER, SXH_LDC_OBJ, 0);
+            ra_kill_caller(c);
             return;
         }
         case OP_MOV: {
-            if (in->k == RK_I64) { ld_i64(&c->code, RAX, in->b); st_i64(&c->code, in->a, RAX); }
-            else if (in->k == RK_F64) { ld_f64(&c->code, 0, in->b); st_f64(&c->code, in->a, 0); }
+            if (in->k == RK_I64) {
+                s32 sa = c->ra ? c->ra->loc_i[in->a] : 0, sb = c->ra ? c->ra->loc_i[in->b] : 0;
+                if (sa && sb) {
+                    /* reg -> reg, elided when the allocator put them apart
+                     * is impossible - emit the single move */
+                    mov_rr(&c->code, gpr_pool[sa - 1], gpr_pool[sb - 1]);
+                    c->ra->gpr[sa - 1].dirty = true;
+                } else { ld_i64_l(c, RAX, in->b); st_i64_l(c, in->a, RAX); }
+            }
+            else if (in->k == RK_F64) {
+                s32 sa = c->ra ? c->ra->loc_f[in->a] : 0, sb = c->ra ? c->ra->loc_f[in->b] : 0;
+                if (sa && sb) {
+                    int dx = xmm_pool[sa - 1], sx = xmm_pool[sb - 1];
+                    eb_byte(&c->code, 0xF2);
+                    if ((dx | sx) & 8) rex(&c->code, false, (dx & 8) != 0, false, (sx & 8) != 0);
+                    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x10);
+                    modrm(&c->code, 3, dx & 7, sx & 7); /* movsd xmm_a, xmm_b */
+                    c->ra->xmm[sa - 1].dirty = true;
+                } else { ld_f64_l(c, 0, in->b); st_f64_l(c, in->a, 0); }
+            }
             else {
                 /* RK_OBJ: sxl_jit_mov_obj(frame, dst, src) */
+                ra_before_call(c);
                 mov_rr(&c->code, RDI, R12);
                 mov_imm32(&c->code, RSI, (uint32_t)in->a);
                 mov_imm32(&c->code, RDX, (uint32_t)in->b);
                 emit_call_ptr(c, PREF_HELPER, SXH_MOV_OBJ, 0);
+                ra_kill_caller(c);
             }
             return;
         }
         case OP_BOX: case OP_BOX_RELEASE: {
             if (in->k == RK_I64 || in->k == RK_F64) {
                 /* sxl_jit_box_reg(frame, dst, src, kind) - both opcodes
-                 * share the interpreter's box+store semantics. */
+                 * share the interpreter's box+store semantics. The helper
+                 * reads ri[b]/rf[b] from the frame: flush dirty first. */
+                ra_before_call(c);
                 mov_rr(&c->code, RDI, R12);
                 mov_imm32(&c->code, RSI, (uint32_t)in->a);
                 mov_imm32(&c->code, RDX, (uint32_t)in->b);
                 mov_imm32(&c->code, RCX, (uint32_t)in->k);
                 emit_call_ptr(c, PREF_HELPER, SXH_BOX_REG, 0);
+                ra_kill_caller(c);
             } else {
                 emit_fallback(c, pc);   /* OBJ->OBJ "box": retain via step */
+                ra_kill_caller(c);      /* unconditional step: clobbered */
             }
             return;
         }
@@ -1501,30 +1915,30 @@ static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
         case OP_OR_I:  emit_iarith(c, AI_OR,  in); return;
         case OP_XOR_I: emit_iarith(c, AI_XOR, in); return;
         case OP_SHL_I: {
-            ld_i64(&c->code, RAX, in->b);
-            ld_i64(&c->code, RCX, in->c);
+            ld_i64_l(c, RAX, in->b);
+            ld_i64_l(c, RCX, in->c);
             /* shl rax, cl: REX.W D3 /4 ModRM(3,4,RAX) */
             rex(&c->code, true, false, false, false); eb_byte(&c->code, 0xD3); modrm(&c->code, 3, 4, RAX);
-            st_i64(&c->code, in->a, RAX);
+            st_i64_l(c, in->a, RAX);
             return;
         }
         case OP_SHR_I: {
-            ld_i64(&c->code, RAX, in->b);
-            ld_i64(&c->code, RCX, in->c);
+            ld_i64_l(c, RAX, in->b);
+            ld_i64_l(c, RCX, in->c);
             rex(&c->code, true, false, false, false); eb_byte(&c->code, 0xD3); modrm(&c->code, 3, 5, RAX); /* sar rax, cl */
-            st_i64(&c->code, in->a, RAX);
+            st_i64_l(c, in->a, RAX);
             return;
         }
         case OP_NEG_I: {
-            ld_i64(&c->code, RAX, in->b);
+            ld_i64_l(c, RAX, in->b);
             rex(&c->code, true, false, false, false); eb_byte(&c->code, 0xF7); modrm(&c->code, 3, 3, RAX); /* neg rax */
-            st_i64(&c->code, in->a, RAX);
+            st_i64_l(c, in->a, RAX);
             return;
         }
         case OP_BITNOT_I: {
-            ld_i64(&c->code, RAX, in->b);
+            ld_i64_l(c, RAX, in->b);
             rex(&c->code, true, false, false, false); eb_byte(&c->code, 0xF7); modrm(&c->code, 3, 2, RAX); /* not rax */
-            st_i64(&c->code, in->a, RAX);
+            st_i64_l(c, in->a, RAX);
             return;
         }
         case OP_DIV_I: {
@@ -1533,8 +1947,8 @@ static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
              * runtime error. Check the divisor, escape to the step helper
              * on zero (which raises exactly like the VM), otherwise
              * cvtsi2sd both operands and divsd. */
-            ld_i64(&c->code, RAX, in->b);
-            ld_i64(&c->code, RCX, in->c);
+            ld_i64_l(c, RAX, in->b);
+            ld_i64_l(c, RCX, in->c);
             rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x85);
             modrm(&c->code, 3, RCX, RCX);           /* test rcx, rcx */
             eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x84);   /* jz rel32 */
@@ -1546,17 +1960,23 @@ static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
             eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x2A); modrm(&c->code, 3, 1, RCX); /* cvtsi2sd xmm1, rcx */
             eb_byte(&c->code, 0xF2); eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x5E);
             modrm(&c->code, 3, 0, 1);               /* divsd xmm0, xmm1 */
-            st_f64(&c->code, in->a, 0);
+            st_f64_l(c, in->a, 0);
+            /* v1.15.0: fast path skips the fallback step-call (clobbers
+             * caller-saved pool registers - see MOD_I) */
+            eb_byte(&c->code, 0xE9);
+            size_t over = eb_pos(&c->code);
+            eb_dword(&c->code, 0);
             /* patch the jz to the fallback sequence (emitted right after) */
             size_t fb_pos = eb_pos(&c->code);
             pl_add_abs(&c->patches, patch, fb_pos);
             emit_fallback(c, pc);                   /* zero path: VM error */
+            pl_add_abs(&c->patches, over, eb_pos(&c->code));
             return;
         }
         case OP_FLOORDIV_I: {
             /* The interpreter uses C's `/` (truncating) - idiv matches. */
-            ld_i64(&c->code, RAX, in->b);
-            ld_i64(&c->code, RCX, in->c);
+            ld_i64_l(c, RAX, in->b);
+            ld_i64_l(c, RCX, in->c);
             rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x85);
             modrm(&c->code, 3, RCX, RCX);           /* test rcx, rcx */
             eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x84);   /* jz rel32 */
@@ -1565,17 +1985,23 @@ static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
             rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x99); /* cqo */
             rex(&c->code, true, false, false, false); eb_byte(&c->code, 0xF7);
             modrm(&c->code, 3, 7, RCX);             /* idiv rcx */
-            st_i64(&c->code, in->a, RAX);           /* quotient */
+            st_i64_l(c, in->a, RAX);           /* quotient */
+            /* v1.15.0: fast path skips the fallback step-call (clobbers
+             * caller-saved pool registers - see MOD_I) */
+            eb_byte(&c->code, 0xE9);
+            size_t over = eb_pos(&c->code);
+            eb_dword(&c->code, 0);
             size_t fb_pos = eb_pos(&c->code);
             pl_add_abs(&c->patches, patch, fb_pos);
             emit_fallback(c, pc);
+            pl_add_abs(&c->patches, over, eb_pos(&c->code));
             return;
         }
         case OP_MOD_I: {
             /* Python-style modulo: r = b % y; if r != 0 and sign(r) !=
              * sign(y), r += y. idiv gives the C remainder in rdx. */
-            ld_i64(&c->code, RAX, in->b);
-            ld_i64(&c->code, RCX, in->c);
+            ld_i64_l(c, RAX, in->b);
+            ld_i64_l(c, RCX, in->c);
             rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x85);
             modrm(&c->code, 3, RCX, RCX);           /* test rcx, rcx */
             eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x84);   /* jz rel32 */
@@ -1595,10 +2021,19 @@ static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
             rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x01);
             modrm(&c->code, 3, RCX, RDX);           /* add rdx, rcx */
             /* store: rdx already holds the result */
-            st_i64(&c->code, in->a, RDX);
+            st_i64_l(c, in->a, RDX);
+            /* v1.15.0: the fast path MUST skip the fallback - the step
+             * call re-executes this instruction as a C call, which
+             * clobbers every caller-saved register the allocator may
+             * still be caching values in (harmless pre-allocator where
+             * all state lived in memory, fatal with cached registers). */
+            eb_byte(&c->code, 0xE9);            /* jmp rel32 over fallback */
+            size_t over = eb_pos(&c->code);
+            eb_dword(&c->code, 0);
             size_t fallback_pos = eb_pos(&c->code);
             pl_add_abs(&c->patches, patch, fallback_pos);
             emit_fallback(c, pc);
+            pl_add_abs(&c->patches, over, eb_pos(&c->code));
             return;
         }
         case OP_ADD_F: emit_farith(c, 0x58, in); return;
@@ -1610,28 +2045,28 @@ static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
             emit_fallback(c, pc);
             return;
         case OP_NEG_F: {
-            ld_f64(&c->code, 0, in->b);
+            ld_f64_l(c, 0, in->b);
             eb_byte(&c->code, 0x66); eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x57);
             modrm(&c->code, 3, 1, 1);               /* xorpd xmm1, xmm1 */
             eb_byte(&c->code, 0xF2); eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x5C);
             modrm(&c->code, 3, 1, 0);               /* subsd xmm1, xmm0 -> -b */
-            st_f64(&c->code, in->a, 1);             /* store xmm1 (v1.8.0 stored xmm0) */
+            st_f64_l(c, in->a, 1);             /* store xmm1 (v1.8.0 stored xmm0) */
             return;
         }
         case OP_I2F: {
-            ld_i64(&c->code, RAX, in->b);
+            ld_i64_l(c, RAX, in->b);
             /* cvtsi2sd xmm0, rax: REX.W F2 0F 2A /r */
             eb_byte(&c->code, 0xF2); rex(&c->code, true, false, false, false);
             eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x2A); modrm(&c->code, 3, 0, RAX);
-            st_f64(&c->code, in->a, 0);
+            st_f64_l(c, in->a, 0);
             return;
         }
         case OP_F2I: {
-            ld_f64(&c->code, 0, in->b);
+            ld_f64_l(c, 0, in->b);
             /* cvttsd2si rax, xmm0: REX.W F2 0F 2C /r */
             eb_byte(&c->code, 0xF2); rex(&c->code, true, false, false, false);
             eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x2C); modrm(&c->code, 3, RAX, 0);
-            st_i64(&c->code, in->a, RAX);
+            st_i64_l(c, in->a, RAX);
             return;
         }
         case OP_EQ_I: emit_icmp(c, 0x4, in); return;  /* sete */
@@ -1647,28 +2082,36 @@ static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
         case OP_LE_F: emit_fcmp(c, true, 0x93, in); return;   /* setae on reversed = b <= c */
         case OP_GE_F: emit_fcmp(c, false, 0x93, in); return;  /* setae = b >= c */
         case OP_JMP: {
+            ra_flush_dirty(c);             /* the target block reads memory */
             emit_jmp_rel32(c, 0xE9, 0, (int32_t)in->imm);
             return;
         }
         case OP_JMPIF: {
-            ld_i64(&c->code, RAX, in->a);
+            ra_flush_dirty(c);             /* successors read the frame */
+            ld_i64_l(c, RAX, in->a);
             rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x85); modrm(&c->code, 3, RAX, RAX); /* test rax, rax */
             emit_jmp_rel32(c, 0x0F, 0x85, (int32_t)in->imm); /* jne rel32 */
             return;
         }
         case OP_JMPIFNOT: {
-            ld_i64(&c->code, RAX, in->a);
+            ra_flush_dirty(c);
+            ld_i64_l(c, RAX, in->a);
             rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x85); modrm(&c->code, 3, RAX, RAX);
             emit_jmp_rel32(c, 0x0F, 0x84, (int32_t)in->imm); /* je rel32 */
             return;
         }
         case OP_CALL_USER: {
             emit_call_user(c, in, pc);
+            ra_kill_caller(c);          /* unconditional call: clobbered */
             return;
         }
         case OP_RET: {
             if (in->k == IR_RET_NONE) { emit_ret_none(c); return; }
-            if (in->k == RK_I64) { ld_i64(&c->code, RAX, in->a); emit_ret_i64(c, RAX); return; }
+            if (in->k == RK_I64) {
+                s32 slot = c->ra ? c->ra->loc_i[in->a] : 0;
+                if (slot) { emit_ret_i64(c, gpr_pool[slot - 1]); return; }
+                ld_i64_l(c, RAX, in->a); emit_ret_i64(c, RAX); return;
+            }
             if (in->k == RK_F64) { emit_ret_f64(c, in->a); return; }
             /* OBJ return: retain through a helper, ABI returns the box. */
             emit_ret_obj(c, in->a);
@@ -1677,10 +2120,12 @@ static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
         /* v1.11.0: these ops run through the shared sxl_jit_op helper -
          * one C call with register-only arguments instead of the
          * per-op vm_step fallback (call + full interpreter switch). */
-        case OP_GET_LIST_I: emit_get_list(c, in, (uint32_t)VAL_INT, false); return;
-        case OP_GET_LIST_F: emit_get_list(c, in, (uint32_t)VAL_FLOAT, true); return;
+        case OP_GET_LIST_I: emit_get_list(c, in, (uint32_t)VAL_INT, false);
+            ra_drop_i(c, in->a); return;   /* fast path wrote ri[a] directly */
+        case OP_GET_LIST_F: emit_get_list(c, in, (uint32_t)VAL_FLOAT, true);
+            ra_drop_f(c, in->a); return;
         case OP_GET_LIST_O: emit_get_list_obj(c, in); return;
-        case OP_INDEX_DYN:  emit_op_helper(c, in); return;
+        case OP_INDEX_DYN:  emit_op_helper(c, in); ra_kill_caller(c); return;
         case OP_BIN_DYN:    emit_bin_dyn(c, in); return;
         case OP_SET_LIST_I: case OP_SET_LIST_F: case OP_SET_LIST_O:
         case OP_APPEND: case OP_LEN: case OP_BUILD_LIST:
@@ -1690,6 +2135,7 @@ static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
             return;
         default:
             emit_fallback(c, pc);
+            ra_kill_caller(c);          /* unconditional step: clobbered */
             return;
     }
 }
@@ -1733,6 +2179,65 @@ void sxl_jit_stats_reset(SxlJitCtx *ctx) { memset(&ctx->stats, 0, sizeof(ctx->st
 static bool jit_compile_core(JitCompiler *c) {
     IrFunc *fn = c->fn;
 
+    /* v1.15.0 Phase C1: allocator setup - per-vreg last-use pcs, join
+     * flags (jump targets with >1 predecessor), then linear-scan state.
+     * SXL_NO_REGALLOC=1 keeps the plain v1.14 frame-based codegen. */
+    bool ra_ok = strcmp(fn->name, "__top__") != 0;
+    if (ra_ok) {
+        for (s32 pc = 0; pc < fn->n_code && ra_ok; pc++) {
+            switch (fn->code[pc].op) {
+                case OP_GET_LIST_I: case OP_GET_LIST_F: case OP_GET_LIST_O:
+                case OP_SET_LIST_I: case OP_SET_LIST_F: case OP_SET_LIST_O:
+                case OP_INDEX_DYN: case OP_GET_STRCHAR: case OP_APPEND:
+                case OP_BIN_DYN:
+                    ra_ok = false; break;
+                default: break;
+            }
+        }
+    }
+    if (!getenv("SXL_NO_REGALLOC") && ra_ok &&
+        (fn->n_i64 > 0 || fn->n_f64 > 0)) {
+        RegAlloc *ra = malloc(sizeof(RegAlloc));
+        if (ra) {
+            ra_init(ra, fn);
+            c->ra = ra;
+            c->end_i = calloc((size_t)(fn->n_i64 ? fn->n_i64 : 1), sizeof(s32));
+            c->end_f = calloc((size_t)(fn->n_f64 ? fn->n_f64 : 1), sizeof(s32));
+            for (s32 pc = 0; pc < fn->n_code; pc++) {
+                IrInstr *in = &fn->code[pc];
+                bool d, ub, uc;
+                if (fn->n_i64 > 0) {
+                    ir_def_use(in, 0, &d, &ub, &uc);
+                    if ((in->op == OP_JMPIF || in->op == OP_JMPIFNOT) && in->a >= 0 && in->a < fn->n_i64)
+                        c->end_i[in->a] = pc;
+                    if (d && in->a >= 0 && in->a < fn->n_i64) c->end_i[in->a] = pc;
+                    if (ub && in->b >= 0 && in->b < fn->n_i64) c->end_i[in->b] = pc;
+                    if (uc && in->c >= 0 && in->c < fn->n_i64) c->end_i[in->c] = pc;
+                }
+                if (fn->n_f64 > 0) {
+                    ir_def_use(in, 1, &d, &ub, &uc);
+                    if (d && in->a >= 0 && in->a < fn->n_f64) c->end_f[in->a] = pc;
+                    if (ub && in->b >= 0 && in->b < fn->n_f64) c->end_f[in->b] = pc;
+                    if (uc && in->c >= 0 && in->c < fn->n_f64) c->end_f[in->c] = pc;
+                }
+            }
+            c->is_join = calloc((size_t)fn->n_code + 1, 1);
+            s32 *preds = calloc((size_t)fn->n_code + 1, sizeof(s32));
+            if (preds) {
+                for (s32 pc = 0; pc < fn->n_code; pc++) {
+                    IrInstr *in = &fn->code[pc];
+                    if (in->op == OP_JMP) { if (in->imm >= 0 && in->imm < fn->n_code) preds[in->imm]++; }
+                    else if (in->op == OP_JMPIF || in->op == OP_JMPIFNOT) {
+                        if (in->imm >= 0 && in->imm < fn->n_code) preds[in->imm]++;
+                        if (pc + 1 < fn->n_code) preds[pc + 1]++;
+                    } else if (in->op != OP_RET && pc + 1 < fn->n_code) preds[pc + 1]++;
+                }
+                for (s32 pc = 1; pc < fn->n_code; pc++) c->is_join[pc] = preds[pc] >= 2;
+                free(preds);
+            }
+        }
+    }
+
     emit_prologue(&c->code);
 
     for (s32 pc = 0; pc < fn->n_code; pc++) {
@@ -1774,6 +2279,12 @@ static bool jit_compile_core(JitCompiler *c) {
             c->code.buf[p->patch_pos + 3] = (disp >> 24) & 0xff;
         }
     }
+
+    /* v1.15.0: release the allocator state (per function) */
+    if (c->ra) { ra_free(c->ra); free(c->ra); c->ra = NULL; }
+    free(c->end_i); c->end_i = NULL;
+    free(c->end_f); c->end_f = NULL;
+    free(c->is_join); c->is_join = NULL;
 
     return true;
 }
