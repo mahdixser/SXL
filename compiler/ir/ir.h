@@ -47,6 +47,11 @@ typedef struct {
      * makes JIT and AOT emissions identical. */
     SxlLoc   *loc;
     bool     *ok;
+    /* v1.15.0 Phase C: the globals scope, stored by sxl_vm_call so the
+     * generated code loads it from the frame ([f+40]) at helper-call
+     * sites - RBX joins the allocatable register pool instead of being
+     * pinned to the globals pointer for the whole function. */
+    SxlScope *globals;
     /* v1.15.0 Phase B3: handler pcs of the active try blocks in THIS
      * activation (innermost last). Only the interpreter touches it -
      * functions containing try/except are interpret-only. */

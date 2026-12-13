@@ -1240,9 +1240,206 @@ static void emit_op_helper(JitCompiler *c, IrInstr *in) {
     pl_add_abs(&c->patches, patch, 0);
 }
 
+/* ====================================================================
+ * v1.15.0 Phase C1: linear-scan register allocation for the shared
+ * codegen core.
+ *
+ * The v1.14 emitter treated the VmFrame as the register file: every op
+ * loaded its operands into RAX/RCX (or XMM0/XMM1), computed, and stored
+ * the result back through [r13+idx*8] / [r14+idx*8]. Hot loops therefore
+ * paid ~3 memory accesses per instruction.
+ *
+ * The allocator below keeps I64 and F64 IR registers in CPU registers
+ * across their live ranges:
+ *
+ *   - Physical pools: GPR {RBX, RBP, R15, R14*} (callee-saved: survive
+ *     helper calls) + {RSI, RDI, R8, R9, R10, R11} (caller-saved: dead
+ *     at every call); XMM {xmm2..xmm11} (all caller-saved on SysV).
+ *     R12 stays the frame pointer, R13 the ri base, R14 the rf base
+ *     unless the function has no F64 registers, RBX is freed because the
+     * globals scope now travels in the frame ([f+40]).
+ *   - Liveness: backward dataflow over basic blocks (per file). Live-in
+ *     cached registers at join blocks are reloaded from memory, which
+ *     keeps the "cached register == frame slot" invariant sound across
+ *     every control-flow join; on single-predecessor blocks the
+ *     fall-through cache state carries over untouched.
+ *   - Sync discipline: every cache entry is either CLEAN (register ==
+ *     frame slot) or DIRTY (register newer). Dirty entries are stored
+ *     back before any op that reads the frame (helper calls, container
+ *     fast paths, jumps); after a helper call the destination register's
+ *     cache entry is invalidated because only it can change.
+ *
+ * Every op that participates keeps the exact VM semantics; the backend
+ * agreement matrix guards behaviour byte-for-byte.
+ * ==================================================================== */
+
+/* physical GPR pool indices into the pool table */
+#define GPR_POOL_MAX 10
+static const int gpr_pool[GPR_POOL_MAX] = {
+    RBX, RBP, R15,          /* callee-saved (always free: see frame.globals) */
+    RSI, RDI, R8, R9, R10, R11, /* caller-saved */
+    R14,                    /* callee-saved, used only when fn->n_f64 == 0 */
+};
+#define GPR_N_CALLEE 3          /* RBX, RBP, R15 (R14 appended conditionally) */
+#define GPR_N_CALLER 6          /* RSI..R11 live in slots 3..8 */
+
+#define XMM_POOL_MAX 10
+/* xmm0/xmm1 are compute scratch; xmm2..xmm11 are allocatable */
+static const int xmm_pool[XMM_POOL_MAX] = { 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+
+typedef struct {
+    s32 vreg;      /* IR register currently held, -1 when empty */
+    bool dirty;    /* register newer than the frame slot */
+} PhysReg;
+
+typedef struct {
+    /* vreg -> physical pool slot (+1; 0 = not cached) */
+    s32 *loc_i, *loc_f;
+    PhysReg gpr[GPR_POOL_MAX];
+    PhysReg xmm[XMM_POOL_MAX];
+    s32 n_gpr, n_xmm;
+    bool n_f64_zero;       /* R14 joinable to the pool */
+} RegAlloc;
+
+/* ---- liveness ----
+ * Backward AND per basic block over the I64 and F64 register files.
+ * Block boundaries: function entry, every jump target and every pc after
+ * a conditional branch. OBJ registers stay in the frame and are not
+ * tracked. */
+
+typedef struct {
+    s32 start, end;        /* pc range (inclusive) */
+} Interval;
+
+/* does instr `in` define/use I64 (file 0) / F64 (file 1) registers? */
+static void ir_def_use(IrInstr *in, int file, bool *def, bool *use_b, bool *use_c) {
+    *def = *use_b = *use_c = false;
+    if (file == 0) {   /* I64 */
+        switch (in->op) {
+            case OP_LDC_I: *def = true; break;
+            case OP_MOV: if (in->k == RK_I64) { *def = true; *use_b = true; } break;
+            case OP_ADD_I: case OP_SUB_I: case OP_MUL_I: case OP_AND_I:
+            case OP_OR_I: case OP_XOR_I: case OP_SHL_I: case OP_SHR_I:
+            case OP_DIV_I: case OP_FLOORDIV_I: case OP_MOD_I: case OP_POW_I:
+                *def = true; *use_b = *use_c = true; break;
+            case OP_NEG_I: case OP_BITNOT_I: *def = true; *use_b = true; break;
+            case OP_EQ_I: case OP_NE_I: case OP_LT_I: case OP_GT_I:
+            case OP_LE_I: case OP_GE_I:
+                *def = true; *use_b = *use_c = true; break;
+            case OP_I2F: *use_b = true; break;
+            case OP_F2I: *def = true; break;
+            case OP_UNBOX: if (in->k == RK_I64) { *def = true; } break;
+            case OP_BOX: if (in->k == RK_I64) { *use_b = true; } break;
+            case OP_BIN_DYN: break;   /* OBJ operands only */
+            case OP_GET_LIST_I: *def = true; *use_c = true; break;
+            case OP_SET_LIST_I: *use_b = *use_c = true; break;
+            case OP_GET_STRCHAR: *use_c = true; break;
+            case OP_SLICE: {
+                /* I64 window [c, c+popcount(imm)) is read */
+                int n = ((in->imm & 1) ? 1 : 0) + ((in->imm & 2) ? 1 : 0) + ((in->imm & 4) ? 1 : 0);
+                (void)n;   /* window regs are read via memory by the helper;
+                            * conservatively mark none - the helper loads
+                            * straight from the frame */
+                break; }
+            case OP_JMPIF: case OP_JMPIFNOT: *use_b = true; break;
+            case OP_RET: if (in->k == RK_I64) *use_b = true; break;
+            default: break;
+        }
+    } else {           /* F64 */
+        switch (in->op) {
+            case OP_LDC_F: *def = true; break;
+            case OP_MOV: if (in->k == RK_F64) { *def = true; *use_b = true; } break;
+            case OP_ADD_F: case OP_SUB_F: case OP_MUL_F: case OP_DIV_F:
+            case OP_FLOORDIV_F: case OP_MOD_F: case OP_POW_F:
+                *def = true; *use_b = *use_c = true; break;
+            case OP_NEG_F: *def = true; *use_b = true; break;
+            case OP_EQ_F: case OP_NE_F: case OP_LT_F: case OP_GT_F:
+            case OP_LE_F: case OP_GE_F:
+                *def = true; *use_b = *use_c = true; break;
+            case OP_I2F: *def = true; break;
+            case OP_F2I: *use_b = true; break;
+            case OP_UNBOX: if (in->k == RK_F64) *def = true; break;
+            case OP_BOX: if (in->k == RK_F64) *use_b = true; break;
+            case OP_GET_LIST_F: *def = true; *use_c = true; break;
+            case OP_SET_LIST_F: *use_c = true; break;
+            case OP_RET: if (in->k == RK_F64) *use_b = true; break;
+            default: break;
+        }
+    }
+}
+
+/* Compute live-in sets for `file` (0=I64, 1=F64) into live_in[pc] bitmap.
+ * Returns a malloc'd bitmap array of fn->n_code entries (each ceil(nregs/8)
+ * bytes) or NULL when the file is empty. */
+static u8 *compute_live_in(IrFunc *fn, int file) {
+    s32 n = file == 0 ? fn->n_i64 : fn->n_f64;
+    if (n <= 0) return NULL;
+    size_t row = (size_t)((n + 7) / 8);
+    u8 *live = calloc((size_t)fn->n_code, row);   /* live-in per pc */
+    u8 *cur   = calloc(row, 1);
+    u8 *next  = calloc(row, 1);
+    /* iterate to fixpoint (backward); the IR is small */
+    for (int iter = 0; iter < fn->n_code + 2; iter++) {
+        bool changed = false;
+        for (s32 pc = fn->n_code - 1; pc >= 0; pc--) {
+            memset(next, 0, row);
+            IrInstr *in = &fn->code[pc];
+            bool def, ub, uc;
+            ir_def_use(in, file, &def, &ub, &uc);
+            /* successors */
+            s32 succ[2]; int nsucc = 0;
+            if (in->op == OP_JMP) { succ[nsucc++] = (s32)in->imm; }
+            else if (in->op == OP_JMPIF || in->op == OP_JMPIFNOT) {
+                succ[nsucc++] = (s32)in->imm; succ[nsucc++] = pc + 1;
+            } else if (in->op == OP_RET) {
+                nsucc = 0;
+            } else if (pc + 1 < fn->n_code) {
+                succ[nsucc++] = pc + 1;
+            }
+            for (int s = 0; s < nsucc; s++) {
+                s32 t = succ[s];
+                if (t < 0 || t >= fn->n_code) continue;
+                for (size_t k = 0; k < row; k++) next[k] |= live[t * row + k];
+            }
+            /* kill def, add uses */
+            if (def && in->a >= 0 && in->a < n) {
+                size_t byte = (size_t)in->a / 8; u8 bit = (u8)(1u << (in->a % 8));
+                next[byte] &= (u8)~bit;
+            }
+            if (ub && in->b >= 0 && in->b < n) next[(size_t)in->b / 8] |= (u8)(1u << (in->b % 8));
+            if (uc && in->c >= 0 && in->c < n) next[(size_t)in->c / 8] |= (u8)(1u << (in->c % 8));
+            if (memcmp(&live[pc * row], next, row) != 0) {
+                memcpy(&live[pc * row], next, row);
+                changed = true;
+            }
+        }
+        if (!changed) break;
+        (void)cur;
+    }
+    free(cur); free(next);
+    return live;
+}
+
+/* ---- allocator ---- */
+
+static void ra_init(RegAlloc *ra, IrFunc *fn) {
+    memset(ra, 0, sizeof(*ra));
+    ra->n_gpr = GPR_N_CALLEE + GPR_N_CALLER + (fn->n_f64 == 0 ? 1 : 0);
+    ra->n_xmm = fn->n_f64 > 0 ? XMM_POOL_MAX : 0;
+    ra->n_f64_zero = fn->n_f64 == 0;
+    ra->loc_i = calloc((size_t)(fn->n_i64 > 0 ? fn->n_i64 : 1), sizeof(s32));
+    ra->loc_f = calloc((size_t)(fn->n_f64 > 0 ? fn->n_f64 : 1), sizeof(s32));
+    for (s32 i = 0; i < fn->n_i64; i++) ra->loc_i[i] = 0;
+    for (s32 i = 0; i < fn->n_f64; i++) ra->loc_f[i] = 0;
+    for (s32 i = 0; i < ra->n_gpr; i++) { ra->gpr[i].vreg = -1; ra->gpr[i].dirty = false; }
+    for (s32 i = 0; i < ra->n_xmm; i++) { ra->xmm[i].vreg = -1; ra->xmm[i].dirty = false; }
+}
+static void ra_free(RegAlloc *ra) { free(ra->loc_i); free(ra->loc_f); }
+
 /* ---- the main compile loop ---- */
 
 static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
+
     pom_add(&c->pc_off, pc, eb_pos(&c->code));
     switch (in->op) {
         case OP_LDC_I: {

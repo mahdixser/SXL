@@ -728,6 +728,7 @@ SxlValue sxl_vm_call(IrFunc *fn, SxlValue *args, int n_args,
     VmFrame f;
     f.loc = &loc;
     f.ok  = ok;
+    f.globals = globals;   /* v1.15.0 Phase C: call sites load it from here */
     f.ri = (s64 *)base;
     f.rf = (f64 *)(base + (size_t)(fn->n_i64 ? fn->n_i64 : 1) * sizeof(s64));
     f.ro = (SxlValue *)(base + (size_t)(fn->n_i64 ? fn->n_i64 : 1) * sizeof(s64)
