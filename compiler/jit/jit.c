@@ -2195,7 +2195,16 @@ static bool jit_compile_core(JitCompiler *c) {
      * and the step-based ops kill after the unconditional helper call;
      * typed fastpath writes drop the dst cache. Only __top__ stays
      * frame-based. */
-    bool ra_ok = strcmp(fn->name, "__top__") != 0;
+    /* v1.18.0-wip: the last gate exclusion is gone - __top__ runs on the
+     * allocator too. Correctness rests on the same invariant that covers
+     * every other function: ops without a hand-written fastpath take
+     * emit_fallback, which syncs every dirty cache to the frame BEFORE
+     * the VM step touches memory, and unknown-op destinations are never
+     * assigned a cache slot (so a step can't leave a stale cached copy
+     * behind). Closure capture (OP_MAKE_FUNC), imports and class setup
+     * all read the frame through that synced path. Byte-identity with the
+     * evaluator is the matrix's job to prove, per release. */
+    bool ra_ok = true;
     if (!getenv("SXL_NO_REGALLOC") && ra_ok &&
         (fn->n_i64 > 0 || fn->n_f64 > 0)) {
         RegAlloc *ra = malloc(sizeof(RegAlloc));
