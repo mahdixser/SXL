@@ -23,6 +23,10 @@ void sxl_vm_registry_reset(void);
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
 #include <sys/stat.h>
 #ifdef _WIN32
 #include <direct.h>
@@ -58,7 +62,8 @@ static void print_help(void) {
 "    SXL <file.sx>                  Run a program directly\n\n"
 "COMMANDS:\n"
 "    run <file>                     Run an SX Lang program (default)\n"
-"    build <file> [--release]       Build a native executable (roadmap)\n"
+"    build <file> [--release]       Build a native executable\n"
+"                                   [--no-cache] skips the AOT build cache\n"
 "    check <file>                   Parse and type-check without running\n"
 "    format <file>                  Format source code (basic)\n"
 "    init [name]                    Create a new SXL project\n"
@@ -352,6 +357,45 @@ static void make_temp_c_path(char *out, size_t out_sz) {
 #endif
 }
 
+/* ---- v1.17.0 D1: AOT binary cache ----
+ * `sxl build` reuses the previous capsule (template + compiled payload)
+ * when the source AND the toolchain bytes are unchanged. The key is a
+ * 64-bit FNV-1a over (compiler version string, sxlrt template bytes,
+ * source bytes); the cache stores the exact output capsule under
+ * $SXL_CACHE_DIR or ~/.cache/sxl/aot/<key>.sxlbin. A 64-bit key means a
+ * collision needs ~2^32 distinct builds to matter - acceptable for a
+ * per-user cache; SXL_CACHE_DIR or --no-cache escapes it entirely. */
+static uint64_t fnv1a64_update(uint64_t h, const unsigned char *p, size_t n) {
+    for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ULL; }
+    return h;
+}
+static uint64_t fnv1a64_str(uint64_t h, const char *s) {
+    return fnv1a64_update(h, (const unsigned char *)s, strlen(s));
+}
+static void cache_dir(char *dst, size_t cap) {
+    const char *cd = getenv("SXL_CACHE_DIR");
+    if (cd && *cd) { snprintf(dst, cap, "%s", cd); return; }
+    const char *home = getenv("HOME");
+    if (home && *home) snprintf(dst, cap, "%s/.cache/sxl/aot", home);
+    else snprintf(dst, cap, ".sxl-cache/aot");
+}
+static void cache_mkdir(const char *dir) {
+    /* best effort: create each path level, ignore EEXIST */
+    char tmp[1100]; snprintf(tmp, sizeof(tmp), "%s", dir);
+    for (char *p = tmp + (tmp[0] == '/' ? 1 : 0); *p; p++) {
+        if (*p == '/') { *p = 0; mkdir(tmp, 0755); *p = '/'; }
+    }
+    mkdir(tmp, 0755);
+}
+static int read_whole(const char *path, unsigned char **out, long *out_len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    unsigned char *buf = malloc(n > 0 ? (size_t)n : 1);
+    if (!buf || fread(buf, 1, (size_t)n, f) != (size_t)n) { fclose(f); free(buf); return -1; }
+    fclose(f); *out = buf; *out_len = n; return 0;
+}
+
 static int cmd_build(int argc, char **argv) {
     /* v1.12.0 Phase A: the native AOT compiler. Pipeline: parse -> IR ->
      * full optimizer -> SHARED code generator in object-file mode ->
@@ -362,9 +406,11 @@ static int cmd_build(int argc, char **argv) {
     const char *file = NULL;
     const char *out_name = NULL;
     bool verbose = false;
+    bool use_cache = true;
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) { out_name = argv[++i]; continue; }
         if (strcmp(argv[i], "--verbose") == 0) { verbose = true; sxl_ir_stats = 1; continue; }
+        if (strcmp(argv[i], "--no-cache") == 0) { use_cache = false; continue; }
         if (argv[i][0] != '-' && !file) file = argv[i];
     }
     if (!file) { fprintf(stderr, "SXL build: no input file\n"); return SXL_EXIT_USAGE; }
@@ -372,6 +418,55 @@ static int cmd_build(int argc, char **argv) {
     size_t len;
     char *src = read_file(file, &len);
     if (!src) { fprintf(stderr, "SXL: cannot open '%s'\n", file); return SXL_EXIT_NOTFOUND; }
+
+    /* The template is part of the output capsule and of the cache key, so
+     * read it up front (the later assembly step reuses these bytes). */
+    char tpl_path[1024] = {0};
+    {
+        const char *env_tpl = getenv("SXL_TEMPLATE");
+        if (env_tpl && *env_tpl) {
+            snprintf(tpl_path, sizeof(tpl_path), "%s", env_tpl);
+        } else {
+            char argv0[1024];
+            ssize_t rn = readlink("/proc/self/exe", argv0, sizeof(argv0) - 1);
+            if (rn <= 0) { fprintf(stderr, "SXL build: cannot locate the sxlrt template\n"); free(src); return SXL_EXIT_COMPILE; }
+            argv0[rn] = 0;
+            char *slash = strrchr(argv0, '/');
+            snprintf(tpl_path, sizeof(tpl_path), "%.*s/sxlrt", (int)(slash ? slash - argv0 : (ssize_t)rn), slash ? argv0 : ".");
+        }
+    }
+    unsigned char *tpl_buf = NULL; long tpl_len = 0;
+    if (read_whole(tpl_path, &tpl_buf, &tpl_len) != 0) {
+        fprintf(stderr, "SXL build: template executable '%s' not found (build it with 'make sxlrt')\n", tpl_path);
+        free(src);
+        return SXL_EXIT_COMPILE;
+    }
+
+    /* v1.17.0 D1: cache lookup before any compiling. */
+    uint64_t bkey = 1469598103934665603ULL;
+    bkey = fnv1a64_str(bkey, "sxl-aot-cache/" SXL_VERSION_STRING);
+    bkey = fnv1a64_update(bkey, tpl_buf, (size_t)tpl_len);
+    bkey = fnv1a64_update(bkey, (const unsigned char *)src, len);
+    char cdir[1024], cpath[1200], ctmp[1300];
+    cache_dir(cdir, sizeof(cdir));
+    snprintf(cpath, sizeof(cpath), "%s/%016llx.sxlbin", cdir, (unsigned long long)bkey);
+    snprintf(ctmp, sizeof(ctmp), "%s/%016llx.sxlbin.tmp", cdir, (unsigned long long)bkey);
+    const char *out = out_name ? out_name : "a.sxlout";
+    if (use_cache) {
+        unsigned char *cbuf = NULL; long clen = 0;
+        if (read_whole(cpath, &cbuf, &clen) == 0 && clen > (long)(tpl_len + 64)) {
+            FILE *of = fopen(out, "wb");
+            if (of) {
+                fwrite(cbuf, 1, (size_t)clen, of);
+                fclose(of);
+                chmod(out, 0755);
+                printf("[aot] %s: cache hit (key %016llx, %ld bytes)\n", out, (unsigned long long)bkey, clen);
+                free(cbuf); free(tpl_buf); free(src);
+                return SXL_EXIT_OK;
+            }
+        }
+        free(cbuf);
+    }
 
     if (verbose) fprintf(stderr, "[sxl] lexing %s\n", file);
     SxlLexResult lr = sxl_lex(src, file);
@@ -431,40 +526,8 @@ static int cmd_build(int argc, char **argv) {
         return SXL_EXIT_COMPILE;
     }
 
-    /* Find the template executable (the runtime this payload is appended
-     * to - prebuilt toolchain code, statically containing the SXL runtime:
-     * evaluator, VM, JIT helpers, arena). Never generated per program. */
-    char tpl_path[1024] = {0};
-    const char *env_tpl = getenv("SXL_TEMPLATE");
-    if (env_tpl && *env_tpl) {
-        snprintf(tpl_path, sizeof(tpl_path), "%s", env_tpl);
-    } else {
-        char argv0[1024];
-        ssize_t n = readlink("/proc/self/exe", argv0, sizeof(argv0) - 1);
-        if (n <= 0) { fprintf(stderr, "SXL build: cannot locate the sxlrt template\n"); return SXL_EXIT_COMPILE; }
-        argv0[n] = 0;
-        char *slash = strrchr(argv0, '/');
-        snprintf(tpl_path, sizeof(tpl_path), "%.*s/sxlrt", (int)(slash ? slash - argv0 : (ssize_t)n), slash ? argv0 : ".");
-    }
-    FILE *tpl = fopen(tpl_path, "rb");
-    if (!tpl) {
-        fprintf(stderr, "SXL build: template executable '%s' not found (build it with 'make sxlrt')\n", tpl_path);
-        free(obj.code); free(obj.image); free(obj.relocs);
-        sxl_parse_free(&pr); sxl_lex_free(&lr); free(src);
-        return SXL_EXIT_COMPILE;
-    }
-    fseek(tpl, 0, SEEK_END);
-    long tpl_len = ftell(tpl);
-    fseek(tpl, 0, SEEK_SET);
-    unsigned char *tpl_buf = malloc((size_t)tpl_len);
-    if (!tpl_buf || fread(tpl_buf, 1, (size_t)tpl_len, tpl) != (size_t)tpl_len) {
-        fprintf(stderr, "SXL build: cannot read template '%s'\n", tpl_path);
-        fclose(tpl); free(tpl_buf);
-        free(obj.code); free(obj.image); free(obj.relocs);
-        sxl_parse_free(&pr); sxl_lex_free(&lr); free(src);
-        return SXL_EXIT_COMPILE;
-    }
-    fclose(tpl);
+    /* The template bytes were read up front (they are part of the cache
+     * key); tpl_buf/tpl_len are live here. */
 
     /* Assemble the capsule: template + [payload hdr | code | image] + trailer. */
     size_t payload_len = sizeof(SxlAotPayloadHdr) + obj.code_len + obj.image_len;
@@ -480,12 +543,23 @@ static int cmd_build(int argc, char **argv) {
     SxlAotTrailer tr = { SXL_AOT_TRAILER_MAGIC, (uint32_t)tpl_len, (uint32_t)payload_len, 0 };
     memcpy(w, &tr, sizeof(tr));
 
-    const char *out = out_name ? out_name : "a.sxlout";
     FILE *of = fopen(out, "wb");
     if (!of) { fprintf(stderr, "SXL build: cannot write '%s'\n", out); return SXL_EXIT_COMPILE; }
     fwrite(out_buf, 1, out_len, of);
     fclose(of);
     chmod(out, 0755);
+
+    /* v1.17.0 D1: store the fresh capsule in the cache (tmp + rename). */
+    if (use_cache) {
+        cache_mkdir(cdir);
+        FILE *cf = fopen(ctmp, "wb");
+        if (cf) {
+            fwrite(out_buf, 1, out_len, cf);
+            fclose(cf);
+            rename(ctmp, cpath);
+        }
+        printf("[aot] cached: %s (key %016llx)\n", cpath, (unsigned long long)bkey);
+    }
 
     printf("[aot] %s: %d functions, %zu code bytes, %zu relocs, entry=%s\n",
            out, g_ir_registry_n, obj.code_len, obj.n_relocs,
