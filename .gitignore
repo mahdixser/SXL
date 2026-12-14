@@ -22,5 +22,5 @@ Thumbs.db
 
 # Project scaffolding
 sxl_project/
-core
+/core
 benchmarks/bin/
