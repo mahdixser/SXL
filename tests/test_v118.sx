@@ -34,3 +34,17 @@ doomed: i64 = 42
 doomed = doomed * 2
 print(doomed)         # 84
 del doomed
+
+# --- part 4: unannotated names infer per assignment (v1.18.0) ---
+# The same pin path functions take: no annotation -> infer_expr on the
+# value, merge_kind reconciles disagreeing assignments. With no observers
+# these run on registers too; the mirrors that used to fire per iteration
+# are skipped exactly as for annotated names.
+u_state = 88172645463325252
+u_total = 0
+u_n = 200000
+for u_i in range(0, u_n):
+    u_state = (u_state * 6364136223846793005 + 1442695040888963407) & 9223372036854775807
+    u_total = u_total + ((u_state >> 33) & 127)
+print(u_total)        # 12670590
+print(u_state)        # 5166470591112417412

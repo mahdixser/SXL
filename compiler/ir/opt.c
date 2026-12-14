@@ -217,8 +217,17 @@ static void ir_uses(IrFunc *fn, IrInstr *in, s32 use[SXL_IR_MAX_USE]) {
             use[1] = gid_o(fn, in->c);
             break;
         case OP_GET_ATTR:
-            /* receiver in a (b = name index) */
-            use[0] = gid_o(fn, in->a);
+            /* v1.18.0 fix: the receiver lives in b (emit: a=destination,
+             * b=receiver, c=name index - ir.h documents the same), but
+             * this case read a, the DESTINATION register. The MOV/BOX
+             * feeding a receiver held in a named slot therefore looked
+             * dead and DCE deleted it: every attribute read on an object
+             * local (result.sha256) then saw an uninitialized register
+             * and raised "Object has no attribute". Found while bringing
+             * up unannotated top-level typing - examples/stdlib.sx was
+             * the first shape where a receiver sat in a slot with nothing
+             * else marking it used. */
+            use[0] = gid_o(fn, in->b);
             break;
         case OP_SLICE: {
             /* obj in b (OBJ); I64 bound window at [c, c+popcount(imm)) */

@@ -90,9 +90,10 @@ typedef struct {
      * through the global scope (and may write them under `global`),
      * dir()/globals()-style calls list bindings - and every del'd name
      * must stay global (del unbinds a globals-scope binding; a pinned
-     * register cannot be unbound). Only when none of those apply does an
-     * annotated scalar assignment at top level pin a typed slot exactly
-     * like a function local. */
+     * register cannot be unbound). Only when none of those apply does a
+     * scalar assignment at top level pin a slot exactly like a function
+     * local - annotated kinds are trusted, otherwise the value's kind is
+     * inferred per assignment and merge_kind reconciles conflicts. */
     bool top_has_defs, top_has_dir;
     char **top_del; s32 n_top_del, cap_top_del;
     /* v1.14.0: names declared `global x` in this function - reads AND
@@ -1079,20 +1080,27 @@ static void collect_stmt(Builder *b, AstNode *s) {
             collect_expr(b, s->u.assign.target);
             if (b->is_top) {
                 /* v1.18.0: with no def/lambda, no dir()-style introspection
-                 * and no del of the name, an annotated scalar assignment
-                 * pins a typed slot through the same pin_local/merge_kind
-                 * path functions take - reads and writes then run on
-                 * registers instead of the global scope, with unchanged
-                 * visible semantics (the byte-identity matrix proves this
-                 * per release). Anything shared keeps the v1.13.0 globals
-                 * routing. */
+                 * and no del of the name, a scalar assignment pins a slot
+                 * through the same pin_local/merge_kind path functions take
+                 * (annotation when present, else infer_expr on the value) -
+                 * reads and writes then run on registers instead of the
+                 * global scope, with unchanged visible semantics (the
+                 * byte-identity matrix proves this per release). Anything
+                 * shared keeps the v1.13.0 globals routing. */
                 if (!b->top_has_defs && !b->top_has_dir &&
                     s->u.assign.target->kind == AST_NAME &&
-                    s->u.assign.annotation && s->u.assign.value &&
+                    s->u.assign.value &&
                     !gdecl_has(b, s->u.assign.target->u.name.name) &&
                     !top_del_has(b, s->u.assign.target->u.name.name)) {
+                    /* annotated or not - the function path takes the
+                     * annotation when present, otherwise infers from the
+                     * value; pin_local's merge_kind reconciles disagreeing
+                     * assignments toward OBJ exactly as in a body. */
                     IrRegKind k; s8 el = -1;
-                    k = annot_to_kind(b, s->u.assign.annotation, &el);
+                    if (s->u.assign.annotation)
+                        k = annot_to_kind(b, s->u.assign.annotation, &el);
+                    else
+                        k = infer_expr(b, s->u.assign.value, &el);
                     pin_local(b, s->u.assign.target->u.name.name, k, el);
                 }
                 break;
