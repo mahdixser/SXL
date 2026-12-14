@@ -84,6 +84,17 @@ typedef struct {
      * reading the deleted name must keep the AOT compiler from emitting a
      * stale-value read the evaluator would have turned into NameError. */
     AstBlock *prog_root;
+    /* v1.18.0: module-scope typed locals (top_scan_stmts fills these for
+     * __top__). has_defs/has_dir mean something OTHER than the top-level
+     * statements can observe module names - a def or lambda reads them
+     * through the global scope (and may write them under `global`),
+     * dir()/globals()-style calls list bindings - and every del'd name
+     * must stay global (del unbinds a globals-scope binding; a pinned
+     * register cannot be unbound). Only when none of those apply does an
+     * annotated scalar assignment at top level pin a typed slot exactly
+     * like a function local. */
+    bool top_has_defs, top_has_dir;
+    char **top_del; s32 n_top_del, cap_top_del;
     /* v1.14.0: names declared `global x` in this function - reads AND
      * writes route to the module globals scope exactly like the
      * evaluator's env_get/env_set global route. */
@@ -277,6 +288,164 @@ static void pin_local(Builder *b, const char *name, IrRegKind k, s8 elem) {
     else if (s->elem >= 0 && s->elem != elem) s->elem = -1;
     else if (s->elem < 0) s->elem = elem;
 }
+/* ---- v1.18.0: module-scope observer scan ----
+ * __top__ only: find out whether module names have observers beyond the
+ * top-level statements themselves. A module-level def or lambda reads
+ * module names through the global scope (and can write them under a
+ * `global` declaration), dir()/globals()-style calls list bindings, and
+ * `del` unbinds in the global scope. Any of those keep top-level names
+ * on the v1.13.0 globals routing; otherwise an annotated scalar
+ * assignment can pin a typed slot and run on registers. The scan walks
+ * top-level statements including control flow and class bodies, but
+ * never enters a def/lambda body - its PRESENCE already disables the
+ * pinning, and with it everything else here stops mattering. */
+static bool top_del_has(Builder *b, const char *name) {
+    for (s32 i = 0; i < b->n_top_del; i++)
+        if (strcmp(b->top_del[i], name) == 0) return true;
+    return false;
+}
+
+static void top_scan_stmts(Builder *b, AstBlock *blk);
+
+static void top_scan_expr(Builder *b, AstNode *e) {
+    if (!e) return;
+    switch (e->kind) {
+        case AST_LAMBDA: b->top_has_defs = true; break;
+        case AST_CALL: {
+            AstNode *cal = e->u.call.callee;
+            if (cal && cal->kind == AST_NAME) {
+                const char *nm = cal->u.name.name;
+                if (strcmp(nm, "dir") == 0 || strcmp(nm, "globals") == 0 ||
+                    strcmp(nm, "vars") == 0 || strcmp(nm, "locals") == 0)
+                    b->top_has_dir = true;
+            }
+            top_scan_expr(b, e->u.call.callee);
+            for (size_t i = 0; i < e->u.call.arg_count; i++)
+                top_scan_expr(b, e->u.call.args[i]);
+            break; }
+        case AST_ASSIGN:
+            top_scan_expr(b, e->u.assign.target);
+            top_scan_expr(b, e->u.assign.value);
+            break;
+        case AST_AUGASSIGN:
+            top_scan_expr(b, e->u.augassign.target);
+            top_scan_expr(b, e->u.augassign.value);
+            break;
+        case AST_BINOP:
+            top_scan_expr(b, e->u.binop.lhs);
+            top_scan_expr(b, e->u.binop.rhs);
+            break;
+        case AST_LOGICAL:
+            top_scan_expr(b, e->u.logical.lhs);
+            top_scan_expr(b, e->u.logical.rhs);
+            break;
+        case AST_COMPARE:
+            top_scan_expr(b, e->u.compare.lhs);
+            top_scan_expr(b, e->u.compare.rhs);
+            break;
+        case AST_UNARY: top_scan_expr(b, e->u.unary.operand); break;
+        case AST_TERNARY:
+            top_scan_expr(b, e->u.ternary.cond);
+            top_scan_expr(b, e->u.ternary.then_branch);
+            top_scan_expr(b, e->u.ternary.else_branch);
+            break;
+        case AST_INDEX:
+            top_scan_expr(b, e->u.index.obj);
+            if (e->u.index.index) top_scan_expr(b, e->u.index.index);
+            if (e->u.index.is_slice) {
+                if (e->u.index.slice_start) top_scan_expr(b, e->u.index.slice_start);
+                if (e->u.index.slice_stop) top_scan_expr(b, e->u.index.slice_stop);
+                if (e->u.index.slice_step) top_scan_expr(b, e->u.index.slice_step);
+            }
+            break;
+        case AST_ATTR: top_scan_expr(b, e->u.attr.obj); break;
+        case AST_LIST: case AST_TUPLE: case AST_SET: case AST_FSTRING:
+            for (size_t i = 0; i < e->u.list.count; i++)
+                top_scan_expr(b, e->u.list.items[i]);
+            break;
+        case AST_DICT:
+            for (size_t i = 0; i < e->u.dict.key_count; i++) {
+                top_scan_expr(b, e->u.dict.keys[i]);
+                top_scan_expr(b, e->u.dict.vals[i]);
+            }
+            break;
+        case AST_LISTCOMP: case AST_SETCOMP:
+            top_scan_expr(b, e->u.listcomp.target);
+            top_scan_expr(b, e->u.listcomp.iter);
+            if (e->u.listcomp.cond) top_scan_expr(b, e->u.listcomp.cond);
+            top_scan_expr(b, e->u.listcomp.expr);
+            break;
+        case AST_MOVE: top_scan_expr(b, e->u.move_expr.expr); break;
+        default: break;
+    }
+}
+
+static void top_scan_stmts(Builder *b, AstBlock *blk) {
+    if (!blk) return;
+    for (size_t i = 0; i < blk->count; i++) {
+        AstNode *s = blk->items[i];
+        if (!s) continue;
+        switch (s->kind) {
+            case AST_FUNC: b->top_has_defs = true; break;
+            case AST_DELETE:
+                for (size_t di = 0; di < s->u.names_list.name_count; di++) {
+                    const char *nm = s->u.names_list.names[di];
+                    if (top_del_has(b, nm)) continue;
+                    if (b->n_top_del >= b->cap_top_del) {
+                        b->cap_top_del = b->cap_top_del ? b->cap_top_del * 2 : 8;
+                        b->top_del = realloc(b->top_del, (size_t)b->cap_top_del * sizeof(char *));
+                    }
+                    b->top_del[b->n_top_del++] = strdup(nm);
+                }
+                break;
+            case AST_EXPR_STMT:
+                for (size_t k = 0; k < s->u.block.body->count; k++)
+                    top_scan_expr(b, s->u.block.body->items[k]);
+                break;
+            case AST_ASSIGN:
+                top_scan_expr(b, s->u.assign.target);
+                top_scan_expr(b, s->u.assign.value);
+                break;
+            case AST_AUGASSIGN:
+                top_scan_expr(b, s->u.augassign.target);
+                top_scan_expr(b, s->u.augassign.value);
+                break;
+            case AST_FOR:
+                top_scan_expr(b, s->u.for_stmt.iterable);
+                top_scan_stmts(b, s->u.for_stmt.body);
+                top_scan_stmts(b, s->u.for_stmt.else_branch);
+                break;
+            case AST_WHILE:
+                top_scan_expr(b, s->u.while_stmt.cond);
+                top_scan_stmts(b, s->u.while_stmt.body);
+                top_scan_stmts(b, s->u.while_stmt.else_branch);
+                break;
+            case AST_IF:
+                for (size_t c = 0; c < s->u.if_stmt.clause_count; c++) {
+                    top_scan_expr(b, s->u.if_stmt.clauses[c]->u.ternary.cond);
+                    top_scan_stmts(b, (AstBlock *)s->u.if_stmt.clauses[c]->u.ternary.then_branch);
+                }
+                top_scan_stmts(b, s->u.if_stmt.else_branch);
+                break;
+            case AST_RETURN: top_scan_expr(b, s->u.ret.value); break;
+            case AST_RAISE: top_scan_expr(b, s->u.raise.exc); break;
+            case AST_TRY:
+                top_scan_stmts(b, (AstBlock *)s->u.try_stmt.try_body);
+                for (size_t hi = 0; hi < s->u.try_stmt.handler_count; hi++)
+                    top_scan_stmts(b, (AstBlock *)s->u.try_stmt.handlers[hi]->u.kwarg.value);
+                top_scan_stmts(b, s->u.try_stmt.else_branch);
+                top_scan_stmts(b, s->u.try_stmt.finally_branch);
+                break;
+            case AST_CLASS:
+                for (size_t bi = 0; bi < s->u.class_def.base_count; bi++)
+                    top_scan_expr(b, s->u.class_def.bases[bi]);
+                top_scan_stmts(b, s->u.class_def.body);
+                break;
+            default: break;
+        }
+    }
+}
+
 /* ---- v1.14.0 closures: capture analysis ---- */
 
 /* v1.14.0: lambdas lower like nested defs - synthesize an AST_FUNC node
@@ -759,6 +928,20 @@ static void closure_capture_scan(AstNode *fn, NameSet *enclosing, NameSet *out) 
  * fast local slot AND mirrors every write into the global binding. */
 static void top_global_mirror(Builder *b, const char *name, s32 val_reg, int line) {
     if (!b->is_top) return;
+    /* v1.18.0: the mirror exists so functions and other observers see
+     * top-level bindings in the globals scope (the evaluator runs module
+     * statements with locals == globals). With no def or lambda anywhere
+     * in the program, no dir()-style introspection and no del of THIS
+     * name, nothing can ever read the binding - and when the name is
+     * pinned to a register slot, every read resolves to the slot anyway.
+     * A mirror per loop iteration (box + global hash store) is pure dead
+     * weight there: three of them per iteration cost ~70ns on a typed
+     * top-level loop. Unpinned names keep the mirror - it IS their global
+     * binding; names under observer conditions keep theirs too (a def may
+     * read them, del needs the binding, dir() lists it). Byte-identity
+     * stays the matrix's job. */
+    if (slot_of(b, name) && !b->top_has_defs && !b->top_has_dir &&
+        !top_del_has(b, name)) return;
     s32 ni = intern_name(b, name);
     emit(b, OP_SET_GLOBAL, RK_OBJ, val_reg, ni, 0, 0, 0, line);
 }
@@ -894,7 +1077,26 @@ static void collect_stmt(Builder *b, AstNode *s) {
         case AST_ASSIGN: {
             collect_expr(b, s->u.assign.value);
             collect_expr(b, s->u.assign.target);
-            if (b->is_top) break;   /* top-level names are globals, not slots */
+            if (b->is_top) {
+                /* v1.18.0: with no def/lambda, no dir()-style introspection
+                 * and no del of the name, an annotated scalar assignment
+                 * pins a typed slot through the same pin_local/merge_kind
+                 * path functions take - reads and writes then run on
+                 * registers instead of the global scope, with unchanged
+                 * visible semantics (the byte-identity matrix proves this
+                 * per release). Anything shared keeps the v1.13.0 globals
+                 * routing. */
+                if (!b->top_has_defs && !b->top_has_dir &&
+                    s->u.assign.target->kind == AST_NAME &&
+                    s->u.assign.annotation && s->u.assign.value &&
+                    !gdecl_has(b, s->u.assign.target->u.name.name) &&
+                    !top_del_has(b, s->u.assign.target->u.name.name)) {
+                    IrRegKind k; s8 el = -1;
+                    k = annot_to_kind(b, s->u.assign.annotation, &el);
+                    pin_local(b, s->u.assign.target->u.name.name, k, el);
+                }
+                break;
+            }
             /* v1.15.0 Phase B3: unpack targets bind each leaf name */
             if (s->u.assign.target->kind == AST_LIST || s->u.assign.target->kind == AST_TUPLE) {
                 collect_unpack_targets(b, s->u.assign.target);
@@ -2883,6 +3085,17 @@ IrFunc *sxl_ir_build_top(AstBlock *prog) {
     b.fn->n_params = 0;
     b.fn->param_kinds = calloc(1, sizeof(IrRegKind));
     sxl_type_arena_init(&b.types); b.have_types = true;
+
+    /* v1.18.0: who can observe module names besides this top-level code?
+     * defs/lambdas, dir()-style introspection, del - see top_scan_stmts.
+     * The scan runs on the WHOLE program (`prog`), NOT the filtered block:
+     * filtered drops module-level defs, and their mere presence is exactly
+     * what must keep top-level names on the globals routing (a def reads
+     * them through the global scope). Caught by a manual edge test where a
+     * def read an annotated top-level scalar - the AOT binary printed
+     * "Undefined variable" while the evaluator and JIT agreed. */
+    b.top_has_defs = b.top_has_dir = false;
+    top_scan_stmts(&b, prog);
 
     collect_block(&b, &filtered);
     if (!b.failed) {

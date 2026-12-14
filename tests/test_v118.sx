@@ -1,0 +1,36 @@
+# v1.18.0 regression test: module-scope typed locals (pure script).
+#
+# v1.13.0 routed EVERY top-level binding through the globals scope (the
+# evaluator runs module statements with locals == globals), and the
+# v1.14.0 range fastloop mirrored its loop target into globals on every
+# iteration (box + global hash store, three mirrors per iteration:
+# ~70ns/iter on a typed 2M loop - 0.145s vs 0.007s after the fix).
+# v1.18.0 pins annotated scalar assignments to typed register slots and
+# skips those mirrors ONLY when the program has no observer for module
+# names: no module-level def or lambda (they read module names through
+# the globals scope), no dir()-style introspection call, and the name is
+# not del'd anywhere (del unbinds a globals-scope binding). This file is
+# the observer-free shape; tests/test_v118_defs.sx exercises the shape
+# where a def reads top-level names and everything must stay global.
+# Evaluator, VM, JIT and the AOT binary must agree byte-for-byte.
+
+# --- part 1: annotated scalars + typed range loop (slots, no mirrors) ---
+state: i64 = 88172645463325252
+total: i64 = 0
+n: i64 = 500000
+for i in range(0, n):
+    state = (state * 6364136223846793005 + 1442695040888963407) & 9223372036854775807
+    total = total + ((state >> 33) & 127)
+print(total)          # 31739517
+print(state)          # 5834058567610878436
+print(i)              # 499999 (= n-1, last assigned)
+
+# --- part 2: unannotated names stay global (the mirror IS the binding) ---
+plain = 40 + 2
+print(plain)          # 42
+
+# --- part 3: del of an annotated name (kept global by the del scan) ---
+doomed: i64 = 42
+doomed = doomed * 2
+print(doomed)         # 84
+del doomed

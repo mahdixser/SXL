@@ -1,0 +1,23 @@
+# v1.18.0 regression test: module-scope typed locals (observer shape).
+#
+# The mirror-image of tests/test_v118.sx: here a module-level def READS
+# top-level names, so the whole-program observer scan (top_scan_stmts)
+# must keep every annotated top-level scalar on the v1.13.0 globals
+# routing - the def resolves them through the globals scope, and the
+# per-write mirror is what creates the binding it reads. Before the
+# scan ran on the WHOLE program (it briefly ran on the def-filtered
+# block and missed the def entirely), this exact file made the AOT
+# binary print "Undefined variable: base" while the evaluator and JIT
+# agreed. Evaluator, VM, JIT and the AOT binary must agree.
+
+base: i64 = 10
+mult: i64 = 3
+
+def calc(x: i64) -> i64:
+    return base + x * mult
+
+print(calc(5))        # 25
+print(base + mult)    # 13
+base = 100
+print(calc(0))        # 100 - the def sees the UPDATED global
+print(mult)           # 3
