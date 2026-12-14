@@ -4,6 +4,47 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.18.0] - 2026-12-14
+
+Phase C lands: top-level code now compiles like a function body. A typed
+20M-iteration loop at module scope drops from **12.8s to 0.061s** (210x),
+and the allocator's 2.3x differential - until now a function-only property
+- applies to top-level code as well.
+
+### Compiler backend
+
+- **Allocator gate opens to `__top__`**: the register allocator's
+  exclusion list no longer names the top-level function. The gate fix
+  alone is invisible on old tests because the v1.13.0 lowering kept every
+  top-level name on the globals scope - the second change is what makes
+  the opened gate pay.
+- **Typed module-scope scalars**: an annotated scalar assignment at top
+  level (`state: i64 = ...`) now pins a typed register slot through the
+  same `pin_local`/`merge_kind` path function locals take. The pin fires
+  ONLY when the whole-program observer scan (`top_scan_stmts`) finds no
+  def or lambda anywhere in the module (they read module names through
+  the globals scope, and can write them under a `global` declaration),
+  no `dir()`/`globals()`-style introspection call, and no `del` of the
+  name (del unbinds a globals-scope binding; a pinned register cannot).
+  Every other shape keeps the exact v1.13.0 globals routing.
+- **Mirror elision**: the v1.14.0 range fastloop mirrored its loop target
+  into the globals scope on EVERY iteration (box + global hash store -
+  three mirrors per iteration for a state/total/i loop, ~96% of the whole
+  loop). `top_global_mirror` now skips the store for pinned names under
+  the observer conditions above; unpinned names keep it, since for them
+  the mirror IS the binding.
+- **Bring-up bug, caught and fixed**: the observer scan first ran on the
+  def-FILTERED block and missed module-level defs entirely - a def
+  reading an annotated top-level scalar produced an AOT binary printing
+  `Undefined variable` while the evaluator and the JIT agreed. The scan
+  now walks the whole program AST, and that shape is a permanent
+  regression test (`tests/test_v118_defs.sx`) next to the observer-free
+  shape (`tests/test_v118.sx`); both run in `make test` with AOT
+  byte-identity (43 -> 47 PASS).
+- Unannotated top-level code keeps the global routing unchanged; typing
+  it needs the full purity scan over every assignment and is recorded as
+  follow-up work.
+
 ## [1.17.0] - 2026-12-14
 
 Phase D1 ships: `sxl build` keeps a **binary build cache**, and the release
