@@ -365,6 +365,8 @@ static void make_temp_c_path(char *out, size_t out_sz) {
  * $SXL_CACHE_DIR or ~/.cache/sxl/aot/<key>.sxlbin. A 64-bit key means a
  * collision needs ~2^32 distinct builds to matter - acceptable for a
  * per-user cache; SXL_CACHE_DIR or --no-cache escapes it entirely. */
+extern char **environ;
+
 static uint64_t fnv1a64_update(uint64_t h, const unsigned char *p, size_t n) {
     for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ULL; }
     return h;
@@ -447,6 +449,21 @@ static int cmd_build(int argc, char **argv) {
     bkey = fnv1a64_str(bkey, "sxl-aot-cache/" SXL_VERSION_STRING);
     bkey = fnv1a64_update(bkey, tpl_buf, (size_t)tpl_len);
     bkey = fnv1a64_update(bkey, (const unsigned char *)src, len);
+    /* Build-affecting environment belongs in the key: SXL_NO_REGALLOC,
+     * SXL_NO_OPT, SXL_SKIP_PASS and friends flip compile decisions, and
+     * a key that ignores them serves a binary from the wrong
+     * configuration (found the hard way when an SXL_NO_REGALLOC build
+     * picked up the allocator-ON capsule and the benchmark went dark).
+     * Rule: fold EVERY SXL_* var - over-folding only costs extra cache
+     * entries, under-folding costs correctness. Skips: SXL_CACHE_DIR
+     * (names the cache location, not the output) and SXL_TEMPLATE (its
+     * bytes are hashed above). */
+    for (char **e = environ; e && *e; e++) {
+        if (strncmp(*e, "SXL_", 4) != 0) continue;
+        if (strncmp(*e, "SXL_CACHE_DIR=", 14) == 0 ||
+            strncmp(*e, "SXL_TEMPLATE=", 13) == 0) continue;
+        bkey = fnv1a64_str(bkey, *e);
+    }
     char cdir[1024], cpath[1200], ctmp[1300];
     cache_dir(cdir, sizeof(cdir));
     snprintf(cpath, sizeof(cpath), "%s/%016llx.sxlbin", cdir, (unsigned long long)bkey);
