@@ -4,6 +4,104 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.17.0] - 2026-12-14
+
+Phase D1 ships: `sxl build` keeps a **binary build cache**, and the release
+infrastructure catches up with two releases of drift (a stale self-reported
+version, and a .gitignore pattern that had been silently shrinking every
+clone of this repository).
+
+### Compiler CLI
+
+- **AOT binary build cache**: the finished capsule (sxlrt template +
+  compiled payload + trailer) is stored under `$SXL_CACHE_DIR` or
+  `~/.cache/sxl/aot/<key>.sxlbin`. The key is FNV-1a-64 over the compiler
+  version string, the sxlrt template bytes, the source bytes and **every
+  `SXL_*` environment variable**; a cache hit skips lex/parse/IR/codegen
+  entirely and copies the capsule straight to the output. Bring-up caught
+  a real bug: the first key ignored the environment, so an
+  `SXL_NO_REGALLOC=1` build picked up the allocator-ON capsule - the key
+  now over-folds env on purpose (over-folding costs extra entries,
+  under-folding costs correctness). `--no-cache` bypasses; writes are
+  tmp+rename atomic. The template is read up front so its bytes are part
+  of the key: rebuilding the runtime invalidates every cached entry.
+- **Version string**: `SXL_VERSION_STRING` had lagged at 1.14.0 for two
+  releases (it feeds the installer banner and the cache key); now 1.17.0.
+  `sxl version` also works as a bare subcommand (the help text always
+  advertised it; only `--version` answered).
+
+### Repository / packaging
+
+- **`.gitignore` fix**: the bare `core` pattern (intended for the root
+  crash-dump file) matched the `compiler/core/` DIRECTORY, so
+  `aot_boot.c` and `sxlrt.c` were never tracked and every clone of this
+  repository failed to build with `make`. The pattern is anchored to
+  `/core` and both files are tracked again. The same class of bug was
+  caught in the release tooling's `tar --exclude=core`, which had also
+  dropped the directory from the source archives.
+- **Setup packaging**: `packaging/install.sh`, `uninstall.sh` and
+  `README-SETUP.txt` join the built-in cross-platform `sxl install` /
+  `sxl uninstall` CLI installer; the release ships a ready-to-run setup
+  archive (`sxl-1.17.0-setup.tar.gz`) plus `SXLSRC-1.17.0.zip`.
+
+### Verification
+
+- Full test matrix: 43 PASS. Container/accounting stress matches the
+  evaluator byte for byte with the allocator enabled.
+- Benchmark (mix_hash + list_scale + mat_loop): **~1.76x** over the
+  frame-based path (v1.15.0's baseline was 1.57x).
+- End-to-end verified: source archive extract -> `make` -> AOT smoke
+  build; setup installer with an isolated HOME; `git bundle` clone ->
+  build.
+
+## [1.16.0] - 2026-12-13
+
+Phase C1b: the register allocator reaches container functions, and a
+critical parameter-passing bug (present since v1.14.0) is fixed.
+
+- **CRITICAL FIX - parameter slot mismatch**: the typed-call builder
+  numbers slots by *kind* (`ri[i]` for the i-th typed parameter) while
+  `sxl_vm_call` bound arguments by *parameter order* (`ri[p]`). The two
+  agree only while all typed parameters precede obj parameters, so
+  `def f(m: list, k: i64)` received 0 instead of k (`v * k == 0`) and the
+  accumulator froze on the parameter slot - broken in the VM, JIT and AOT
+  alike; only the tree-walking evaluator answered correctly. Fixed with
+  `param_slot_of()`, which computes the per-kind index for defaults,
+  argument binding and the release loop.
+- **Allocator coverage**: v1.15.0's purity gate rejected every function
+  that touched list/dict/str. An audit showed `get_list_obj` and
+  `bin_dyn` clobber RDI in addition to R8-R11, and the step-based group
+  (SET_LIST/APPEND/LEN/BUILD_LIST/TRUTHY/UNBOX/GET_STRCHAR/CALL_BUILTIN/
+  CALL_GNAME) had no kills after helper calls. The full caller pool is
+  now killed at the two fastpath entries and after the helper group; the
+  gate excludes only `__top__`.
+- Runtime artifacts refreshed. Full matrix: 43 PASS with the allocator
+  enabled.
+
+## [1.15.0] - 2026-12-13
+
+Phase C1: the compiler stops treating the VM frame as its register file.
+
+- **Linear-scan register allocator** in `jit.c`: operand values live in
+  real registers instead of a load-op-store round trip through the VM
+  frame on every instruction. GPR pool = {RBX, RBP, R15} callee-saved +
+  {RSI, RDI, R8..R11} caller-saved (R14 joins when f64 is unused); XMM
+  pool = xmm2..xmm11; scratch stays RAX/RCX/RDX and xmm0/xmm1.
+- Reverse dataflow liveness, intervals from last use, a join flag for
+  multi-predecessor blocks, linear-scan assignment with preload-on-
+  allocate and oldest-end eviction, callee-saved preference for
+  long-lived ranges.
+- Coherence: flush at jumps and at the fall-through edge into joins
+  (before the entry point, so the latch path can reach it), kill
+  caller-saved after every unconditional call, `ra_sync_at_fork` for
+  conditional fallbacks (divide-by-zero, shape checks), scratch kills in
+  fastpaths.
+- Scope in this release: arithmetic and typed-call functions; container
+  operations and `__top__` still take the frame path (v1.16.0 lifts the
+  first restriction). `SXL_NO_REGALLOC=1` falls back to the old codegen.
+- Full matrix 43 PASS; dense numeric loops (fib/loop_sum/mix_hash/
+  invariant) **~1.57x** faster than v1.14.0.
+
 ## [1.14.0] - 2026-12-13
 
 Phase B continues: the AOT's coverage grows from 8 to **15 byte-identical

@@ -5,6 +5,8 @@
 # only third-party API used at runtime is the platform socket API for the
 # `network` module, which is part of libc on Linux and ws2_32 on Windows.
 
+VERSION := 1.17.0
+
 CC      ?= gcc
 CFLAGS  ?= -std=c17 -D_GNU_SOURCE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-but-set-variable -Wno-unused-result -Wno-unused-function -Icompiler -Icompiler/lexer -Icompiler/ast -Icompiler/parser -Icompiler/semantic -Icompiler/codegen -Icompiler/ir -Icompiler/jit -Icompiler/core -Itools/sxl
 LDFLAGS ?=
@@ -181,3 +183,7 @@ clean:
 
 install: $(BIN)
 	install -m 0755 $(BIN) $(DESTDIR)/usr/local/bin/$(BIN)
+
+.PHONY: version
+version:
+	@echo "SXL $(VERSION)"
