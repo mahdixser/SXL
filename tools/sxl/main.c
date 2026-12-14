@@ -787,6 +787,7 @@ int main(int argc, char **argv) {
 
     if (strcmp(cmd, "--version") == 0 || strcmp(cmd, "-v") == 0) { print_version(); return SXL_EXIT_OK; }
     if (strcmp(cmd, "--help") == 0 || strcmp(cmd, "-h") == 0 || strcmp(cmd, "help") == 0) { print_help(); return SXL_EXIT_OK; }
+    if (strcmp(cmd, "version") == 0)    { print_version(); return SXL_EXIT_OK; }
     if (strcmp(cmd, "run") == 0)        return cmd_run(rest_argc, rest_argv);
     if (strcmp(cmd, "build") == 0)      return cmd_build(rest_argc, rest_argv);
     if (strcmp(cmd, "check") == 0)      return cmd_check(rest_argc, rest_argv);
