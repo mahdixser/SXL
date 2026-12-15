@@ -449,6 +449,19 @@ static int cmd_build(int argc, char **argv) {
     bkey = fnv1a64_str(bkey, "sxl-aot-cache/" SXL_VERSION_STRING);
     bkey = fnv1a64_update(bkey, tpl_buf, (size_t)tpl_len);
     bkey = fnv1a64_update(bkey, (const unsigned char *)src, len);
+    /* v1.18.0: the running compiler's own bytes are build inputs too.
+     * The key hashed the version STRING, so a rebuilt compiler with an
+     * unchanged string served stale capsules from the previous build -
+     * found when the AOT entry fix passed a manual run while the
+     * Makefile matrix kept failing on cached pre-fix capsules. Fold
+     * /proc/self/exe (skip silently where it does not exist). */
+    {
+        unsigned char *self_buf = NULL; long self_len = 0;
+        if (read_whole("/proc/self/exe", &self_buf, &self_len) == 0) {
+            bkey = fnv1a64_update(bkey, self_buf, (size_t)self_len);
+            free(self_buf);
+        }
+    }
     /* Build-affecting environment belongs in the key: SXL_NO_REGALLOC,
      * SXL_NO_OPT, SXL_SKIP_PASS and friends flip compile decisions, and
      * a key that ignores them serves a binary from the wrong

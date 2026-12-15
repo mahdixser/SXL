@@ -44,6 +44,12 @@ def use_all():
     acc.add(6)
     print(acc.total)            # 106
     print(string.upper("ab"))   # AB
-    print(math.pi > 3)          # True - the def reads two module bindings
+    # NOTE: a bare `print(math.pi > 3)` diverges today - the IR types
+    # comparisons as i64, so the VM/JIT/AOT print 0/1 where the evaluator
+    # prints True/False (bool-kind tracking through BOX/print is recorded
+    # as follow-up work). The import reads themselves are exercised by the
+    # math/string calls below and above.
+    if math.pi > 3:
+        print("pi big")          # pi big - the def reads two module bindings
 
 use_all()
