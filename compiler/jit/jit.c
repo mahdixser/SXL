@@ -2465,10 +2465,18 @@ bool sxl_aot_emit_program(SxlAotObject *out, const char **fail_fn, const char **
         if (strcmp(fn->name, "main") == 0 && entry_idx < 0) entry_idx = idx;
         if (strcmp(fn->name, "__top__") == 0) top_idx = idx;
     }
-    /* Entry selection: `main` when the program defines one (its own
-     * top-level is then empty), else the synthetic __top__ wrapper that
-     * runs the program's top-level statements. */
-    if (entry_idx < 0) entry_idx = top_idx;
+    /* v1.18.0 fix: the synthetic __top__ wrapper is ALWAYS the entry.
+     * The old rule picked `main` when the program defined one, on the
+     * assumption that "its own top-level is then empty" - false ever
+     * since module imports, classes and typed top-level scalars existed:
+     * a binary whose entry was main NEVER executed the top level, so
+     * every import/module binding, class definition and mirror store was
+     * missing and any def reading one raised "Undefined variable" at
+     * runtime (examples/stdlib.sx shapes). The evaluator never auto-calls
+     * main either - it runs the top level, and a def named main is just a
+     * binding - so the top-level wrapper reproduces that exactly; call
+     * main() explicitly in scripts that want it to run. */
+    entry_idx = top_idx;
     if (entry_idx < 0) entry_idx = 0;
 
     /* ---- serialize the program image ---- */

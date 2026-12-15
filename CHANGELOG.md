@@ -44,6 +44,24 @@ and the allocator's 2.3x differential - until now a function-only property
 - Unannotated top-level code keeps the global routing unchanged; typing
   it needs the full purity scan over every assignment and is recorded as
   follow-up work.
+- **AOT entry selection fixed (def reads import/class)**: the image
+  writer picked `main` as the binary entry whenever the program defined
+  one, on the assumption that "its own top-level is then empty" - false
+  ever since module imports, classes and typed top-level scalars
+  existed. Such a binary NEVER executed the top level: every import or
+  class binding was missing and any def reading one raised "Undefined
+  variable" at runtime while the evaluator agreed. The entry is now
+  always the synthetic `__top__` wrapper, which reproduces the
+  evaluator's semantics exactly (the top level runs; a def named main is
+  a binding like any other - call it explicitly). The evaluator never
+  auto-called main, so binaries built before this change that relied on
+  the implicit call must add the explicit call.
+- **Known pre-existing issue, CLOSED with the entry fix**: "module-level
+  def reading a top-level import or class binding fails in AOT
+  binaries" - recorded as follow-up work in the 1.18.0-wip Phase C
+  audit - was THIS entry bug, not a globals-scope problem. The
+  regression test gains part 2 (def reads two imports + a module-level
+  class through three call shapes).
 
 ## [1.17.0] - 2026-12-14
 

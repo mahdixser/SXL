@@ -21,3 +21,29 @@ print(base + mult)    # 13
 base = 100
 print(calc(0))        # 100 - the def sees the UPDATED global
 print(mult)           # 3
+
+# --- part 2 (v1.18.0): module-level def reads imports and classes ---
+# The AOT binary's entry used to be `main` when the program defined one,
+# on the assumption that the top level was then empty - false since
+# imports and module-level classes exist: the top level never ran, the
+# bindings were missing and every def reading one raised "Undefined
+# variable" while the evaluator agreed. The entry is now always __top__.
+
+import math
+import string
+
+class Acc:
+    def __init__(self, start):
+        self.total = start
+
+    def add(self, x):
+        self.total = self.total + x
+
+def use_all():
+    acc = Acc(100)
+    acc.add(6)
+    print(acc.total)            # 106
+    print(string.upper("ab"))   # AB
+    print(math.pi > 3)          # True - the def reads two module bindings
+
+use_all()
