@@ -117,6 +117,7 @@ test: $(BIN) $(BINRT)
 	# top-level loop, unannotated globals, del) and the def-observer shape.
 	./$(BIN) test tests/test_v118.sx
 	./$(BIN) test tests/test_v118_defs.sx
+	./$(BIN) test tests/test_v119.sx
 	# v1.9.0: the tree-walking evaluator, the VM (default/opt=0/opt=2) and
 	# the JIT must agree byte-for-byte on the Phase 3 completion test.
 	./$(BIN) run tests/test_v190.sx > /tmp/sxl_v190_eval.out
@@ -134,7 +135,7 @@ test: $(BIN) $(BINRT)
 	# can compile; files using constructs the IR cannot express (closures,
 	# classes, borrow/move semantics, list iteration) are rejected at
 	# COMPILE TIME with a diagnostic - never silently wrong.
-	@for t in tests/test_v180.sx tests/test_v190.sx tests/test_v190_zero.sx tests/test_v1100.sx tests/test_v120.sx tests/test_v1100_borrow.sx tests/test_v1100_borrow_elem_err.sx tests/test_v1100_borrow_contract_err.sx tests/test_basic.sx tests/test_v118.sx tests/test_v118_defs.sx examples/hello.sx examples/variables.sx examples/functions.sx examples/loops.sx examples/classes.sx examples/stdlib.sx; do \
+	@for t in tests/test_v180.sx tests/test_v190.sx tests/test_v190_zero.sx tests/test_v1100.sx tests/test_v120.sx tests/test_v1100_borrow.sx tests/test_v1100_borrow_elem_err.sx tests/test_v1100_borrow_contract_err.sx tests/test_basic.sx tests/test_v118.sx tests/test_v118_defs.sx tests/test_v119.sx examples/hello.sx examples/variables.sx examples/functions.sx examples/loops.sx examples/classes.sx examples/stdlib.sx; do \
 	  ./$(BIN) run --no-vm $$t > /tmp/sxl_aot_ref.out; \
 	  ./$(BIN) build -o /tmp/sxl_aot.bin $$t || exit 1; \
 	  /tmp/sxl_aot.bin > /tmp/sxl_aot.out; \

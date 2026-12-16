@@ -257,7 +257,14 @@ static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
     case OP_BOX: case OP_BOX_RELEASE: {
         SxlValue b;
         if (in->k == RK_F64) b = box_f(f->rf[in->b]);
-        else if (in->k == RK_I64) b = box_i(f->ri[in->b]);
+        else if (in->k == RK_I64) {
+            /* v1.19.0: imm=1 marks a bool-sourced box (comparison/unary-not
+             * fed into print/str/literal-element formatting) - the
+             * evaluator's reference value is the REAL bool ("True"/"False");
+             * boxing VAL_INT printed 1/0. Precedent: OP_IN_OP (v1.14). */
+            b = in->imm == 1 ? make_bool_exported(f->ri[in->b] != 0)
+                             : box_i(f->ri[in->b]);
+        }
         else b = sxl_rt_retain(f->ro[in->b]);
         frame_set_obj(f, in->a, b);
         return pc + 1; }

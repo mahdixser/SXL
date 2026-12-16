@@ -45,6 +45,9 @@ typedef struct {
     IrRegKind  k;          /* slot kind */
     s32        idx;        /* register index in its kind's file */
     s8         elem;       /* for annotated List[T]: element kind, -1 unknown */
+    bool       bool_src;   /* v1.19.0: latest initializer was comparison/not -
+                               formatting boxes of this name carry the REAL
+                               bool (print/str must show True/False) */
 } Slot;
 
 typedef struct {
@@ -276,11 +279,28 @@ static void collect_block(Builder *b, AstBlock *blk) {
     if (!blk) return;
     for (size_t i = 0; i < blk->count; i++) collect_stmt(b, blk->items[i]);
 }
-static void pin_local(Builder *b, const char *name, IrRegKind k, s8 elem) {
+/* v1.19.0: does this expression carry boolean semantics? The IR types
+ * comparisons as i64 (bools ARE ints in arithmetic), but print/str and
+ * literal-element formatting must reproduce the evaluator's True/False:
+ * a BOX carrying such a value flags itself (imm=1) and the runtime
+ * boxes the REAL bool. and/or are VALUE-semantics (they return their
+ * operand) and stay unflagged; augassign always yields a number. */
+static bool expr_is_bool(Builder *b, const AstNode *e) {
+    if (!e) return false;
+    if (e->kind == AST_COMPARE) return true;
+    if (e->kind == AST_UNARY) return e->u.unary.op == UN_NOT;
+    if (e->kind == AST_NAME) {
+        Slot *bs = slot_of(b, e->u.name.name);
+        return bs && bs->bool_src;
+    }
+    return false;
+}
+
+static void pin_local(Builder *b, const char *name, IrRegKind k, s8 elem, bool bsrc) {
     Slot *s = slot_of(b, name);
     if (!s) {
         if (b->n_slots >= b->cap_slots) { b->cap_slots = b->cap_slots ? b->cap_slots * 2 : 16; b->slots = realloc(b->slots, b->cap_slots * sizeof(Slot)); }
-        b->slots[b->n_slots++] = (Slot){ strdup(name), k, -1, -1 };
+        b->slots[b->n_slots++] = (Slot){ strdup(name), k, -1, -1, false };
         s = &b->slots[b->n_slots - 1];
     }
     s->k = merge_kind(s->k, k);
@@ -288,6 +308,9 @@ static void pin_local(Builder *b, const char *name, IrRegKind k, s8 elem) {
     if (elem < 0) s->elem = -1;
     else if (s->elem >= 0 && s->elem != elem) s->elem = -1;
     else if (s->elem < 0) s->elem = elem;
+    /* the bool shape tracks the LATEST initializer - `x = a > b` then
+     * `x = 5` stops formatting as bool, exactly like the evaluator */
+    s->bool_src = bsrc;
 }
 /* ---- v1.18.0: module-scope observer scan ----
  * __top__ only: find out whether module names have observers beyond the
@@ -523,7 +546,7 @@ static void collect_unpack_targets(Builder *b, AstNode *tgt) {
     if (b->failed || !tgt) return;
     if (tgt->kind == AST_NAME) {
         if (!gdecl_has(b, tgt->u.name.name))
-            pin_local(b, tgt->u.name.name, RK_OBJ, -1);
+            pin_local(b, tgt->u.name.name, RK_OBJ, -1, false);
         return;
     }
     if (tgt->kind == AST_LIST || tgt->kind == AST_TUPLE) {
@@ -968,7 +991,7 @@ static void collect_comprehension(Builder *b, AstNode *e) {
         fake.u.for_stmt.iterable = e->u.listcomp.iter;
         fake.u.for_stmt.target = e->u.listcomp.target;
         pin_local(b, e->u.listcomp.target->u.name.name,
-                  for_is_range(&fake) ? RK_I64 : RK_OBJ, -1);
+                  for_is_range(&fake) ? RK_I64 : RK_OBJ, -1, false);
     }
     collect_expr(b, e->u.listcomp.iter);
     if (e->u.listcomp.cond) collect_expr(b, e->u.listcomp.cond);
@@ -1101,7 +1124,7 @@ static void collect_stmt(Builder *b, AstNode *s) {
                         k = annot_to_kind(b, s->u.assign.annotation, &el);
                     else
                         k = infer_expr(b, s->u.assign.value, &el);
-                    pin_local(b, s->u.assign.target->u.name.name, k, el);
+                    pin_local(b, s->u.assign.target->u.name.name, k, el, expr_is_bool(b, s->u.assign.value));
                 }
                 break;
             }
@@ -1118,7 +1141,7 @@ static void collect_stmt(Builder *b, AstNode *s) {
                 k = infer_expr(b, s->u.assign.value, &el);
             }
             if (!gdecl_has(b, s->u.assign.target->u.name.name))
-                pin_local(b, s->u.assign.target->u.name.name, k, el);
+                pin_local(b, s->u.assign.target->u.name.name, k, el, expr_is_bool(b, s->u.assign.value));
             break; }
         case AST_GLOBAL: case AST_NONLOCAL:
             /* v1.14.0: `global x` routes every read/write of x in this
@@ -1132,19 +1155,19 @@ static void collect_stmt(Builder *b, AstNode *s) {
             if (b->is_top) break;
             if (s->u.augassign.target->kind == AST_NAME &&
                 !gdecl_has(b, s->u.augassign.target->u.name.name))
-                pin_local(b, s->u.augassign.target->u.name.name, infer_expr(b, s->u.augassign.value, NULL), -1);
+                pin_local(b, s->u.augassign.target->u.name.name, infer_expr(b, s->u.augassign.value, NULL), -1, false);
             break;
         case AST_FOR:
             collect_expr(b, s->u.for_stmt.iterable);
             if (s->u.for_stmt.target->kind == AST_NAME)
                 pin_local(b, s->u.for_stmt.target->u.name.name,
-                          for_is_range(s) ? RK_I64 : RK_OBJ, -1);
+                          for_is_range(s) ? RK_I64 : RK_OBJ, -1, false);
             else if (s->u.for_stmt.target->kind == AST_LIST || s->u.for_stmt.target->kind == AST_TUPLE) {
                 /* v1.14.0: tuple-unpacking for targets - each name is a
                  * dynamic slot (element values are boxed) */
                 for (size_t ui = 0; ui < s->u.for_stmt.target->u.list.count; ui++)
                     if (s->u.for_stmt.target->u.list.items[ui]->kind == AST_NAME)
-                        pin_local(b, s->u.for_stmt.target->u.list.items[ui]->u.name.name, RK_OBJ, -1);
+                        pin_local(b, s->u.for_stmt.target->u.list.items[ui]->u.name.name, RK_OBJ, -1, false);
             }
             collect_block(b, s->u.for_stmt.body);
             break;
@@ -1155,7 +1178,7 @@ static void collect_stmt(Builder *b, AstNode *s) {
              * filtered out of __top__ before this runs, so any AST_FUNC
              * here is a def nested in control flow (or in a function). */
             /* the def's name binds like an assignment target here */
-            if (s->u.func.name) pin_local(b, s->u.func.name, RK_OBJ, -1);
+            if (s->u.func.name) pin_local(b, s->u.func.name, RK_OBJ, -1, false);
             /* enclosing bindings of THIS function: everything it binds
              * (upfront, including names assigned after the def) plus its
              * own captures. Module globals are not enclosing bindings. */
@@ -1198,7 +1221,7 @@ static void collect_stmt(Builder *b, AstNode *s) {
                 fake.u.for_stmt.iterable = s->u.listcomp.iter;
                 fake.u.for_stmt.target = s->u.listcomp.target;
                 pin_local(b, s->u.listcomp.target->u.name.name,
-                          for_is_range(&fake) ? RK_I64 : RK_OBJ, -1);
+                          for_is_range(&fake) ? RK_I64 : RK_OBJ, -1, false);
             }
             break;
         case AST_WHILE:
@@ -1240,7 +1263,7 @@ typedef struct { IrRegKind k; s32 r; } V;
 /* forward declarations (mutual recursion between expressions/statements) */
 static IrRegKind annot_to_kind(Builder *b, AstNode *ann, s8 *elem_out);
 static IrRegKind infer_expr(Builder *b, AstNode *e, s8 *elem_out);
-static void      pin_local(Builder *b, const char *name, IrRegKind k, s8 elem);
+static void      pin_local(Builder *b, const char *name, IrRegKind k, s8 elem, bool bsrc);
 static void      collect_stmt(Builder *b, AstNode *s);
 static void      collect_block(Builder *b, AstBlock *blk);
 static V         emit_expr(Builder *b, AstNode *e);
@@ -1317,7 +1340,7 @@ static V emit_expr(Builder *b, AstNode *e) {
                     if (b->failed) return (V){ RK_OBJ, 0 };
                     s32 base = b->n_o + b->t_o;
                     b->t_o += 1;
-                    if (raw.k != RK_OBJ) emit(b, OP_BOX, (u8)raw.k, base, raw.r, 0, 0, 0, part->loc.line);
+                    if (raw.k != RK_OBJ) emit(b, OP_BOX, (u8)raw.k, base, raw.r, 0, expr_is_bool(b, part) ? 1 : 0, 0, part->loc.line);
                     else emit(b, OP_MOV, RK_OBJ, base, raw.r, 0, 0, 0, part->loc.line);
                     /* str() goes through CALL_GNAME like every user-visible
                      * builtin: sxl build runs before the runtime globals
@@ -1353,7 +1376,7 @@ static V emit_expr(Builder *b, AstNode *e) {
             b->t_o += cnt > 0 ? cnt : 1;
             for (size_t i = 0; i < e->u.list.count; i++) {
                 V v = emit_expr(b, e->u.list.items[i]);
-                if (v.k != RK_OBJ) emit(b, OP_BOX, (u8)v.k, base + (s32)i, v.r, 0, 0, 0, e->loc.line);
+                if (v.k != RK_OBJ) emit(b, OP_BOX, (u8)v.k, base + (s32)i, v.r, 0, expr_is_bool(b, e->u.list.items[i]) ? 1 : 0, 0, e->loc.line);
                 else emit(b, OP_MOV, RK_OBJ, base + (s32)i, v.r, 0, 0, 0, e->loc.line);
             }
             V out = tempv(b, RK_OBJ);
@@ -1368,7 +1391,7 @@ static V emit_expr(Builder *b, AstNode *e) {
             b->t_o += cnt > 0 ? cnt : 1;
             for (size_t i = 0; i < e->u.list.count; i++) {
                 V v = emit_expr(b, e->u.list.items[i]);
-                if (v.k != RK_OBJ) emit(b, OP_BOX, (u8)v.k, base + (s32)i, v.r, 0, 0, 0, e->loc.line);
+                if (v.k != RK_OBJ) emit(b, OP_BOX, (u8)v.k, base + (s32)i, v.r, 0, expr_is_bool(b, e->u.list.items[i]) ? 1 : 0, 0, e->loc.line);
                 else emit(b, OP_MOV, RK_OBJ, base + (s32)i, v.r, 0, 0, 0, e->loc.line);
             }
             V out = tempv(b, RK_OBJ);
@@ -1744,7 +1767,7 @@ static V emit_expr(Builder *b, AstNode *e) {
                 }
                 V val0 = emit_expr(b, e->u.listcomp.expr);
                 s32 vo0 = val0.r;
-                if (val0.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)val0.k, t, val0.r, 0, 0, 0, line); vo0 = t; }
+                if (val0.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)val0.k, t, val0.r, 0, expr_is_bool(b, e->u.listcomp.expr) ? 1 : 0, 0, line); vo0 = t; }
                 if (e->kind == AST_SETCOMP) emit(b, OP_SET_ADDV, RK_OBJ, acc0.r, vo0, 0, 0, 0, line);
                 else emit(b, OP_APPEND, RK_OBJ, acc0.r, vo0, 0, 0, 0, line);
                 s32 incr0 = fn_code(b)->n_code;   /* continue + skipped-if land here */
@@ -1792,7 +1815,7 @@ static V emit_expr(Builder *b, AstNode *e) {
                 s32 jskip = emit(b, OP_JMPIFNOT, RK_I64, ct, 0, 0, 0, 0, line);
                 V val = emit_expr(b, e->u.listcomp.expr);
                 s32 vo = val.r;
-                if (val.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)val.k, t, val.r, 0, 0, 0, line); vo = t; }
+                if (val.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)val.k, t, val.r, 0, expr_is_bool(b, e->u.listcomp.expr) ? 1 : 0, 0, line); vo = t; }
                 if (e->kind == AST_SETCOMP) emit(b, OP_SET_ADDV, RK_OBJ, acc.r, vo, 0, 0, 0, line);
                 else emit(b, OP_APPEND, RK_OBJ, acc.r, vo, 0, 0, 0, line);
                 s32 incr2 = fn_code(b)->n_code;
@@ -1807,7 +1830,7 @@ static V emit_expr(Builder *b, AstNode *e) {
             } else {
                 V val = emit_expr(b, e->u.listcomp.expr);
                 s32 vo = val.r;
-                if (val.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)val.k, t, val.r, 0, 0, 0, line); vo = t; }
+                if (val.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)val.k, t, val.r, 0, expr_is_bool(b, e->u.listcomp.expr) ? 1 : 0, 0, line); vo = t; }
                 if (e->kind == AST_SETCOMP) emit(b, OP_SET_ADDV, RK_OBJ, acc.r, vo, 0, 0, 0, line);
                 else emit(b, OP_APPEND, RK_OBJ, acc.r, vo, 0, 0, 0, line);
                 s32 incr = fn_code(b)->n_code;
@@ -1851,7 +1874,7 @@ static V emit_expr(Builder *b, AstNode *e) {
                 V kv[2] = { emit_expr(b, e->u.dict.keys[i]), emit_expr(b, e->u.dict.vals[i]) };
                 for (int half = 0; half < 2; half++) {
                     s32 vo = kv[half].r;
-                    if (kv[half].k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)kv[half].k, t, kv[half].r, 0, 0, 0, e->loc.line); vo = t; }
+                    if (kv[half].k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)kv[half].k, t, kv[half].r, 0, half == 1 && expr_is_bool(b, e->u.dict.vals[i]) ? 1 : 0, 0, e->loc.line); vo = t; }
                     if (vo != base + 2 * i + half) {
                         V sv = { RK_OBJ, vo }, dv = { RK_OBJ, base + 2 * i + half };
                         emit(b, OP_MOV, RK_OBJ, dv.r, sv.r, 0, 0, 0, e->loc.line);
@@ -1972,7 +1995,7 @@ static V emit_call(Builder *b, AstNode *e) {
             b->t_o += argc > 0 ? argc : 1;
             for (size_t i = 0; i < e->u.call.arg_count; i++) {
                 V a = emit_expr(b, e->u.call.args[i]);
-                if (a.k != RK_OBJ) emit(b, OP_BOX, (u8)a.k, base + (s32)i, a.r, 0, 0, 0, e->u.call.args[i]->loc.line);
+                if (a.k != RK_OBJ) emit(b, OP_BOX, (u8)a.k, base + (s32)i, a.r, 0, expr_is_bool(b, e->u.call.args[i]) ? 1 : 0, 0, e->u.call.args[i]->loc.line);
                 else emit(b, OP_MOV, RK_OBJ, base + (s32)i, a.r, 0, 0, 0, e->u.call.args[i]->loc.line);
             }
             if (argc == 0) base = 0;
@@ -1989,7 +2012,7 @@ static V emit_call(Builder *b, AstNode *e) {
             b->t_o += argc > 0 ? argc : 1;
             for (size_t i = 0; i < e->u.call.arg_count; i++) {
                 V a = emit_expr(b, e->u.call.args[i]);
-                if (a.k != RK_OBJ) emit(b, OP_BOX, (u8)a.k, base + (s32)i, a.r, 0, 0, 0, e->u.call.args[i]->loc.line);
+                if (a.k != RK_OBJ) emit(b, OP_BOX, (u8)a.k, base + (s32)i, a.r, 0, expr_is_bool(b, e->u.call.args[i]) ? 1 : 0, 0, e->u.call.args[i]->loc.line);
                 else emit(b, OP_MOV, RK_OBJ, base + (s32)i, a.r, 0, 0, 0, e->u.call.args[i]->loc.line);
             }
             if (argc == 0) base = 0;
@@ -2005,7 +2028,7 @@ static V emit_call(Builder *b, AstNode *e) {
         b->t_o += argc > 0 ? argc : 1;
         for (size_t i = 0; i < e->u.call.arg_count; i++) {
             V a = emit_expr(b, e->u.call.args[i]);
-            if (a.k != RK_OBJ) emit(b, OP_BOX, (u8)a.k, base + (s32)i, a.r, 0, 0, 0, e->u.call.args[i]->loc.line);
+            if (a.k != RK_OBJ) emit(b, OP_BOX, (u8)a.k, base + (s32)i, a.r, 0, expr_is_bool(b, e->u.call.args[i]) ? 1 : 0, 0, e->u.call.args[i]->loc.line);
             else emit(b, OP_MOV, RK_OBJ, base + (s32)i, a.r, 0, 0, 0, e->u.call.args[i]->loc.line);
         }
         if (argc == 0) base = 0;
@@ -2040,7 +2063,7 @@ static V emit_call(Builder *b, AstNode *e) {
         b->t_o += argc > 0 ? argc : 1;
         for (size_t i = 0; i < e->u.call.arg_count; i++) {
             V a = emit_expr(b, e->u.call.args[i]);
-            if (a.k != RK_OBJ) emit(b, OP_BOX, (u8)a.k, base + (s32)i, a.r, 0, 0, 0, e->u.call.args[i]->loc.line);
+            if (a.k != RK_OBJ) emit(b, OP_BOX, (u8)a.k, base + (s32)i, a.r, 0, expr_is_bool(b, e->u.call.args[i]) ? 1 : 0, 0, e->u.call.args[i]->loc.line);
             else emit(b, OP_MOV, RK_OBJ, base + (s32)i, a.r, 0, 0, 0, e->u.call.args[i]->loc.line);
         }
         if (argc == 0) base = 0;
@@ -2102,14 +2125,14 @@ static V emit_call(Builder *b, AstNode *e) {
 /* ---- statements ---- */
 static void emit_block_stmts(Builder *b, AstBlock *blk);
 
-static void emit_assign_to(Builder *b, AstNode *target, V val, int line) {
+static void emit_assign_to(Builder *b, AstNode *target, V val, const AstNode *value_node, int line) {
     if (target->kind == AST_NAME) {
         /* v1.14.0 closures: cell variables write through the shared cell */
         {
             s32 cr = cell_reg(b, target->u.name.name);
             if (cr >= 0) {
                 s32 vo = val.r;
-                if (val.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)val.k, t, val.r, 0, 0, 0, line); vo = t; }
+                if (val.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)val.k, t, val.r, 0, expr_is_bool(b, value_node) ? 1 : 0, 0, line); vo = t; }
                 emit(b, OP_CELL_SET, RK_OBJ, cr, vo, 0, 0, 0, line);
                 return;
             }
@@ -2121,7 +2144,7 @@ static void emit_assign_to(Builder *b, AstNode *target, V val, int line) {
             if (gdecl_has(b, target->u.name.name)) {
                 s32 ni = intern_name(b, target->u.name.name);
                 s32 vo = val.r;
-                if (val.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)val.k, t, val.r, 0, 0, 0, line); vo = t; }
+                if (val.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)val.k, t, val.r, 0, expr_is_bool(b, value_node) ? 1 : 0, 0, line); vo = t; }
                 emit(b, OP_SET_GLOBAL, RK_OBJ, vo, ni, 0, 0, 0, line);
                 return;
             }
@@ -2133,7 +2156,7 @@ static void emit_assign_to(Builder *b, AstNode *target, V val, int line) {
             if (!b->is_top || !sxl_ir_name_is_global(target->u.name.name)) { BAIL(b, "assignment to unknown local"); return; }
             s32 ni = intern_name(b, target->u.name.name);
             s32 vo = val.r;
-            if (val.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)val.k, t, val.r, 0, 0, 0, line); vo = t; }
+            if (val.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)val.k, t, val.r, 0, expr_is_bool(b, value_node) ? 1 : 0, 0, line); vo = t; }
             /* OP_SET_GLOBAL: a = value register, b = name index */
             emit(b, OP_SET_GLOBAL, RK_OBJ, vo, ni, 0, 0, 0, line);
             return;
@@ -2148,7 +2171,7 @@ static void emit_assign_to(Builder *b, AstNode *target, V val, int line) {
         if (obj.k != RK_OBJ) { BAIL(b, "attribute assignment receiver is not an object"); return; }
         s32 mi = intern_name(b, target->u.attr.attr);
         s32 vo = val.r;
-        if (val.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)val.k, t, val.r, 0, 0, 0, line); vo = t; }
+        if (val.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)val.k, t, val.r, 0, expr_is_bool(b, value_node) ? 1 : 0, 0, line); vo = t; }
         emit(b, OP_SET_ATTR, RK_OBJ, obj.r, mi, vo, 0, 0, line);
         return;
     }
@@ -2173,7 +2196,7 @@ static void emit_assign_to(Builder *b, AstNode *target, V val, int line) {
             }
         }
         /* generic indexed store */
-        s32 vo = val.r; if (val.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)val.k, t, val.r, 0, 0, 0, line); vo = t; }
+        s32 vo = val.r; if (val.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)val.k, t, val.r, 0, expr_is_bool(b, value_node) ? 1 : 0, 0, line); vo = t; }
         s32 io = idx.r; if (idx.k != RK_OBJ) { s32 t = tempv(b, RK_OBJ).r; emit(b, OP_BOX, (u8)idx.k, t, idx.r, 0, 0, 0, line); io = t; }
         emit(b, OP_SET_INDEX_DYN, RK_OBJ, obj.r, io, vo, 0, 0, line);
         return;
@@ -2228,7 +2251,7 @@ static void emit_stmt(Builder *b, AstNode *s) {
             if (s->u.assign.target->kind != AST_NAME && s->u.assign.target->kind != AST_INDEX &&
                 s->u.assign.target->kind != AST_ATTR) { BAIL(b, "attribute assignment"); return; }
             V v = emit_expr(b, s->u.assign.value);
-            emit_assign_to(b, s->u.assign.target, v, s->loc.line);
+            emit_assign_to(b, s->u.assign.target, v, s->u.assign.value, s->loc.line);
             break; }
         case AST_AUGASSIGN: {
             BinOpKind op = s->u.augassign.op;

@@ -1896,6 +1896,14 @@ static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
             return;
         }
         case OP_BOX: case OP_BOX_RELEASE: {
+            if (in->k == RK_I64 && in->imm == 1) {
+                /* v1.19.0: bool-sourced box - the interpreter path builds
+                 * the REAL bool (print/str formatting; see vm.c OP_BOX).
+                 * Formatting sites are cold; no dedicated native helper. */
+                emit_fallback(c, pc);
+                ra_kill_caller(c);
+                return;
+            }
             if (in->k == RK_I64 || in->k == RK_F64) {
                 /* sxl_jit_box_reg(frame, dst, src, kind) - both opcodes
                  * share the interpreter's box+store semantics. The helper

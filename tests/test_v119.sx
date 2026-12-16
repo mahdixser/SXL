@@ -1,0 +1,37 @@
+# v1.19.0 regression test: bool formatting through the typed IR.
+#
+# The IR types comparisons as i64 (bools ARE ints in arithmetic), but
+# print/str formatting must reproduce the evaluator's True/False.
+# Formatting-boundary BOXes flag themselves (imm=1) and the runtime
+# boxes the REAL bool; value-semantics shapes (and/or return their
+# operand) and arithmetic stay numeric. Before the flag, the VM, JIT
+# and AOT printed 1/0 where the evaluator printed True/False.
+
+print(1 == 1)
+print(1 < 2)
+print(2 != 2)
+print(not 0)
+print(10 >= 10)
+
+x = 1 == 1
+print(x)
+x = 5
+print(x)
+x = x > 4
+print(x)
+
+xs = [1 == 1, 2]
+print(xs)
+d = {"flag": 3 > 2, "n": 7}
+print(d)
+print(f"eq: {4 >= 4}")
+
+print(1 and 2)
+print(0 or "x")
+
+print((1 == 1) + 1)
+
+def report():
+    print(10 > 5)
+    print(d["flag"])
+report()
