@@ -1066,6 +1066,32 @@ static void emit_get_list(JitCompiler *c, IrInstr *in, uint32_t elkind, bool is_
     eb_dword(&c->code, (uint32_t)offsetof(SxlObject, list_count));
     eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x83);   /* jae rel32 */
     { size_t p = eb_pos(&c->code); eb_dword(&c->code, 0); sk[n_sk++] = p; }
+    /* v1.19.0-wip Phase D: flat mirror fast path (I64 reads only) -
+     * o->flat non-NULL means every element is an int/bool and flat[i]
+     * is the raw payload: one load, no kind check, no 16B stride. The
+     * boxed path below stays for killed or never-mirrored lists. */
+    size_t jflat = 0, jover_flat = 0, boxed_pos = 0;
+    if (!is_f64) {
+        rex(&c->code, true, false, false, true);            /* rdx = o->flat */
+        eb_byte(&c->code, 0x8B);
+        modrm(&c->code, 2, RDX, 4);
+        sib(&c->code, 0, 4, R11);
+        eb_dword(&c->code, (uint32_t)offsetof(SxlObject, flat));
+        rex(&c->code, true, false, false, false);           /* test rdx, rdx */
+        eb_byte(&c->code, 0x85);
+        modrm(&c->code, 3, RDX, RDX);
+        eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x84);   /* je boxed path */
+        jflat = eb_pos(&c->code); eb_dword(&c->code, 0);
+        rex(&c->code, true, true, false, false);            /* r11 = flat[idx] */
+        eb_byte(&c->code, 0x8B);
+        modrm(&c->code, 2, R11, 4);
+        sib(&c->code, 3, RCX, RDX);
+        eb_dword(&c->code, 0);
+        st_i64(&c->code, in->a, R11);
+        eb_byte(&c->code, 0xE9);                            /* jmp end */
+        jover_flat = eb_pos(&c->code); eb_dword(&c->code, 0);
+        boxed_pos = eb_pos(&c->code);
+    }
     /* rax = o->list */
     rex(&c->code, true, false, false, true);
     eb_byte(&c->code, 0x8B);
@@ -1107,6 +1133,10 @@ static void emit_get_list(JitCompiler *c, IrInstr *in, uint32_t elkind, bool is_
     size_t end_pos = eb_pos(&c->code);
     for (int i = 0; i < n_sk; i++) pl_add_abs(&c->patches, sk[i], fb_pos);
     pl_add_abs(&c->patches, jover, end_pos);
+    if (!is_f64) {
+        pl_add_abs(&c->patches, jover_flat, end_pos);
+        pl_add_abs(&c->patches, jflat, boxed_pos);
+    }
 }
 
 /* ---- v1.11.0: fully-native GET_LIST_O ----

@@ -615,6 +615,11 @@ static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
             sxl_rt_error(loc, "List index out of range: %lld, line %d", (long long)idx, in->line);
             *ok = false; return -1;
         }
+        /* v1.19.0-wip Phase D: flat mirror fast path - every element is
+         * an int/bool and flat[idx] IS the payload (no kind check, no
+         * 16B-stride load). The boxed path below stays for killed or
+         * never-mirrored lists. */
+        if (in->op == OP_GET_LIST_I && o->flat) { f->ri[in->a] = o->flat[idx]; return pc + 1; }
         SxlValue el = o->list[idx];
         if (in->op == OP_GET_LIST_I) { s64 v; if (!unbox_i(el, &v)) { sxl_rt_error(loc, "list element is not an integer, line %d", in->line); *ok = false; return -1; } f->ri[in->a] = v; }
         else if (in->op == OP_GET_LIST_F) { f64 v; if (!unbox_f(el, &v)) { sxl_rt_error(loc, "list element is not a number, line %d", in->line); *ok = false; return -1; } f->rf[in->a] = v; }

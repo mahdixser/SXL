@@ -485,6 +485,38 @@ static void obj_grow_list(SxlObject *o, size_t new_cap) {
     o->list = (SxlValue *)realloc(o->list, bytes);
 }
 
+/* ---- v1.19.0-wip Phase D: the flat i64 mirror ----
+ * Non-NULL flat means every element of list[0..list_count) is VAL_INT or
+ * VAL_BOOL and flat[i] mirrors list[i]'s payload. The boxed array stays
+ * the source of truth; the mirror is a pure read-side accelerator for
+ * GET_LIST_I (vm.c fast path + the JIT's native emit_get_list). Killing
+ * it is always safe: reads fall back to the boxed path. */
+static void flat_kill(SxlObject *o) {
+    if (o->flat) { free(o->flat); o->flat = NULL; o->flat_cap = 0; }
+}
+
+static void flat_grow(SxlObject *o, size_t new_cap) {
+    if (!o->flat) return;
+    sxl_i64 *nu = (sxl_i64 *)realloc(o->flat, new_cap * sizeof(sxl_i64));
+    if (!nu) { o->flat = NULL; o->flat_cap = 0; return; }  /* kill on OOM */
+    o->flat = nu;
+    o->flat_cap = new_cap;
+}
+
+static void flat_push(SxlObject *o, SxlValue item) {
+    if (item.kind != VAL_INT && item.kind != VAL_BOOL) { flat_kill(o); return; }
+    if (!o->flat) {
+        /* the mirror only builds from element 0 - a list whose first
+         * element was boxed non-int never had a truthful prefix */
+        if (o->list_count != 1) return;
+        o->flat = (sxl_i64 *)calloc(o->list_cap ? o->list_cap : 8, sizeof(sxl_i64));
+        if (!o->flat) return;
+        o->flat_cap = o->list_cap ? o->list_cap : 8;
+    }
+    if (o->flat_cap < o->list_count) { flat_grow(o, o->list_cap); if (!o->flat) return; }
+    o->flat[o->list_count - 1] = item.kind == VAL_INT ? item.u.i : (sxl_i64)item.u.b;
+}
+
 /* Grow (or allocate) o->keys + o->vals to new_cap elements. */
 static void obj_grow_dict(SxlObject *o, size_t new_cap) {
     size_t bytes = new_cap * sizeof(SxlValue);
@@ -537,6 +569,7 @@ static void obj_free_contents(SxlObject *o) {
         for (size_t i = 0; i < o->list_count; i++) value_release(o->list[i]);
         if (!was_arena) free(o->list);
     }
+    if (o->flat) { free(o->flat); o->flat = NULL; o->flat_cap = 0; }
     if (o->keys) {
         for (size_t i = 0; i < o->key_count; i++) value_release(o->keys[i]);
         if (!was_arena) free(o->keys);
@@ -677,8 +710,10 @@ static void list_push(SxlValue list, SxlValue item) {
     if (o->list_count >= o->list_cap) {
         o->list_cap = o->list_cap ? o->list_cap * 2 : 8;
         obj_grow_list(o, o->list_cap);
+        flat_grow(o, o->list_cap);
     }
     o->list[o->list_count++] = value_retain(item);
+    flat_push(o, item);
 }
 
 /* ---- v1.11.0 dict hash index ---- */
@@ -1317,7 +1352,7 @@ static void assign_target(AstNode *target, SxlValue v, SxlEnv *env, SxlLoc loc, 
                 *ok = false; value_release(obj); value_release(key); return;
             }
             value_release(obj.u.obj->list[idx]);
-            obj.u.obj->list[idx] = value_retain(v);
+            sxl_rt_list_set(obj, idx, v);   /* v1.19.0-wip: keeps the flat mirror truthful */
         } else if (obj.kind == VAL_DICT) {
             dict_set(obj, key, v);
         } else {
@@ -1947,6 +1982,7 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
                 value_release(obj); return make_none();
             }
             if (obj.kind == VAL_LIST && strcmp(m, "insert") == 0 && n_args == 2) {
+                flat_kill(obj.u.obj);   /* memmove rewrite - mirror dies */
                 SxlValue idxv = eval_node(args[0], env, ok);
                 if (!*ok) { value_release(obj); return make_none(); }
                 SxlValue item = eval_node(args[1], env, ok);
@@ -1969,6 +2005,7 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
                 return make_none();
             }
             if (obj.kind == VAL_LIST && strcmp(m, "remove") == 0 && n_args == 1) {
+                flat_kill(obj.u.obj);   /* shift rewrite - mirror dies */
                 SxlValue item = eval_node(args[0], env, ok);
                 if (!*ok) { value_release(obj); return make_none(); }
                 bool found = false;
@@ -1987,6 +2024,7 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
                 value_release(obj); return make_none();
             }
             if (obj.kind == VAL_LIST && strcmp(m, "reverse") == 0) {
+                flat_kill(obj.u.obj);   /* swap rewrite - mirror dies */
                 for (size_t i = 0, j = obj.u.obj->list_count - 1; i < j; i++, j--) {
                     SxlValue t = obj.u.obj->list[i];
                     obj.u.obj->list[i] = obj.u.obj->list[j];
@@ -1995,6 +2033,7 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
                 value_release(obj); return make_none();
             }
             if (obj.kind == VAL_LIST && strcmp(m, "sort") == 0) {
+                flat_kill(obj.u.obj);   /* reorder rewrite - mirror dies */
                 /* insertion sort by value_cmp */
                 for (size_t i = 1; i < obj.u.obj->list_count; i++) {
                     SxlValue cur = obj.u.obj->list[i];
@@ -3249,6 +3288,13 @@ void sxl_rt_list_push(SxlValue list, SxlValue item) { list_push(list, item); }
 void sxl_rt_list_set(SxlValue list, sxl_i64 idx, SxlValue v) {
     SxlObject *o = list.u.obj;
     o->list[idx] = value_retain(v);
+    /* v1.19.0-wip Phase D: keep the flat mirror truthful */
+    if (o->flat) {
+        if ((v.kind == VAL_INT || v.kind == VAL_BOOL) && (size_t)idx < o->flat_cap)
+            o->flat[idx] = v.kind == VAL_INT ? v.u.i : (sxl_i64)v.u.b;
+        else
+            flat_kill(o);
+    }
 }
 
 bool sxl_rt_global_get(SxlScope *globals, const char *name, SxlValue *out) {
@@ -4062,6 +4108,7 @@ SxlValue sxl_rt_core_method(SxlValue obj, const char *m, SxlValue *args, int n_a
         /* v1.14.0: sort/copy/insert/remove - exact mirrors of the
          * evaluator's list-method semantics */
         if (obj.kind == VAL_LIST && strcmp(m, "sort") == 0 && n_args == 0) {
+            flat_kill(obj.u.obj);       /* reorder rewrite - mirror dies */
             for (size_t i = 1; i < obj.u.obj->list_count; i++) {
                 SxlValue cur = obj.u.obj->list[i];
                 sxl_i64 j = (sxl_i64)i - 1;

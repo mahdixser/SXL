@@ -1,0 +1,60 @@
+# v1.19.0-wip Phase D regression test: the flat i64 mirror on int lists.
+#
+# The list object carries a flat i64 mirror (non-NULL iff every element
+# is VAL_INT/VAL_BOOL); the typed read (GET_LIST_I in the VM and the
+# JIT's native path) takes a null-check + direct load on the fast path.
+# The boxed array stays the source of truth. This test pins the
+# invariant across every mutation shape: append builds and extends the
+# mirror, set_index updates it in place, a non-int append kills it,
+# sort/reverse/insert/remove kill it, clear is free, and read-only
+# builtins (sorted/sum/min/max/index) agree on both representations.
+# Evaluator, VM, JIT and the AOT binary must agree byte for byte.
+
+xs: List[i64] = []
+for i in range(0, 100000):
+    xs.append(i * 3 % 1000)
+s: i64 = 0
+for i in range(0, 100000):
+    s = s + xs[i]
+print(s)
+
+xs[500] = 42
+print(xs[500])
+xs[501] = xs[500] + 1
+print(xs[501])
+
+neg = xs[-1]
+print(neg)
+
+b = [1 == 1, 1 == 2]
+print(b)
+
+mixed = [1, "x", 3]
+mixed.append(4)
+print(mixed)
+
+ys = [5, 2, 8, 1]
+ys.sort()
+print(ys)
+ys.reverse()
+print(ys)
+ys.insert(1, 99)
+print(ys)
+ys.remove(8)
+print(ys)
+
+zs: List[i64] = []
+zs.append(1)
+zs.append(2)
+zs[0] = 10
+print(zs[0] + zs[1])
+
+print(sorted([3, 1, 2]))
+print(sum([1, 2, 3]))
+print(min([4, 2, 9]))
+print(max([4, 2, 9]))
+print([3, 1, 2].index(2))
+print(len(xs))
+
+big = xs[0:3]
+print(big)

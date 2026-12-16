@@ -97,6 +97,13 @@ struct SxlObject {
     /* Only one of these is active depending on what the object holds. */
     char  *str; size_t str_len;
     SxlValue *list; size_t list_count, list_cap;
+    /* v1.19.0-wip Phase D: flat i64 mirror of an int-only list - non-NULL
+     * iff every element of list[0..list_count) is VAL_INT/VAL_BOOL and
+     * flat[i] mirrors list[i]'s payload. append/set maintain it, insert/
+     * remove/reverse/sort and any non-int append kill it. The boxed array
+     * stays the source of truth; GET_LIST_I (vm + JIT) takes a null-check
+     * plus a direct load on the fast path. */
+    sxl_i64 *flat; size_t flat_cap;
     SxlValue *keys; size_t key_count, key_cap;
     SxlValue *vals; size_t val_count, val_cap;
     /* function */
