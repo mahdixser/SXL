@@ -4,6 +4,29 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Compiler backend / runtime (post-1.19.0 work)
+
+- **Bool formatting through the typed IR**: the IR types comparisons as
+  i64 (bools ARE ints in arithmetic), but print/str formatting now
+  reproduces the evaluator's True/False on every backend. Formatting-
+  boundary BOXes flag themselves (imm=1) when the source expression is
+  bool-shaped; vm.c builds the REAL bool (the OP_IN_OP precedent from
+  v1.14) and the AOT routes these cold sites through the interpreter
+  step. tests/test_v119.sx pins the whole matrix.
+- **Flat i64 mirror for int-only lists**: the list object carries a
+  mirror (non-NULL iff every element is VAL_INT/VAL_BOOL); the typed
+  index read (VM + the JIT's native GET_LIST_I) takes a null-check plus
+  a direct load. The boxed array stays the source of truth; append/set
+  maintain it, insert/remove/reverse/sort and non-int appends kill it.
+  Halves the cache lines per int row; the matmul-class latency win
+  needs JIT loop-invariant hoisting / SIMD reduction (next).
+- **Makefile: header dependencies** - $(HDRS) was undefined, so editing
+  compiler/common.h never triggered a rebuild and a version bump
+  shipped stale binaries. Both binaries now depend on the shared
+  headers.
+
 ## [1.19.0] - 2026-12-16
 
 Everything in [1.18.0] plus the post-release work: the v1.18.0 assets were
