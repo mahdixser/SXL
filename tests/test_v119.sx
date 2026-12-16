@@ -35,3 +35,23 @@ def report():
     print(10 > 5)
     print(d["flag"])
 report()
+
+# v1.19.0-wip: the ternary is bool-shaped when BOTH branches are, and
+# the assignment box into an OBJ slot carries the same flag (the AOT
+# executes __top__ IR natively - the only backend that sees the box).
+# Evaluator, VM, JIT and the AOT binary must agree.
+a2 = 3
+b2 = 7
+x2 = (b2 > a2) if b2 > 0 else False
+print(x2)
+y2 = (a2 > b2) if b2 < 0 else False
+print(y2)
+z2 = (b2 > a2) if a2 > 0 else 5
+print(z2)
+print(f"t={(b2 > a2) if a2 > 0 else False}")
+
+def tern_bool(c):
+    return (b2 > a2) if c else False
+
+print(tern_bool(True))
+print(tern_bool(False))

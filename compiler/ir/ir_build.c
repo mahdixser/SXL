@@ -293,6 +293,13 @@ static bool expr_is_bool(Builder *b, const AstNode *e) {
         Slot *bs = slot_of(b, e->u.name.name);
         return bs && bs->bool_src;
     }
+    if (e->kind == AST_TERNARY) {
+        /* x = (a > b) if c else False - the evaluator returns the chosen
+         * operand as-is, so the result is bool-shaped iff BOTH branches
+         * are; an int branch keeps the slot numeric. */
+        return expr_is_bool(b, e->u.ternary.then_branch)
+            && expr_is_bool(b, e->u.ternary.else_branch);
+    }
     return false;
 }
 
@@ -1587,13 +1594,36 @@ static V emit_expr(Builder *b, AstNode *e) {
             s32 ct = emit_truthy(b, c, e->loc.line);
             IrRegKind want = merge_kind(infer_expr(b, e->u.ternary.then_branch, NULL),
                                         infer_expr(b, e->u.ternary.else_branch, NULL));
+            /* v1.19.0-wip: a bool-shaped branch makes the result DYNAMICALLY
+             * typed - the evaluator returns the taken branch as-is (True or
+             * 5 for `(b > a) if c else 5`), so a ternary with either branch
+             * bool-shaped widens to OBJ and each branch boxes with its OWN
+             * shape (both-bool = always a REAL bool; bool/int = correct at
+             * runtime, formatted per the taken branch). */
+            if (want != RK_OBJ &&
+                (expr_is_bool(b, e->u.ternary.then_branch) ||
+                 expr_is_bool(b, e->u.ternary.else_branch)))
+                want = RK_OBJ;
             V out = tempv(b, want == RK_OBJ ? RK_OBJ : want);
             s32 jelse = emit(b, OP_JMPIFNOT, RK_I64, ct, 0, 0, 0, 0, e->loc.line);
             V a = emit_expr(b, e->u.ternary.then_branch);
+            if (out.k == RK_OBJ && a.k != RK_OBJ) {
+                /* v1.19.0-wip: same flag rule as the assignment box - the
+                 * branch value boxes here, so the flag must come from the
+                 * branch node, not from a later read site */
+                s32 t = tempv(b, RK_OBJ).r;
+                emit(b, OP_BOX, (u8)a.k, t, a.r, 0, expr_is_bool(b, e->u.ternary.then_branch) ? 1 : 0, 0, e->loc.line);
+                a = (V){ RK_OBJ, t };
+            }
             emit_copy(b, out, a, e->loc.line);
             s32 jend = emit(b, OP_JMP, RK_I64, 0, 0, 0, 0, 0, e->loc.line);
             fn_code(b)->code[jelse].imm = fn_code(b)->n_code;
             V cv = emit_expr(b, e->u.ternary.else_branch);
+            if (out.k == RK_OBJ && cv.k != RK_OBJ) {
+                s32 t = tempv(b, RK_OBJ).r;
+                emit(b, OP_BOX, (u8)cv.k, t, cv.r, 0, expr_is_bool(b, e->u.ternary.else_branch) ? 1 : 0, 0, e->loc.line);
+                cv = (V){ RK_OBJ, t };
+            }
             emit_copy(b, out, cv, e->loc.line);
             fn_code(b)->code[jend].imm = fn_code(b)->n_code;
             return out; }
@@ -2162,6 +2192,17 @@ static void emit_assign_to(Builder *b, AstNode *target, V val, const AstNode *va
             return;
         }
         V dst = { s->k, s->idx };
+        if (dst.k == RK_OBJ && val.k != RK_OBJ) {
+            /* v1.19.0-wip: flag the assignment box - a bool-shaped value
+             * stored into an OBJ slot must box as a REAL bool, or every
+             * later read (print, fstring, containers) formats 1/0 where
+             * the evaluator prints True/False. The AOT was the only
+             * backend executing __top__ IR, so this diverged only there;
+             * in def bodies the VM and JIT hit the same shape. */
+            s32 t = tempv(b, RK_OBJ).r;
+            emit(b, OP_BOX, (u8)val.k, t, val.r, 0, expr_is_bool(b, value_node) ? 1 : 0, 0, line);
+            val = (V){ RK_OBJ, t };
+        }
         emit_copy(b, dst, val, line);
         return;
     }
