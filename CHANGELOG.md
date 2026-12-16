@@ -4,7 +4,7 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.20.0] - 2026-12-16
 
 ### Compiler backend / runtime (post-1.19.0 work)
 
@@ -26,6 +26,13 @@ adheres to [Semantic Versioning](https://semver.org/).
   compiler/common.h never triggered a rebuild and a version bump
   shipped stale binaries. Both binaries now depend on the shared
   headers.
+- **sxlrt AOT template refreshed**: the template binary committed with
+  1.19.0 release prep was linked from pre-bool-fix sources, so every
+  'sxl build' output printed 1/0 where the evaluator, VM and JIT print
+  True/False (the AOT runs the app by copying this template and
+  appending the payload). Rebuilt from current sources
+  (344736 -> 348872 bytes); the template rule now depends on the
+  shared headers so the stale-binary class cannot recur silently.
 
 ## [1.19.0] - 2026-12-16
 
