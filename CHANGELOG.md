@@ -4,6 +4,63 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.19.0] - 2026-12-16
+
+Everything in [1.18.0] plus the post-release work: the v1.18.0 assets were
+cut at the release-prep commit, and the changes below landed after that
+cut - they ship here.
+
+### Compiler backend
+
+- **Unannotated top-level scalars type too**: the observer-gated
+  typed-slot path no longer requires an explicit annotation - `state = 0`
+  at module scope infers the value kind at collect time (i64 from int
+  literals and pure arithmetic on them, f64 likewise) and pins the same
+  typed register slot an annotated assignment takes. Uninferable values
+  (containers, objects) keep the exact v1.13.0 globals routing. A
+  top-level unannotated loop now runs on registers.
+- **DCE fix: attribute receivers** - `ir_uses` marked the OP_GET_ATTR
+  DESTINATION register (a) instead of the receiver (b), so the MOV/BOX
+  feeding a receiver held in a named slot looked dead and was deleted:
+  every attribute read on an object local (`result.sha256`) then saw an
+  uninitialized register. Found while typing unannotated top-level code;
+  the two ship together.
+
+### AOT
+
+- **The entry is always `__top__`**: the image writer picked `main` as
+  the binary entry whenever the program defined one, on the assumption
+  that "its own top-level is then empty" - false ever since module
+  imports, classes and typed top-level scalars existed. Such a binary
+  NEVER executed the top level: every import/class binding was missing
+  and any def reading one raised `Undefined variable` at runtime while
+  the evaluator agreed (the examples/stdlib.sx shape, reproduced without
+  any other change). The synthetic `__top__` wrapper reproduces the
+  evaluator's semantics exactly - including that the evaluator never
+  auto-calls `main`: a def named main is a binding like any other, so
+  call it explicitly (binaries relying on the old implicit call must add
+  the explicit call). The entry fix also closes the "module-level def
+  reads a top-level import or class binding" issue recorded as follow-up
+  work in the 1.18.0-wip audit - it was THIS bug, not a globals-scope
+  problem.
+- **The capsule cache key folds the compiler binary**: the key hashed
+  the version STRING, so a rebuilt compiler with an unchanged string
+  served stale capsules from the previous build - found when the AOT
+  entry fix passed a fresh-cache manual run while the Makefile matrix
+  kept failing on cached pre-fix capsules. The key now hashes
+  /proc/self/exe alongside the version string, template bytes, source
+  bytes and the SXL_* environment.
+
+### Tests
+
+- tests/test_v118_defs.sx part 2: a module-level def reads two imports
+  and a module-level class through three call shapes - evaluator, VM,
+  JIT and the AOT binary agree (47 PASS).
+- Recorded follow-up: a bare `print(a > b)` diverges today - the IR
+  types comparisons as i64, so the VM/JIT/AOT print 0/1 where the
+  evaluator prints True/False; bool-kind tracking through BOX/print is
+  the next item.
+
 ## [1.18.0] - 2026-12-14
 
 Phase C lands: top-level code now compiles like a function body. A typed

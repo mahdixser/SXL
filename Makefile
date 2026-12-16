@@ -62,7 +62,15 @@ OBJ = $(SRC:.c=.o)
 
 all: $(BIN) $(BINRT)
 
-$(BIN): $(SRC)
+# v1.19.0: header dependencies were missing entirely - $(HDRS) expanded
+# empty, so editing compiler/common.h (the version string lives there)
+# silently failed to rebuild anything. Both binaries now depend on the
+# shared headers; a version bump rebuilds.
+HDRS = compiler/common.h compiler/ast/ast.h compiler/ir/ir.h \
+    compiler/ir/aot_reloc.h compiler/jit/jit.h compiler/parser/parser.h \
+    compiler/semantic/eval.h compiler/core/sxl_arena.h
+
+$(BIN): $(SRC) $(HDRS)
 	$(CC) $(CFLAGS) -o $(BIN) $(SRC) $(LDFLAGS) $(LDLIBS)
 
 %.o: %.c
