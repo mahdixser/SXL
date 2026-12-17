@@ -862,12 +862,27 @@ static bool is_jump_op(u8 op) {
 }
 
 static void pass_licm(IrFunc *fn) {
+    /* v1.21.0-wip: barren-region fix - the old code RETURNED when the
+     * first back-edge's region had nothing to hoist, so every loop after
+     * a barren one (e.g. the append/setup loops that precede the compute
+     * loop in virtually every benchmark) never got LICM at all. Barren
+     * (header,back) pairs are now marked and the scan moves on to the
+     * next back-edge; pairs that DID hoist stay re-analyzable so a
+     * mutation can cascade. */
+    s64 skip_pair[64];
+    s32 n_skip = 0;
     for (int round = 0; round < 8; round++) {
-        /* find the first back-edge */
+        /* find the first back-edge whose region was not already found
+         * barren (same (header,back) pair) */
         s32 back = -1;
+        s64 cur_key = 0;
         for (s32 pc = 1; pc < fn->n_code; pc++) {
             if (fn->code[pc].op == OP_JMP && fn->code[pc].imm >= 0 && fn->code[pc].imm < pc) {
-                back = pc; break;
+                s64 key = ((s64)fn->code[pc].imm << 32) | pc;
+                bool seen = false;
+                for (s32 q = 0; q < n_skip; q++)
+                    if (skip_pair[q] == key) { seen = true; break; }
+                if (!seen) { back = pc; cur_key = key; break; }
             }
         }
         if (back < 0) return;
@@ -964,7 +979,8 @@ static void pass_licm(IrFunc *fn) {
         free(wpos);
         free(target);
 
-        if (unsafe || n_hoist == 0) return;   /* one region per round */
+        if (n_skip < 64) skip_pair[n_skip++] = cur_key;
+        if (unsafe || n_hoist == 0) continue;   /* barren: next back-edge */
 
         /* compact the array without the hoisted instructions, then insert
          * the hoisted block right before the header. No hoisted instruction

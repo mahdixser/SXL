@@ -633,9 +633,13 @@ static void emit_iop_form(JitCompiler *c, ArithOp op, int dst, int src_reg, int 
 
 static void emit_iarith(JitCompiler *c, ArithOp op, IrInstr *in) {
     RegAlloc *ra = c->ra;
-    /* the direct forms use the destination as an operand (a == b
-     * accumulators), so a freshly assigned slot must hold the value */
-    if (ra) ra_ensure_i(c, in->a, true);
+    /* v1.21.0-wip: preload only when the dst IS an operand (a == b
+     * accumulators, or a == c for commutative ops) - the direct forms
+     * read it. Any other form fully overwrites the dst first, so
+     * preloading a freshly assigned slot loaded the STALE dst value
+     * the op was about to discard (one dead load per loop iteration). */
+    bool acc = (in->a == in->b) || (in->a == in->c && op != AI_SUB);
+    if (ra) ra_ensure_i(c, in->a, acc);
     s32 sa = ra ? ra->loc_i[in->a] : 0, sb = ra ? ra->loc_i[in->b] : 0, sc = ra ? ra->loc_i[in->c] : 0;
     int da = sa ? gpr_pool[sa - 1] : -1, db = sb ? gpr_pool[sb - 1] : -1, dc = sc ? gpr_pool[sc - 1] : -1;
     bool comm = (op != AI_SUB);
