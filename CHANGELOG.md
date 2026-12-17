@@ -4,6 +4,32 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.21.0] - 2026-12-16
+
+### Compiler backend / JIT (post-1.20.0 work)
+
+- **Ternary bool formatting fixed**: `expr_is_bool` did not know
+  AST_TERNARY, so `x = (a > b) if c else False` left the slot unflagged
+  and printed 1/0 on every backend that runs the IR (in def bodies).
+  The plain slot-assignment path (emit_assign_to -> emit_copy) and the
+  ternary's own branch boxes now carry the bool-format flag too - the
+  assignment box was the root cause of the AOT divergence this class
+  of bugs kept resurfacing from. The evaluator/VM/JIT/AOT matrix is
+  uniform again.
+- **sxlrt AOT template refreshed** after the ternary fix (the template
+  embeds the builder; a stale template would ship the old behavior in
+  every 'sxl build' output).
+- **Phase D: ro reads through R13** - the frame buffer is
+  ri|rf|ro contiguous (sxl_vm_call is its only constructor) and the
+  prologue's R13 holds its base, so every ro access addresses
+  [r13 + K + off] with K = (n_i64 + n_f64)*8 known at compile time.
+  All 16 ro accesses in jit.c read through R13 (ro_disp helper); the
+  five per-op `mov r10, [r12+ro]` loads are deleted. No allocator
+  change. The dependent-load chain per typed list read drops from 6
+  to 4 loads. matmul 512 (JIT run): 6.56s -> 6.02s mean over 3 runs
+  (~8%); loop_sum/fib unchanged. Matrix: 51 PASS, byte-identical
+  outputs across evaluator/VM x3/JIT/AOT.
+
 ## [1.20.0] - 2026-12-16
 
 ### Compiler backend / runtime (post-1.19.0 work)
