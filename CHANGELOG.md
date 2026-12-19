@@ -4,6 +4,75 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.23.0] - 2026-12-19
+
+### Interpreter: module statements on the register VM
+
+- **The run path finally uses __top__**: sxl_ir_build_top existed only
+  on the build (AOT) path; 'sxl run' kept every module statement on the
+  AST evaluator, so the v1.18.0 typed-module-scalar work (annotation
+  when present, else infer from the value, merge_kind toward OBJ on
+  disagreement - the per-assignment purity scan) never reached the
+  interpreter's top level. sxl_eval_program now binds module defs in
+  the globals scope exactly as the evaluator does, builds __top__ (any
+  bail falls through to the evaluator unchanged) and runs it via
+  sxl_vm_call. A VM runtime error surfaces through the same g_err tail
+  and is never retried. Top-level 20M-iteration int loop: 11.99s ->
+  0.057s (~210x); with --jit the whole module is native.
+
+### Optimizer: register allocator join-unassign + copy-propagation
+
+- **RA join-unassign (linear-compile-correct)**: the allocator map must
+  not carry a slot assignment across an edge created before the
+  assignment existed. Three drop points, each dropping slots whose
+  generation stamp is newer than the region boundary: real IR forks
+  (sibling arms), every jump-target entry (the exit edge), and every
+  back-edge (the header's second arrival). fork_gen stamps every fresh
+  assignment; region_gen advances only at joins; pre-header hoisting
+  keeps its registers.
+- **Accumulator copy-propagation re-landed**: `t2 = t + k; t = t2` is
+  retargeted and the MOV dropped when the ALU result has exactly one
+  use and the MOV is not a jump target - one less store+load pair per
+  iteration in every hot loop. (The v1.22.0 attempt was reverted; this
+  is the same pass on top of the join-unassign it needed.)
+
+### Phase D: typed-list read hoisting
+
+- **LIST_HDR + GET_LIST_IC**: pass_list_hoist decomposes the
+  per-access container chain of GET_LIST_I inside a loop region -
+  LIST_HDR performs the kind check and extracts (object, count, flat)
+  once at the pre-header; GET_LIST_IC reads through the hoisted header.
+  Per-access chain: kind branch + object load + object-dereferenced
+  neg/bounds (6 loads) -> idx + count + flat + element (4 loads). A
+  loop is rewritten only when its region has no list mutator and the
+  container register has no writer inside it; GET_LIST_IC falls back
+  through the container when flat is NULL. All three backends run the
+  new ops.
+- **infer_expr(AST_INDEX) fix**: the elem-kind lookup was gated on the
+  container's own kind being scalar - a list VALUE is RK_OBJ, so every
+  a[k] on an annotated List[i64] inferred OBJ and demoted accumulators
+  to BOX + BIN_DYN. The elem kind comes from the container's
+  annotation.
+- **JIT pre-kill flush**: the hdr sits at the pre-header where
+  LICM-hoisted LDCs are still dirty - killing scratch without storing
+  lost the hoisted counter constant and spun the first hoisted loop
+  forever (caught by the matrix as a hang).
+- matmul 6.23 -> 5.89-6.01s (~5%).
+
+### bool-kind coverage
+
+- **tests/test_v123.sx**: the bool-format class pushed through every
+  boundary the ternary fix and the top-VM path can reach (ternaries,
+  module-scope containers, f-strings, call staging, reassignment
+  flips). It caught a real divergence on its first run.
+- **'-> bool' retmap fix**: the return-type map classified bool as
+  RK_I64, so print(flag(a < b)) printed 1 where the evaluator prints
+  True. The v1.14.0 rule (bools stay boxed) applies to return types;
+  bool returns are now RK_OBJ.
+
+Matrix: 53 PASS byte-identical (two new checks: the v123 backend
+agreement and its AOT check).
+
 ## [1.22.0] - 2026-12-18
 
 ### Optimizer / JIT codegen (post-1.21.0 work)
