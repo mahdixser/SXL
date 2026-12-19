@@ -4,6 +4,34 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.22.0] - 2026-12-18
+
+### Optimizer / JIT codegen (post-1.21.0 work)
+
+- **LICM barren-region fix**: pass_licm returned when the first
+  back-edge's region had nothing to hoist, so every loop after a barren
+  one (the append/setup loops that precede the compute loop in
+  virtually every benchmark) never got LICM at all. Barren
+  (header,back) pairs are now marked and the scan moves on to the next
+  back-edge; hoisted pairs stay re-analyzable for cascading.
+- **Conditional dst preload in emit_iarith**: preloading a freshly
+  assigned register slot loaded the STALE dst value for every
+  non-accumulator form (the op fully overwrites the dst first) - one
+  dead load per ALU op in every loop. Preload now only fires when the
+  dst IS an operand (a==b, or a==c for commutative ops).
+- **Accumulator copy-propagation: implemented and reverted**. The
+  51-test matrix caught it: retargeting `t2 = t + k; t = t2` produces
+  cross-branch accumulator uses the register allocator's linear
+  slot-lifetime model cannot verify - a slot assigned inside an
+  untaken branch holds garbage at a later accumulator use in a sibling
+  branch (fcmps returned a heap pointer from the a==b path; confirmed
+  in the disassembly: 'add rbx, mem' trusted RBX from a branch that
+  never ran). Re-enabling needs join-point slot unassignment in the RA,
+  recorded as follow-up work.
+- Numbers: mb1 micro-loop 0.463 -> 0.442s median; matmul/mb3 within
+  run-to-run noise. Matrix 51 PASS, byte-identical outputs across
+  evaluator/VM x3/JIT/AOT.
+
 ## [1.21.0] - 2026-12-16
 
 ### Compiler backend / JIT (post-1.20.0 work)
