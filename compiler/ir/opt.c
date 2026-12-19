@@ -861,6 +861,61 @@ static bool is_jump_op(u8 op) {
     return op == OP_JMP || op == OP_JMPIF || op == OP_JMPIFNOT;
 }
 
+/* pass 2b: accumulator copy-propagation - re-landed on top of the RA
+ * join-unassign. The for-loop lowering emits `t2 = t + k; t = t2` (ALU
+ * dst, then a MOV into the real accumulator). When the ALU result has
+ * exactly one use (that MOV) and the MOV is not a jump target, retarget
+ * the ALU's dst to the accumulator and drop the MOV: one less store +
+ * load pair in every hot loop. Soundness now rests on the JIT side:
+ * the retargeted accumulator's slot is assigned inside a branch, and
+ * the RA drops branch-local assignments at the join, so a sibling
+ * branch reloads instead of trusting a register from a path that never
+ * ran. One rewrite per invocation, driven to fixpoint by the caller. */
+static int pass_copyprop_once(IrFunc *fn) {
+    char *target = calloc((size_t)fn->n_code + 1, 1);
+    for (s32 pc = 0; pc < fn->n_code; pc++)
+        if (is_jump_op(fn->code[pc].op)) {
+            s64 t = fn->code[pc].imm;
+            if (t >= 0 && t < fn->n_code) target[t] = 1;
+        }
+    for (s32 pc = 0; pc + 1 < fn->n_code; pc++) {
+        IrInstr *al = &fn->code[pc], *mv = &fn->code[pc + 1];
+        u8 op = al->op;
+        bool alu = op == OP_ADD_I || op == OP_SUB_I || op == OP_MUL_I
+                || op == OP_AND_I || op == OP_OR_I || op == OP_XOR_I;
+        if (!alu || mv->op != OP_MOV || mv->k != 0) continue;
+        s32 y = al->a, x = mv->a;
+        if (y != mv->b || x == y) continue;
+        if (target[pc + 1]) continue;           /* entry into the MOV */
+        /* y must have exactly one use: this MOV */
+        s32 uses = 0;
+        for (s32 q = 0; q < fn->n_code && uses <= 1; q++) {
+            s32 u[SXL_IR_MAX_USE];
+            ir_uses(fn, &fn->code[q], u);
+            for (int k = 0; k < SXL_IR_MAX_USE; k++) if (u[k] == y) uses++;
+        }
+        if (uses != 1) continue;
+        al->a = x;
+        s32 d = pc + 1;
+        memmove(&fn->code[d], &fn->code[d + 1],
+                (size_t)(fn->n_code - d - 1) * sizeof(IrInstr));
+        fn->n_code--;
+        /* jump targets past the deleted slot shift down */
+        for (s32 q = 0; q < fn->n_code; q++)
+            if (is_jump_op(fn->code[q].op) && fn->code[q].imm > d)
+                fn->code[q].imm--;
+        free(target);
+        return 1;
+    }
+    free(target);
+    return 0;
+}
+static int pass_copyprop(IrFunc *fn) {
+    int n = 0;
+    for (int i = 0; i < 64 && pass_copyprop_once(fn); i++) n++;
+    return n;
+}
+
 static void pass_licm(IrFunc *fn) {
     /* v1.21.0-wip: barren-region fix - the old code RETURNED when the
      * first back-edge's region had nothing to hoist, so every loop after
@@ -1158,6 +1213,7 @@ void sxl_ir_opt(IrFunc *fn) {
             int changes = 0;
             if (!skip || strcmp(skip, "dce") != 0) changes = pass_dce(fn);
             if (!skip || strcmp(skip, "constprop") != 0) pass_constprop(fn, &changes);
+            if (!skip || strcmp(skip, "copyprop") != 0) changes += pass_copyprop(fn);
             if (!changes) break;
         }
         if (!skip || strcmp(skip, "licm") != 0) pass_licm(fn);

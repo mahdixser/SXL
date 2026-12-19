@@ -333,6 +333,7 @@ static const int xmm_pool[XMM_POOL_MAX] = { 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
 typedef struct {
     s32 vreg;      /* IR register currently held, -1 when empty */
     bool dirty;    /* register newer than the frame slot */
+    s32 gen;       /* v1.23.0-wip: fork_gen at assignment time */
 } PhysReg;
 
 typedef struct {
@@ -341,6 +342,7 @@ typedef struct {
     PhysReg gpr[GPR_POOL_MAX];
     PhysReg xmm[XMM_POOL_MAX];
     s32 n_gpr, n_xmm;
+    s32 fork_gen, region_gen;   /* v1.23.0-wip: join-unassign tracking */
     bool n_f64_zero;       /* R14 joinable to the pool */
 } RegAlloc;
 
@@ -368,6 +370,7 @@ typedef struct {
     RegAlloc *ra;
     s32 *end_i, *end_f;       /* last pc that reads/writes each vreg */
     u8  *is_join;             /* per pc: jump target with >1 predecessor */
+    u8  *is_target;           /* v1.23.0-wip: per pc: any jump target */
     s32  cur_pc;
     /* v1.12.0 AOT mode: when set, every pointer site is emitted as a zero
      * imm64 plus a relocation record instead of a resolved address, so the
@@ -1759,6 +1762,7 @@ static void ra_ensure_i(JitCompiler *c, int vreg, bool preload) {
         s32 i = order[k];
         if (ra->gpr[i].vreg == -1) {
             ra->gpr[i].vreg = vreg; ra->gpr[i].dirty = false;
+            ra->gpr[i].gen = ra->fork_gen;
             ra->loc_i[vreg] = i + 1;
             if (preload) ld_i64(&c->code, gpr_pool[i], vreg);
             return;
@@ -1775,6 +1779,7 @@ static void ra_ensure_i(JitCompiler *c, int vreg, bool preload) {
         if (ra->gpr[best].dirty) st_i64(&c->code, ra->gpr[best].vreg, gpr_pool[best]);
         ra->loc_i[ra->gpr[best].vreg] = 0;
         ra->gpr[best].vreg = vreg; ra->gpr[best].dirty = false;
+        ra->gpr[best].gen = ra->fork_gen;
         ra->loc_i[vreg] = best + 1;
         if (preload) ld_i64(&c->code, gpr_pool[best], vreg);
     }
@@ -1786,6 +1791,7 @@ static void ra_ensure_f(JitCompiler *c, int vreg, bool preload) {
     for (s32 i = 0; i < ra->n_xmm; i++) {
         if (ra->xmm[i].vreg == -1) {
             ra->xmm[i].vreg = vreg; ra->xmm[i].dirty = false;
+            ra->xmm[i].gen = ra->fork_gen;
             ra->loc_f[vreg] = i + 1;
             if (preload) ld_f64(&c->code, xmm_pool[i], vreg);
             return;
@@ -1801,9 +1807,28 @@ static void ra_ensure_f(JitCompiler *c, int vreg, bool preload) {
         if (ra->xmm[best].dirty) st_f64(&c->code, ra->xmm[best].vreg, xmm_pool[best]);
         ra->loc_f[ra->xmm[best].vreg] = 0;
         ra->xmm[best].vreg = vreg; ra->xmm[best].dirty = false;
+        ra->xmm[best].gen = ra->fork_gen;
         ra->loc_f[vreg] = best + 1;
         if (preload) ld_f64(&c->code, xmm_pool[best], vreg);
     }
+}
+
+/* v1.23.0-wip: drop every slot assigned after the current region
+ * boundary (a fork since the last join). Values were already flushed by
+ * the arrival edge, so dropping is safe; later uses reload. */
+static void ra_drop_post_region(JitCompiler *c) {
+    RegAlloc *ra = c->ra;
+    if (!ra) return;
+    for (s32 i = 0; i < ra->n_gpr; i++)
+        if (ra->gpr[i].vreg >= 0 && ra->gpr[i].gen > ra->region_gen) {
+            ra->loc_i[ra->gpr[i].vreg] = 0;
+            ra->gpr[i].vreg = -1; ra->gpr[i].dirty = false;
+        }
+    for (s32 i = 0; i < ra->n_xmm; i++)
+        if (ra->xmm[i].vreg >= 0 && ra->xmm[i].gen > ra->region_gen) {
+            ra->loc_f[ra->xmm[i].vreg] = 0;
+            ra->xmm[i].vreg = -1; ra->xmm[i].dirty = false;
+        }
 }
 
 /* per-instruction allocator prelude: expire dead ranges, join resets */
@@ -1819,7 +1844,11 @@ static void ra_prelude(JitCompiler *c, int pc) {
      * Storing HERE would be wrong: the latch re-enters through pom(pc),
      * past that flush, carrying DIFFERENT register contents - the
      * original flush-at-join corrupted the hoisted header values. */
-    if (c->is_join && c->is_join[pc]) ra_kill_caller(c);
+    if (c->is_join && c->is_join[pc]) {
+        ra_kill_caller(c);
+        ra_drop_post_region(c);
+        ra->region_gen = ra->fork_gen;
+    }
 }
 
 /* ---- the main compile loop ---- */
@@ -1831,6 +1860,9 @@ static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
      * it (linear flow), while every jump to pc lands on pom(pc) - AFTER
      * the flush - carrying its own already-flushed state. */
     if (c->ra && c->is_join && c->is_join[pc]) ra_flush_dirty(c);
+    if (c->ra && c->is_target && c->is_target[pc])
+        ra_drop_post_region(c);    /* v1.23.0-wip: the edge predates the
+                                    * body's assignments - never trust them */
     pom_add(&c->pc_off, pc, eb_pos(&c->code));
     ra_prelude(c, pc);                     /* v1.15.0 Phase C1 */
     switch (in->op) {
@@ -2112,11 +2144,17 @@ static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
         case OP_GE_F: emit_fcmp(c, false, 0x93, in); return;  /* setae = b >= c */
         case OP_JMP: {
             ra_flush_dirty(c);             /* the target block reads memory */
+            if (in->imm < pc)              /* v1.23.0-wip: back-edge - the
+                                            * header's 2nd arrival must not
+                                            * inherit the body's slot state */
+                ra_drop_post_region(c);
             emit_jmp_rel32(c, 0xE9, 0, (int32_t)in->imm);
             return;
         }
         case OP_JMPIF: {
             ra_flush_dirty(c);             /* successors read the frame */
+            ra_drop_post_region(c);        /* v1.23.0-wip: sibling arms */
+            if (c->ra) c->ra->fork_gen++;  /* region_gen moves at joins only */
             ld_i64_l(c, RAX, in->a);
             rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x85); modrm(&c->code, 3, RAX, RAX); /* test rax, rax */
             emit_jmp_rel32(c, 0x0F, 0x85, (int32_t)in->imm); /* jne rel32 */
@@ -2124,6 +2162,8 @@ static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
         }
         case OP_JMPIFNOT: {
             ra_flush_dirty(c);
+            ra_drop_post_region(c);        /* v1.23.0-wip: sibling arms */
+            if (c->ra) c->ra->fork_gen++;  /* region_gen moves at joins only */
             ld_i64_l(c, RAX, in->a);
             rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x85); modrm(&c->code, 3, RAX, RAX);
             emit_jmp_rel32(c, 0x0F, 0x84, (int32_t)in->imm); /* je rel32 */
@@ -2269,6 +2309,15 @@ static bool jit_compile_core(JitCompiler *c) {
                 for (s32 pc = 1; pc < fn->n_code; pc++) c->is_join[pc] = preds[pc] >= 2;
                 free(preds);
             }
+            if (c->is_join) {
+                c->is_target = calloc((size_t)fn->n_code + 1, 1);
+                for (s32 pc = 0; pc < fn->n_code; pc++) {
+                    IrInstr *in = &fn->code[pc];
+                    if ((in->op == OP_JMP || in->op == OP_JMPIF || in->op == OP_JMPIFNOT) &&
+                        in->imm >= 0 && in->imm < fn->n_code)
+                        c->is_target[in->imm] = 1;
+                }
+            }
         }
     }
 
@@ -2319,6 +2368,7 @@ static bool jit_compile_core(JitCompiler *c) {
     free(c->end_i); c->end_i = NULL;
     free(c->end_f); c->end_f = NULL;
     free(c->is_join); c->is_join = NULL;
+    free(c->is_target); c->is_target = NULL;
 
     return true;
 }
