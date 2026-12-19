@@ -254,7 +254,13 @@ static IrRegKind infer_expr(Builder *b, AstNode *e, s8 *elem_out) {
             if (e->u.index.is_slice) return RK_OBJ;
             s8 el;
             IrRegKind ok_kind = infer_expr(b, e->u.index.obj, &el);
-            if ((ok_kind == RK_I64 || ok_kind == RK_F64) && e->u.index.obj->kind == AST_NAME) {
+            /* v1.23.0-wip: the container's own kind is RK_OBJ (a list VALUE
+             * is an object) - gating the elem lookup on it made every
+             * a[k] on an annotated List[i64] infer OBJ, which demoted the
+             * whole accumulator expression to the dynamic path. The elem
+             * kind comes from the container's annotation, so trust it
+             * whenever the container is a known local. */
+            if (e->u.index.obj->kind == AST_NAME) {
                 Slot *s = slot_of(b, e->u.index.obj->u.name.name);
                 if (s && s->elem >= 0) return (IrRegKind)s->elem;
             }

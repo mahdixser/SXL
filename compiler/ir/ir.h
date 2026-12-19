@@ -201,6 +201,13 @@ typedef enum {
      * emit skip them: interpret-only), so no native unwind machinery. */
     OP_TRY_PUSH,    /* push handler pc = imm                        */
     OP_TRY_POP,     /* leave the try body normally                  */
+    /* v1.23.0-wip Phase D: hoisted list-read chain (pass_list_hoist).
+     * Created ONLY for loop regions with no list mutators and a
+     * write-free container register, so the hoisted flat pointer stays
+     * valid for the whole region. */
+    OP_LIST_HDR,    /* a=count(I64) c=flat(I64) <- objregs[b]; kind-checked */
+    OP_GET_LIST_IC, /* a(I64) = flat[idx]; imm=(flat_v<<32)|cnt_v;
+                     * b=container for the null-flat fallback, c=index */
 } IrOp;
 
 #define IR_RET_NONE 255

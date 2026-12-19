@@ -55,6 +55,7 @@ static bool op_impure(u8 op) {
         case OP_DIV_F: case OP_FLOORDIV_F: case OP_MOD_F:
         case OP_UNBOX:
         case OP_GET_LIST_I: case OP_GET_LIST_F: case OP_GET_LIST_O:
+        case OP_LIST_HDR: case OP_GET_LIST_IC:
         case OP_SET_LIST_I: case OP_SET_LIST_F: case OP_SET_LIST_O:
         case OP_GET_STRCHAR:
         case OP_INDEX_DYN: case OP_SET_INDEX_DYN:
@@ -139,6 +140,13 @@ static void ir_uses(IrFunc *fn, IrInstr *in, s32 use[SXL_IR_MAX_USE]) {
             use[0] = gid_o(fn, in->b); break;
         case OP_GET_LIST_I: case OP_GET_LIST_F: case OP_GET_LIST_O:
             use[0] = gid_o(fn, in->b); use[1] = gid_i(fn, in->c); break;
+        case OP_LIST_HDR:
+            use[0] = gid_o(fn, in->b); break;
+        case OP_GET_LIST_IC:
+            use[0] = gid_o(fn, in->b); use[1] = gid_i(fn, in->c);
+            use[2] = gid_i(fn, (s32)(in->imm >> 32));
+            use[3] = gid_i(fn, (s32)(in->imm & 0xffffffffLL));
+            break;
         case OP_SET_LIST_I:
             use[0] = gid_o(fn, in->a); use[1] = gid_i(fn, in->b); use[2] = gid_i(fn, in->c); break;
         case OP_SET_LIST_F:
@@ -321,6 +329,7 @@ static s32 dst_gid(IrFunc *fn, IrInstr *in) {
         case OP_LT_F: case OP_GT_F: case OP_LE_F: case OP_GE_F:
         case OP_FLOORDIV_I: case OP_MOD_I: case OP_POW_I:
         case OP_TRUTHY: case OP_LEN: case OP_GET_LIST_I:
+        case OP_LIST_HDR: case OP_GET_LIST_IC:
         case OP_CMP_OBJ:
             return gid_i(fn, in->a);
         case OP_LDC_F: case OP_NEG_F: case OP_I2F:
@@ -916,6 +925,169 @@ static int pass_copyprop(IrFunc *fn) {
     return n;
 }
 
+/* ---------- pass 2c: typed-list read hoisting (v1.23.0-wip Phase D) ----------
+ *
+ * Decomposes the per-access container chain of OP_GET_LIST_I inside a
+ * loop region: OP_LIST_HDR performs the kind check and extracts
+ * (object, count, flat) ONCE at the pre-header; OP_GET_LIST_IC reads
+ * through the hoisted header - the per-access chain drops the kind
+ * branch, the object load and the object-dereferenced neg/bounds steps.
+ *
+ * Soundness: the pass rewrites a loop only when the region
+ * [header..back] contains NO list mutator op (append/set/call/dynamic/
+ * print/global-set/try) and the container register has no writer inside
+ * the region - the hoisted flat pointer cannot be killed mid-loop.
+ * GET_LIST_IC still falls back through the container when flat is NULL,
+ * so a hoisted header of a never-mirrored list stays correct. */
+static bool op_is_list_mutator(u8 op) {
+    switch (op) {
+        case OP_APPEND: case OP_SET_LIST_I: case OP_SET_LIST_F: case OP_SET_LIST_O:
+        case OP_CALL_USER: case OP_CALL_BUILTIN: case OP_CALL_GNAME: case OP_CALL_DYN:
+        case OP_CALL_METHOD: case OP_BIN_DYN: case OP_UN_DYN: case OP_PRINT:
+        case OP_SET_GLOBAL: case OP_SET_INDEX_DYN: case OP_SET_ATTR:
+        case OP_TRY_PUSH: case OP_TRY_POP:
+            return true;
+        default: return false;
+    }
+}
+static void pass_list_hoist(IrFunc *fn) {
+    s64 skip_pair[64];
+    s32 n_skip = 0;
+    for (int round = 0; round < 8; round++) {
+        /* first unprocessed back-edge (same scheme as pass_licm) */
+        s32 back = -1;
+        s64 cur_key = 0;
+        for (s32 pc = 1; pc < fn->n_code; pc++) {
+            if (fn->code[pc].op == OP_JMP && fn->code[pc].imm >= 0 && fn->code[pc].imm < pc) {
+                s64 key = ((s64)fn->code[pc].imm << 32) | pc;
+                bool seen = false;
+                for (s32 q = 0; q < n_skip; q++)
+                    if (skip_pair[q] == key) { seen = true; break; }
+                if (!seen) { back = pc; cur_key = key; break; }
+            }
+        }
+        if (back < 0) return;
+        s32 header = (s32)fn->code[back].imm;
+
+        char *target = calloc((size_t)fn->n_code + 1, 1);
+        for (s32 pc = 0; pc < fn->n_code; pc++) {
+            if (is_jump_op(fn->code[pc].op)) {
+                s64 t = fn->code[pc].imm;
+                if (t >= 0 && t < fn->n_code) target[t] = 1;
+            }
+        }
+        bool unsafe = false;
+        for (s32 pc = 0; pc < fn->n_code && !unsafe; pc++) {
+            if (!is_jump_op(fn->code[pc].op)) continue;
+            s64 t = fn->code[pc].imm;
+            if (t > header && t < back && (pc < header || pc > back)) unsafe = true;
+        }
+        s32 jend = -1;
+        for (s32 pc = header; pc < back && !unsafe; pc++) {
+            if (fn->code[pc].op == OP_JMPIF || fn->code[pc].op == OP_JMPIFNOT) { jend = pc; break; }
+        }
+        if (jend < 0) unsafe = true;
+
+        s32 spine[128];
+        s32 n_spine = 0;
+        for (s32 p = jend + 1; p < back && !unsafe; p++) {
+            if (is_jump_op(fn->code[p].op)) break;
+            if (target[p]) break;
+            if (n_spine < 128) spine[n_spine++] = p;
+        }
+        free(target);
+
+        /* no mutator anywhere in [header..back] */
+        for (s32 pc = header; pc <= back && !unsafe; pc++)
+            if (op_is_list_mutator(fn->code[pc].op)) {
+                unsafe = true;
+                if (getenv("SXL_LH_TRACE"))
+                    fprintf(stderr, "[lh]   mutator at pc=%d op=%d\n", pc, (int)fn->code[pc].op);
+            }
+
+        /* candidate reads: spine GET_LIST_I whose container register has
+         * no writer inside the region; one header per container */
+        s32 cons_pc[64], cons_ci[64];
+        s32 n_cons = 0;
+        s32 cont_b[64], cnt_v[64], flat_v[64];
+        s32 n_cont = 0;
+        s32 G = GIDS(fn);
+        for (s32 si = 0; si < n_spine && !unsafe; si++) {
+            s32 p = spine[si];
+            IrInstr *in = &fn->code[p];
+            if (in->op != OP_GET_LIST_I) continue;
+            s32 b = in->b;
+            if (b < 0) continue;
+            s32 bg = gid_o(fn, b);
+            if (bg < 0 || bg > G) continue;
+            bool written = false;
+            for (s32 pc = header; pc <= back && !written; pc++) {
+                s32 d = dst_gid(fn, &fn->code[pc]);
+                if (d == bg) written = true;
+            }
+            if (written) continue;
+            int ci = -1;
+            for (int q = 0; q < n_cont; q++)
+                if (cont_b[q] == b) { ci = q; break; }
+            if (ci < 0) {
+                if (n_cont >= 64) continue;
+                ci = n_cont++;
+                cont_b[ci] = b;
+                cnt_v[ci] = fn->n_i64++;
+                flat_v[ci] = fn->n_i64++;
+            }
+            if (n_cons >= 64) continue;
+            cons_pc[n_cons] = p;
+            cons_ci[n_cons] = ci;
+            n_cons++;
+        }
+
+        if (n_skip < 64) skip_pair[n_skip++] = cur_key;
+        if (getenv("SXL_LH_TRACE"))
+            fprintf(stderr, "[lh] region hdr=%d back=%d jend=%d spine=%d unsafe=%d n_cons=%d\n",
+                    header, back, jend, n_spine, (int)unsafe, n_cons);
+        if (unsafe || n_cons == 0) continue;
+
+        /* rewrite the reads in place (pcs recorded on the current layout) */
+        for (s32 i = 0; i < n_cons; i++) {
+            IrInstr *in = &fn->code[cons_pc[i]];
+            in->op = OP_GET_LIST_IC;
+            in->imm = ((s64)flat_v[cons_ci[i]] << 32) | (s64)cnt_v[cons_ci[i]];
+        }
+
+        /* insert the LIST_HDR block immediately before the header - no
+         * removals, so every jump target >= header shifts by n_block */
+        s32 n_block = n_cont;
+        IrInstr *block = malloc((size_t)n_block * sizeof(IrInstr));
+        for (int q = 0; q < n_cont; q++) {
+            IrInstr *h = &block[q];
+            memset(h, 0, sizeof *h);
+            h->op = OP_LIST_HDR;
+            h->k = (u8)RK_I64;
+            h->a = cnt_v[q];
+            h->b = cont_b[q];
+            h->c = flat_v[q];
+            h->line = fn->code[header].line;
+        }
+        s32 old_n = fn->n_code;
+        IrInstr *out = malloc((size_t)(old_n + n_block) * sizeof(IrInstr));
+        memcpy(out, fn->code, (size_t)header * sizeof(IrInstr));
+        memcpy(out + header, block, (size_t)n_block * sizeof(IrInstr));
+        memcpy(out + header + n_block, fn->code + header,
+               (size_t)(old_n - header) * sizeof(IrInstr));
+        for (s32 pc = 0; pc < old_n + n_block; pc++)
+            if (is_jump_op(out[pc].op)) {
+                s64 t = out[pc].imm;
+                if (t >= header && t < old_n) out[pc].imm += n_block;
+            }
+        free(fn->code);
+        fn->code = out;
+        fn->n_code = old_n + n_block;
+        free(block);
+        /* loop again: more back-edges may remain */
+    }
+}
+
 static void pass_licm(IrFunc *fn) {
     /* v1.21.0-wip: barren-region fix - the old code RETURNED when the
      * first back-edge's region had nothing to hoist, so every loop after
@@ -1217,6 +1389,7 @@ void sxl_ir_opt(IrFunc *fn) {
             if (!changes) break;
         }
         if (!skip || strcmp(skip, "licm") != 0) pass_licm(fn);
+        if (!skip || strcmp(skip, "listhoist") != 0) pass_list_hoist(fn);
         if (!skip || strcmp(skip, "cse") != 0) pass_cse(fn);
         if (!skip || strcmp(skip, "strength") != 0) pass_strength(fn);
         if (!skip || strcmp(skip, "dce") != 0) pass_dce(fn);

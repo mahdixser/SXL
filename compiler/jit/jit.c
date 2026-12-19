@@ -1150,6 +1150,114 @@ static void emit_get_list(JitCompiler *c, IrInstr *in, uint32_t elkind, bool is_
     }
 }
 
+/* ---- v1.23.0-wip Phase D: hoisted typed-list read chain ----
+ *
+ * LIST_HDR runs ONCE per loop (pass_list_hoist placed it at the
+ * pre-header): kind check, then object -> count and object -> flat.
+ * GET_LIST_IC reads through the hoisted header: idx load, negative fix
+ * against the hoisted count, bounds against the hoisted count, element
+ * load - no kind branch, no object load, no per-access object
+ * dereferences. The cold path is the shared op helper (exact VM
+ * semantics: null-flat fallback, out-of-range and kind errors). */
+static void emit_list_hdr(JitCompiler *c, IrInstr *in) {
+    /* the hdr sits at the pre-header, where LICM-hoisted LDCs may still
+     * be dirty in the caller-saved slots this emitter kills - store them
+     * first or their frame slots never receive the value (the v1.23.0-wip
+     * infinite-loop bug: the hoisted loop counter's `one` was lost) */
+    ra_flush_dirty(c);
+    { static const int scr[] = { RAX, RCX, RDX, R10, R11 }; ra_kill_scratch(c, scr, 5); }
+    size_t sk[2]; int n_sk = 0;
+    /* kind check: mov ecx, dword [r13 + ro_disp(b*16)] */
+    rex(&c->code, false, false, false, true);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, RCX, 4);
+    sib(&c->code, 0, 4, R13);
+    eb_dword(&c->code, ro_disp(c, (size_t)in->b * sizeof(SxlValue)));
+    eb_byte(&c->code, 0x81); modrm(&c->code, 3, 7, RCX); eb_dword(&c->code, (uint32_t)VAL_LIST);
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x84);
+    size_t jok = eb_pos(&c->code); eb_dword(&c->code, 0);
+    eb_byte(&c->code, 0x81); modrm(&c->code, 3, 7, RCX); eb_dword(&c->code, (uint32_t)VAL_TUPLE);
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x85);
+    { size_t p = eb_pos(&c->code); eb_dword(&c->code, 0); sk[n_sk++] = p; }
+    { size_t ok_pos = eb_pos(&c->code); pl_add_abs(&c->patches, jok, ok_pos); }
+    /* ok: r11 = o = [r13 + ro_disp(b*16 + 8)] */
+    rex(&c->code, true, true, false, true);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, R11, 4);
+    sib(&c->code, 0, 4, R13);
+    eb_dword(&c->code, ro_disp(c, (size_t)in->b * sizeof(SxlValue) + offsetof(SxlValue, u)));
+    /* count -> ri[a]: mov rax, [r11 + list_count] */
+    rex(&c->code, true, false, false, true);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, RAX, 4);
+    sib(&c->code, 0, 4, R11);
+    eb_dword(&c->code, (uint32_t)offsetof(SxlObject, list_count));
+    st_i64_l(c, in->a, RAX);
+    /* flat -> ri[c]: mov rdx, [r11 + flat] */
+    rex(&c->code, true, false, false, true);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, RDX, 4);
+    sib(&c->code, 0, 4, R11);
+    eb_dword(&c->code, (uint32_t)offsetof(SxlObject, flat));
+    st_i64_l(c, in->c, RDX);
+    /* skip the cold path */
+    eb_byte(&c->code, 0xE9);
+    size_t jover = eb_pos(&c->code); eb_dword(&c->code, 0);
+    size_t fb_pos = eb_pos(&c->code);
+    emit_op_helper(c, in);
+    size_t end_pos = eb_pos(&c->code);
+    for (int i = 0; i < n_sk; i++) pl_add_abs(&c->patches, sk[i], fb_pos);
+    pl_add_abs(&c->patches, jover, end_pos);
+}
+
+static void emit_get_list_ic(JitCompiler *c, IrInstr *in) {
+    ra_flush_dirty(c);   /* same pre-kill flush discipline as emit_list_hdr */
+    { static const int scr[] = { RAX, RCX, RDX, R10, R11 }; ra_kill_scratch(c, scr, 5); }
+    s32 flat_v = (s32)(in->imm >> 32), cnt_v = (s32)(in->imm & 0xffffffffLL);
+    /* rdx = ri[flat_v] (cache-aware) */
+    ld_i64_l(c, RDX, flat_v);
+    rex(&c->code, true, false, false, false);
+    eb_byte(&c->code, 0x85); modrm(&c->code, 3, RDX, RDX);   /* test rdx, rdx */
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x84);        /* je cold (null flat) */
+    size_t jflat = eb_pos(&c->code); eb_dword(&c->code, 0);
+    /* rcx = idx */
+    ld_i64_l(c, RCX, in->c);
+    /* if (rcx < 0) rcx += ri[cnt_v]; jns skips ONLY the add */
+    rex(&c->code, true, false, false, false);
+    eb_byte(&c->code, 0x85); modrm(&c->code, 3, RCX, RCX);
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x89);
+    size_t neg_skip = eb_pos(&c->code); eb_dword(&c->code, 0);
+    rex(&c->code, true, false, false, true);
+    eb_byte(&c->code, 0x03);
+    modrm(&c->code, 2, RCX, 4);
+    sib(&c->code, 0, 4, R13);
+    eb_dword(&c->code, (uint32_t)(cnt_v * 8));
+    pl_add_abs(&c->patches, neg_skip, eb_pos(&c->code));
+    /* bounds: cmp rcx, ri[cnt_v] ; jae cold */
+    rex(&c->code, true, false, false, true);
+    eb_byte(&c->code, 0x3B);
+    modrm(&c->code, 2, RCX, 4);
+    sib(&c->code, 0, 4, R13);
+    eb_dword(&c->code, (uint32_t)(cnt_v * 8));
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x83);
+    size_t jbad = eb_pos(&c->code); eb_dword(&c->code, 0);
+    /* element: r11 = [rdx + rcx*8]; ri[a] = r11 */
+    rex(&c->code, true, true, false, false);
+    eb_byte(&c->code, 0x8B);
+    modrm(&c->code, 2, R11, 4);
+    sib(&c->code, 3, RCX, RDX);
+    eb_dword(&c->code, 0);
+    st_i64(&c->code, in->a, R11);
+    eb_byte(&c->code, 0xE9);
+    size_t jover = eb_pos(&c->code); eb_dword(&c->code, 0);
+    size_t fb_pos = eb_pos(&c->code);
+    emit_op_helper(c, in);
+    size_t end_pos = eb_pos(&c->code);
+    pl_add_abs(&c->patches, jflat, fb_pos);
+    pl_add_abs(&c->patches, jbad, fb_pos);
+    pl_add_abs(&c->patches, jover, end_pos);
+}
+
 /* ---- v1.11.0: fully-native GET_LIST_O ----
  *
  * Reads an OBJ element (e.g. `row = matrix[i]`) with zero C calls on the
@@ -1479,6 +1587,11 @@ static void ir_def_use(IrInstr *in, int file, bool *def, bool *use_b, bool *use_
             case OP_BOX: if (in->k == RK_I64) { *use_b = true; } break;
             case OP_BIN_DYN: break;   /* OBJ operands only */
             case OP_GET_LIST_I: *def = true; *use_c = true; break;
+            case OP_LIST_HDR: *def = true; *use_c = true; break;   /* c is a second
+                dst the liveness engine cannot express; treating it as a use
+                keeps it live - conservative, and the hdr only ever writes
+                fresh pass-allocated vregs */
+            case OP_GET_LIST_IC: *def = true; *use_c = true; break;
             case OP_SET_LIST_I: *use_b = *use_c = true; break;
             case OP_GET_STRCHAR: *use_c = true; break;
             case OP_SLICE: {
@@ -2194,6 +2307,10 @@ static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
         case OP_GET_LIST_F: emit_get_list(c, in, (uint32_t)VAL_FLOAT, true);
             ra_drop_f(c, in->a); return;
         case OP_GET_LIST_O: emit_get_list_obj(c, in); return;
+        case OP_LIST_HDR: emit_list_hdr(c, in);
+            ra_drop_i(c, in->a); ra_drop_i(c, in->c); return;
+        case OP_GET_LIST_IC: emit_get_list_ic(c, in);
+            ra_drop_i(c, in->a); return;
         case OP_INDEX_DYN:  emit_op_helper(c, in); ra_kill_caller(c); return;
         case OP_BIN_DYN:    emit_bin_dyn(c, in); return;
         case OP_SET_LIST_I: case OP_SET_LIST_F: case OP_SET_LIST_O:
