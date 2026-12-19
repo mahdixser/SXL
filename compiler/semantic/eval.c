@@ -3216,17 +3216,68 @@ int sxl_eval_program(AstBlock *program, const char *file, SxlEvalResult *err) {
     /* expose __name__ */
     scope_set(globals, "__name__", make_string_c("__main__"));
 
+    /* v1.23.0-wip: module statements on the VM. sxl_ir_build_top existed
+     * only on the build (AOT) path - 'run' kept every module statement on
+     * the evaluator, so the v1.18.0 typed-module-scalar work (annotation
+     * when present, else infer from the value, merge_kind toward OBJ)
+     * never actually reached the interpreter's top level. Bind the
+     * module defs first (the __top__ IR filters them out; their registry
+     * entries let __top__ call them through OP_CALL_USER), then build
+     * __top__ itself. ANY build bail falls through to the evaluator
+     * completely unchanged; a VM runtime error is NOT retried on the
+     * evaluator (the failure already surfaced through g_err - re-running
+     * would double every side effect before the error line). */
+    bool top_ran = false;
+    bool top_ok_all = true;
+    SxlValue top_rv;
+    top_rv.kind = VAL_NONE;
+    if (sxl_vm_enabled && !getenv("SXL_NO_TOPVM")) {
+        sxl_ir_last_bail_fn = NULL; sxl_ir_last_bail_why = NULL;
+        for (size_t di = 0; di < program->count; di++) {
+            AstNode *ds = program->items[di];
+            if (!ds || ds->kind != AST_FUNC || !ds->u.func.name) continue;
+            SxlValue fv = {0};
+            fv.kind = VAL_FUNC;
+            SxlObject *do_ = obj_new(VAL_FUNC);
+            do_->func_node = ds;
+            do_->ir_func = sxl_ir_build_func(ds);
+            do_->closure = env_new(env->globals);
+            do_->closure->locals = env->locals;
+            scope_retain(do_->closure->locals);
+            fv.u.obj = do_;
+            env_set(env, ds->u.func.name, fv);
+            value_release(fv);
+        }
+        IrFunc *topfn = sxl_ir_build_top(program);
+        if (topfn && !sxl_ir_last_bail_why) {
+            SxlLoc tloc = SXL_LOC_HERE(file, 1, 1);
+            top_rv = sxl_vm_call(topfn, NULL, 0, globals, tloc, &top_ok_all);
+            top_ran = true;
+        }
+        sxl_ir_last_bail_fn = NULL; sxl_ir_last_bail_why = NULL;
+    }
+
     bool ok = true;
-    Flow fl = eval_block(program, env, &ok);
+    Flow fl = {0};
+    fl.kind = FLOW_NORMAL;
     int exit_code = SXL_EXIT_OK;
+    if (top_ran && !top_ok_all) {
+        ok = false;
+    } else if (top_ran) {
+        /* top-level return: if int, use as exit code */
+        if (top_rv.kind == VAL_INT) exit_code = (int)top_rv.u.i;
+    } else {
+        fl = eval_block(program, env, &ok);
+        if (ok && fl.kind == FLOW_RETURN) {
+            /* top-level return: if int, use as exit code */
+            if (fl.value.kind == VAL_INT) exit_code = (int)fl.value.u.i;
+        }
+    }
     if (!ok) {
         err->ok = false;
         err->message = g_err.msg ? strdup(g_err.msg) : strdup("Runtime error");
         err->loc = g_err.loc;
         exit_code = SXL_EXIT_RUNTIME;
-    } else if (fl.kind == FLOW_RETURN) {
-        /* top-level return: if int, use as exit code */
-        if (fl.value.kind == VAL_INT) exit_code = (int)fl.value.u.i;
     }
 
     env_free(env);
