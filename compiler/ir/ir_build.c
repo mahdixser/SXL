@@ -2923,8 +2923,16 @@ void sxl_ir_program_scan(AstBlock *prog) {
                 switch (t->kind) {
                     case SXLT_I8: case SXLT_I16: case SXLT_I32: case SXLT_I64:
                     case SXLT_U8: case SXLT_U16: case SXLT_U32: case SXLT_U64:
-                    case SXLT_BOOL: k = RK_I64; break;
+                        k = RK_I64; break;
                     case SXLT_F32: case SXLT_F64: k = RK_F64; break;
+                    case SXLT_BOOL:
+                        /* v1.23.0-wip: a bool return is a boxed VAL_BOOL -
+                         * the v1.14.0 rule for bool slots applies here too.
+                         * The old RK_I64 mapping made the callee unbox the
+                         * param value and the caller unbox the result, so
+                         * print(flag(a < b)) printed 1 where the evaluator
+                         * prints True (caught by tests/test_v123.sx). */
+                        k = RK_OBJ; break;
                     default: k = RK_OBJ;
                 }
             }

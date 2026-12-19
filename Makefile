@@ -131,12 +131,26 @@ test: $(BIN) $(BINRT)
 	diff -q /tmp/sxl_v190_eval.out /tmp/sxl_v190_opt2.out
 	diff -q /tmp/sxl_v190_eval.out /tmp/sxl_v190_jit.out
 	@echo "[PASS] backend agreement (evaluator/VM x3/JIT) on tests/test_v190.sx"
+	# v1.23.0: bool-kind formatting through every boundary the ternary fix
+	# and the top-level VM path can reach - ternaries, module-scope
+	# containers, f-strings, call staging, reassignment flips. All five
+	# backends must agree byte for byte.
+	./$(BIN) run tests/test_v123.sx > /tmp/sxl_v123_eval.out
+	./$(BIN) run tests/test_v123.sx --no-vm > /tmp/sxl_v123_novm.out
+	./$(BIN) run tests/test_v123.sx --opt=0 > /tmp/sxl_v123_opt0.out
+	./$(BIN) run tests/test_v123.sx --opt=2 > /tmp/sxl_v123_opt2.out
+	./$(BIN) run tests/test_v123.sx --jit > /tmp/sxl_v123_jit.out
+	diff -q /tmp/sxl_v123_eval.out /tmp/sxl_v123_novm.out
+	diff -q /tmp/sxl_v123_eval.out /tmp/sxl_v123_opt0.out
+	diff -q /tmp/sxl_v123_eval.out /tmp/sxl_v123_opt2.out
+	diff -q /tmp/sxl_v123_eval.out /tmp/sxl_v123_jit.out
+	@echo "[PASS] backend agreement (evaluator/VM x3/JIT) on tests/test_v123.sx"
 	# v1.12.0 Phase A: the AOT native backend (sxl build, shared codegen,
 	# NO C transpilation) must agree byte-for-byte on every test file it
 	# can compile; files using constructs the IR cannot express (closures,
 	# classes, borrow/move semantics, list iteration) are rejected at
 	# COMPILE TIME with a diagnostic - never silently wrong.
-	@for t in tests/test_v180.sx tests/test_v190.sx tests/test_v190_zero.sx tests/test_v1100.sx tests/test_v120.sx tests/test_v1100_borrow.sx tests/test_v1100_borrow_elem_err.sx tests/test_v1100_borrow_contract_err.sx tests/test_basic.sx tests/test_v118.sx tests/test_v118_defs.sx tests/test_v119.sx tests/test_v1200_flat.sx examples/hello.sx examples/variables.sx examples/functions.sx examples/loops.sx examples/classes.sx examples/stdlib.sx; do \
+	@for t in tests/test_v180.sx tests/test_v190.sx tests/test_v190_zero.sx tests/test_v1100.sx tests/test_v120.sx tests/test_v1100_borrow.sx tests/test_v1100_borrow_elem_err.sx tests/test_v1100_borrow_contract_err.sx tests/test_basic.sx tests/test_v118.sx tests/test_v118_defs.sx tests/test_v119.sx tests/test_v1200_flat.sx tests/test_v123.sx examples/hello.sx examples/variables.sx examples/functions.sx examples/loops.sx examples/classes.sx examples/stdlib.sx; do \
 	  ./$(BIN) run --no-vm $$t > /tmp/sxl_aot_ref.out; \
 	  ./$(BIN) build -o /tmp/sxl_aot.bin $$t || exit 1; \
 	  /tmp/sxl_aot.bin > /tmp/sxl_aot.out; \

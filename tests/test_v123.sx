@@ -1,0 +1,55 @@
+# v1.23.0 regression test: bool-kind formatting through every boundary
+# the v1.20.0-wip ternary fix and the top-level VM path can reach.
+#
+# The IR types comparisons as i64 (bools ARE ints in arithmetic), so
+# print/str formatting must know the source shape from the BOX flag
+# (imm=1). test_v119.sx pinned def bodies; this file pushes the same
+# class through the shapes that shipped later: ternaries (including the
+# branch-box flag), top-level module statements (module statements run
+# on the register VM since v1.23.0-wip), container elements at module
+# scope, f-string parts, call argument staging, not/unary, and slot
+# reassignment flips. Evaluator, VM, JIT and the AOT binary must agree
+# byte for byte.
+
+a = 3
+b = 7
+
+# ternary bool shape - both branches bool-shaped
+x = (a > b) if True else False
+print(x)
+y = (a < b) if a > 0 else 0
+print(y)
+
+# slot reassignment flips the format exactly like the evaluator
+z = a > b
+print(z)
+z = 5
+print(z)
+
+# container elements and dict values at module scope
+lst = [a > b, a < b, (a == b) if True else False]
+print(lst)
+d = {"k": a > b, "n": 4}
+print(d)
+fs = f"cmp={a > b} num={3}"
+print(fs)
+
+# call argument staging carries the flag
+def flag(v: bool) -> bool:
+    return v
+
+print(flag(a < b))
+print(flag((a > b) if False else True))
+print(not (a > b))
+
+# nested ternary chains stay bool-shaped
+n = (a > b if a > 0 else False) if b > 0 else False
+print(n)
+
+# arithmetic consumes bools as ints (value semantics, no flag)
+m = (a > b) + (a < b)
+print(m)
+
+# list of mixed arithmetic and comparison results
+r = [a + b, a > b, (a * b) if a > 0 else -1]
+print(r)
