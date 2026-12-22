@@ -1088,6 +1088,235 @@ static void pass_list_hoist(IrFunc *fn) {
     }
 }
 
+/* ---------- pass 2d: 2x-unrolled dual-accumulator list reduction ----------
+ *
+ * (see the block comment above pass_licm's implementation for the shape
+ * and the correctness argument) */
+static void pass_list_reduce(IrFunc *fn) {
+    s64 skip_pair[64];
+    s32 n_skip = 0;
+    for (int round = 0; round < 8; round++) {
+        /* first unprocessed back-edge (same scheme as the other passes) */
+        s32 back = -1;
+        s64 cur_key = 0;
+        for (s32 pc = 1; pc < fn->n_code; pc++) {
+            if (fn->code[pc].op == OP_JMP && fn->code[pc].imm >= 0 && fn->code[pc].imm < pc) {
+                s64 key = ((s64)fn->code[pc].imm << 32) | pc;
+                bool seen = false;
+                for (s32 q = 0; q < n_skip; q++)
+                    if (skip_pair[q] == key) { seen = true; break; }
+                if (!seen) { back = pc; cur_key = key; break; }
+            }
+        }
+        if (back < 0) return;
+        s32 header = (s32)fn->code[back].imm;
+
+        char *target = calloc((size_t)fn->n_code + 1, 1);
+        for (s32 pc = 0; pc < fn->n_code; pc++) {
+            if (is_jump_op(fn->code[pc].op)) {
+                s64 t = fn->code[pc].imm;
+                if (t >= 0 && t < fn->n_code) target[t] = 1;
+            }
+        }
+        bool unsafe = false;
+        for (s32 pc = 0; pc < fn->n_code && !unsafe; pc++) {
+            if (!is_jump_op(fn->code[pc].op)) continue;
+            s64 t = fn->code[pc].imm;
+            if (t > header && t < back && (pc < header || pc > back)) unsafe = true;
+        }
+        s32 jend = -1;
+        for (s32 pc = header; pc < back && !unsafe; pc++) {
+            if (fn->code[pc].op == OP_JMPIF || fn->code[pc].op == OP_JMPIFNOT) { jend = pc; break; }
+        }
+        if (jend < 0) unsafe = true;
+
+        s32 spine[128];
+        s32 n_spine = 0;
+        for (s32 p = jend + 1; p < back && !unsafe; p++) {
+            if (is_jump_op(fn->code[p].op)) break;
+            if (target[p]) break;
+            if (n_spine < 128) spine[n_spine++] = p;
+        }
+        free(target);
+
+        /* the canonical shape: [MOV tmp<-idx][GET_LIST_IC e][ADD acc][ADD idx+1] */
+        s32 p_mov = -1, p_gli = -1, p_acc = -1, p_inc = -1;
+        s32 idx_v = -1, s_v = -1, bound_v = -1, one_v = -1, tmp_v = -1, e_v = -1, cont_v = -1;
+        s64 packed = 0;
+        if (n_spine == 4 && !unsafe) {
+            IrInstr *m = &fn->code[spine[0]], *g = &fn->code[spine[1]];
+            IrInstr *ac = &fn->code[spine[2]], *inc = &fn->code[spine[3]];
+            if (m->op == OP_MOV && m->k == 0 &&
+                g->op == OP_GET_LIST_IC && g->k == 0 &&
+                ac->op == OP_ADD_I && ac->a == ac->b &&
+                inc->op == OP_ADD_I && inc->a == inc->b &&
+                ac->c == g->a && g->c == m->a) {
+                p_mov = spine[0]; p_gli = spine[1]; p_acc = spine[2]; p_inc = spine[3];
+                tmp_v = m->a; idx_v = m->b;
+                e_v = g->a; cont_v = g->b; packed = g->imm;
+                s_v = ac->a;
+                one_v = inc->c;
+                /* find the LT that feeds the header's JMPIFNOT */
+                s32 lt_pc = -1;
+                for (s32 pc = header; pc <= jend; pc++)
+                    if (fn->code[pc].op == OP_LT_I && fn->code[pc].a == fn->code[jend].a) { lt_pc = pc; break; }
+                if (lt_pc >= 0) {
+                    bound_v = fn->code[lt_pc].c;
+                    /* the LT's lhs must be the same idx the spine advances */
+                    if (fn->code[lt_pc].b != idx_v) bound_v = -1;
+                }
+                /* one_v must be a const-1 slot: single writer LDC_I imm=1 */
+                bool one_ok = false;
+                s32 w = -1;
+                for (s32 pc = 0; pc < fn->n_code; pc++) {
+                    s32 d = dst_gid(fn, &fn->code[pc]);
+                    if (d == gid_i(fn, one_v)) { if (w >= 0) { w = -2; break; } w = pc; }
+                }
+                if (w >= 0 && fn->code[w].op == OP_LDC_I && fn->code[w].imm == 1) one_ok = true;
+                /* s must not be used or written anywhere else in the region */
+                bool s_clean = true;
+                s32 sg = gid_i(fn, s_v);
+                for (s32 pc = header; pc <= back && s_clean; pc++) {
+                    if (pc == p_acc) continue;
+                    s32 u[SXL_IR_MAX_USE];
+                    ir_uses(fn, &fn->code[pc], u);
+                    for (int k = 0; k < SXL_IR_MAX_USE; k++)
+                        if (u[k] == sg) { s_clean = false; break; }
+                    s32 d = dst_gid(fn, &fn->code[pc]);
+                    if (d == sg) s_clean = false;
+                }
+                /* idx must be written only by the inc inside the region */
+                bool idx_clean = true;
+                s32 ig = gid_i(fn, idx_v);
+                for (s32 pc = header; pc <= back && idx_clean; pc++) {
+                    if (pc == p_inc) continue;
+                    s32 d = dst_gid(fn, &fn->code[pc]);
+                    if (d == ig) idx_clean = false;
+                }
+                if (!one_ok || !s_clean || !idx_clean || bound_v < 0) unsafe = true;
+            } else {
+                unsafe = true;
+            }
+        } else {
+            unsafe = true;
+        }
+
+        if (n_skip < 64) skip_pair[n_skip++] = cur_key;
+        if (unsafe) {
+            if (getenv("SXL_LH_TRACE"))
+                fprintf(stderr, "[lr] region hdr=%d back=%d spine=%d rejected\n", header, back, n_spine);
+            continue;
+        }
+
+        /* fresh vregs: two lane accumulators, the stride const, the
+         * narrowed bound, and two read temps */
+        s32 s_a = fn->n_i64++, s_b = fn->n_i64++;
+        s32 two_v = fn->n_i64++, lim_v = fn->n_i64++;
+        s32 e1 = fn->n_i64++, e_t = fn->n_i64++;
+        s32 ip1 = fn->n_i64++;   /* idx+1 temp for the second lane read */
+
+        /* --- 1. rewrite the spine in place (pcs still valid) --- */
+        fn->code[p_acc].a = s_a; fn->code[p_acc].b = s_a;
+        fn->code[p_inc].c = two_v;
+        s32 H = header;   /* pre-header insertion point */
+
+        /* --- 2. insert the pre-header block at the header --- */
+        IrInstr pre[4];
+        memset(pre, 0, sizeof pre);
+        pre[0].op = OP_LDC_I; pre[0].k = 0; pre[0].a = s_a; pre[0].imm = 0; pre[0].line = fn->code[H].line;
+        pre[1].op = OP_LDC_I; pre[1].k = 0; pre[1].a = s_b; pre[1].imm = 0; pre[1].line = fn->code[H].line;
+        pre[2].op = OP_LDC_I; pre[2].k = 0; pre[2].a = two_v; pre[2].imm = 2; pre[2].line = fn->code[H].line;
+        pre[3].op = OP_SUB_I; pre[3].k = 0; pre[3].a = lim_v; pre[3].b = bound_v; pre[3].c = one_v; pre[3].line = fn->code[H].line;
+        {
+            s32 old_n = fn->n_code;
+            IrInstr *out = malloc((size_t)(old_n + 4) * sizeof(IrInstr));
+            memcpy(out, fn->code, (size_t)H * sizeof(IrInstr));
+            memcpy(out + H, pre, 4 * sizeof(IrInstr));
+            memcpy(out + H + 4, fn->code + H, (size_t)(old_n - H) * sizeof(IrInstr));
+            for (s32 pc = 0; pc < old_n + 4; pc++)
+                if (is_jump_op(out[pc].op)) {
+                    s64 t = out[pc].imm;
+                    if (t >= H && t < old_n) out[pc].imm += 4;
+                }
+            free(fn->code);
+            fn->code = out;
+            fn->n_code = old_n + 4;
+        }
+        /* narrow the header's bound: the LT moved to H+5 (hdr LT was at
+         * jend-1... recompute: the LT feeding the JMPIFNOT) */
+        for (s32 pc = H; pc <= jend + 4; pc++)
+            if (fn->code[pc].op == OP_LT_I && fn->code[pc].b == idx_v &&
+                fn->code[pc].c == bound_v) { fn->code[pc].c = lim_v; break; }
+        /* the back-edge and the exit shifted by 4: recompute the exit */
+        s32 T = (s32)fn->code[jend + 4].imm;   /* the header JMPIFNOT's target */
+
+        /* --- 3. insert the tail + combine block at the exit --- */
+        IrInstr tail[6];
+        memset(tail, 0, sizeof tail);
+        tail[0].op = OP_LT_I;  tail[0].k = 0; tail[0].a = e_t; tail[0].b = idx_v; tail[0].c = bound_v; tail[0].line = fn->code[T < fn->n_code ? T : fn->n_code - 1].line;
+        tail[1].op = OP_JMPIFNOT; tail[1].k = 0; tail[1].a = e_t; tail[1].imm = 4;
+        tail[2].op = OP_GET_LIST_IC; tail[2].k = 0; tail[2].a = e_t; tail[2].b = cont_v; tail[2].c = idx_v; tail[2].imm = packed; tail[2].line = fn->code[H + 4].line;
+        tail[3].op = OP_ADD_I; tail[3].k = 0; tail[3].a = s_a; tail[3].b = s_a; tail[3].c = e_t; tail[3].line = fn->code[H + 4].line;
+        tail[4].op = OP_ADD_I; tail[4].k = 0; tail[4].a = s_v; tail[4].b = s_v; tail[4].c = s_a; tail[4].line = fn->code[H + 4].line;
+        tail[5].op = OP_ADD_I; tail[5].k = 0; tail[5].a = s_v; tail[5].b = s_v; tail[5].c = s_b; tail[5].line = fn->code[H + 4].line;
+        {
+            s32 old_n = fn->n_code;
+            s32 Tc = T;   /* T < old_n by construction (the old exit code) */
+            IrInstr *out = malloc((size_t)(old_n + 6) * sizeof(IrInstr));
+            memcpy(out, fn->code, (size_t)Tc * sizeof(IrInstr));
+            memcpy(out + Tc, tail, 6 * sizeof(IrInstr));
+            memcpy(out + Tc + 6, fn->code + Tc, (size_t)(old_n - Tc) * sizeof(IrInstr));
+            for (s32 pc = 0; pc < old_n + 6; pc++) {
+                if (!is_jump_op(out[pc].op)) continue;
+                s64 t = out[pc].imm;
+                if (t >= Tc && t < old_n) out[pc].imm += 6;
+            }
+            /* the tail's own JMPIFNOT skips to the first combine (Tc+4) -
+             * the shift loop above moved its relative target; re-point it */
+            out[Tc + 1].imm = Tc + 4;
+            /* the header's JMPIFNOT must enter the TAIL (Tc), not the
+             * shifted old exit - the shift loop moved it to Tc+6 */
+            out[jend + 4].imm = Tc;
+            free(fn->code);
+            fn->code = out;
+            fn->n_code = old_n + 6;
+        }
+        /* the second-lane read: MUST land BEFORE the stride bump (the
+         * inc ADD) - inserting it before the back-edge put it after
+         * idx += 2, so ip1 = (idx+2)+1 = idx+3 and every lane-2 read
+         * skipped an element (and walked OOB on the last one) */
+        {
+            s32 be = p_inc + 4;   /* the inc's shifted pc (pre-header +4) */
+            if (be < fn->n_code && fn->code[be].op == OP_ADD_I) {
+                /* lane 2 reads flat[idx+1]: bump a temp by one FIRST (the
+                 * stride ADD already ran with two, so reading idx here
+                 * would fetch flat[idx+2] and skip every other element) */
+                IrInstr lane[3];
+                memset(lane, 0, sizeof lane);
+                lane[0].op = OP_ADD_I; lane[0].k = 0; lane[0].a = ip1; lane[0].b = idx_v; lane[0].c = one_v; lane[0].line = fn->code[be].line;
+                lane[1].op = OP_GET_LIST_IC; lane[1].k = 0; lane[1].a = e1; lane[1].b = cont_v; lane[1].c = ip1; lane[1].imm = packed; lane[1].line = fn->code[be].line;
+                lane[2].op = OP_ADD_I; lane[2].k = 0; lane[2].a = s_b; lane[2].b = s_b; lane[2].c = e1; lane[2].line = fn->code[be].line;
+                IrInstr *out = malloc((size_t)(fn->n_code + 3) * sizeof(IrInstr));
+                memcpy(out, fn->code, (size_t)be * sizeof(IrInstr));
+                memcpy(out + be, lane, 3 * sizeof(IrInstr));
+                memcpy(out + be + 3, fn->code + be, (size_t)(fn->n_code - be) * sizeof(IrInstr));
+                for (s32 pc = 0; pc < fn->n_code + 3; pc++) {
+                    if (!is_jump_op(out[pc].op)) continue;
+                    s64 t = out[pc].imm;
+                    if (t >= be && t < fn->n_code) out[pc].imm += 3;
+                }
+                /* the back-edge itself moved to be+3 and still targets H+4 */
+                free(fn->code);
+                fn->code = out;
+                fn->n_code += 3;
+            }
+        }
+        if (getenv("SXL_LH_TRACE"))
+            fprintf(stderr, "[lr] region hdr=%d->%d reduced (s=%d lanes %d/%d)\n",
+                    header, H + 4, s_v, s_a, s_b);
+    }
+}
+
 static void pass_licm(IrFunc *fn) {
     /* v1.21.0-wip: barren-region fix - the old code RETURNED when the
      * first back-edge's region had nothing to hoist, so every loop after
@@ -1390,6 +1619,7 @@ void sxl_ir_opt(IrFunc *fn) {
         }
         if (!skip || strcmp(skip, "licm") != 0) pass_licm(fn);
         if (!skip || strcmp(skip, "listhoist") != 0) pass_list_hoist(fn);
+        if (!skip || strcmp(skip, "listreduce") != 0) pass_list_reduce(fn);
         if (!skip || strcmp(skip, "cse") != 0) pass_cse(fn);
         if (!skip || strcmp(skip, "strength") != 0) pass_strength(fn);
         if (!skip || strcmp(skip, "dce") != 0) pass_dce(fn);

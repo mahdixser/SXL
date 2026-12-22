@@ -329,7 +329,7 @@ static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
     #define CIOP(expr) do { f->ri[in->a] = (expr); return pc + 1; } while (0)
     case OP_EQ_I: CIOP(f->ri[in->b] == f->ri[in->c]);
     case OP_NE_I: CIOP(f->ri[in->b] != f->ri[in->c]);
-    case OP_LT_I: CIOP(f->ri[in->b] <  f->ri[in->c]);
+    case OP_LT_I: if (getenv("SXL_VMTRACE")) fprintf(stderr, "[vm] pc=%d LT ri[%d]=%lld < ri[%d]=%lld\n", pc, in->b, (long long)f->ri[in->b], in->c, (long long)f->ri[in->c]); CIOP(f->ri[in->b] <  f->ri[in->c]);
     case OP_GT_I: CIOP(f->ri[in->b] >  f->ri[in->c]);
     case OP_LE_I: CIOP(f->ri[in->b] <= f->ri[in->c]);
     case OP_GE_I: CIOP(f->ri[in->b] >= f->ri[in->c]);
