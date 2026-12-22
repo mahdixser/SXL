@@ -4,6 +4,53 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.24.0] - 2026-12-22
+
+### Phase D: 2x-unrolled dual-accumulator list reduction
+
+- **pass_list_reduce**: recognizes the canonical sum-reduction shape
+  pass_list_hoist + copyprop produce ([MOV tmp<-idx][GET_LIST_IC e]
+  [ADD acc][ADD idx+1]) and rewrites it to two lanes per iteration with
+  independent accumulators - the vectorization-prepare transform, using
+  only existing IR ops (the VM, JIT and AOT run it with no backend
+  changes). The pre-header gains the lane accumulators, the stride-2
+  constant and the narrowed bound (lim = bound - 1); the tail at the old
+  exit adds the odd-count element; the combine folds the lanes into s.
+- Two correctness bugs caught during bring-up: the lane-2 read must use
+  idx+1 BEFORE the stride bump (the first attempt read idx+3, skipping
+  every other element and walking OOB), and the tail's JMPIFNOT offset
+  must skip exactly the tail add.
+- mb2 0.44s median (was 0.65 hoist-only); matmul 4.27-4.53s (was
+  5.89-6.01).
+
+### Phase D: on-stack replacement + lazy tiering (the v1.13.0 follow-up)
+
+- **Lazy tiering**: registration no longer compiles eagerly; sxl_vm_call
+  pumps hot_calls per call and compiles at the threshold. Short scripts
+  never pay the compile (SXL_EAGER_JIT=1 restores the old behavior).
+- **OSR**: vm_step's back-edge weight pumps the same counter; at the
+  threshold a running interpreted frame compiles the function, fills
+  frame->osr_target with (jit_entry + pom[header]) and calls the OSR
+  stub - the main entry's prologue verbatim followed by a jump to the
+  runtime-provided target (no absolute addresses in the stub; AOT
+  emission unaffected). Entering at the header is safe because the
+  header is a JOIN: the join-unassign discipline guarantees the entered
+  code reloads every value it needs from the frame, and the frame's
+  ri/rf/ro ARE the interpreter's live register files.
+- loop_sum (100M iterations inside one call): lazy+OSR 0.287-0.290s vs
+  eager 0.288-0.316s - full native speed after ~6 interpreted
+  iterations. The 6.4x penalty that forced the v1.13.0 revert is gone.
+
+### JIT: redundant sync reload removed
+
+- ra_sync_at_fork emitted store-then-reload of the same slot into the
+  same register; the reload re-read what was just written. A byte-level
+  scan of emitted code confirmed zero adjacent store->load pairs remain
+  (the classic peephole scan was evaluated and skipped - nothing left
+  to match).
+
+Matrix: 53 PASS byte-identical throughout.
+
 ## [1.23.0] - 2026-12-19
 
 ### Interpreter: module statements on the register VM
