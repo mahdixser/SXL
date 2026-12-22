@@ -1,0 +1,8 @@
+# v1.25.0 vector-reduce error case: empty list, bound > 0. vmin = cnt-1
+# = -1 exits the vector loop immediately; the scalar body raises at
+# element 0, exactly like the un-accelerated path.
+xs: List[i64] = []
+s: i64 = 0
+for i in range(0, 4):
+    s = s + xs[i]
+print(s)

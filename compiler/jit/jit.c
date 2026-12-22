@@ -181,6 +181,44 @@ static void mov_rr(EmitBuf *e, int dst, int src) {
     modrm(e, 3, src & 7, dst & 7);
 }
 
+/* ---- v1.25.0 true-SIMD reduce: SSE2 integer-vector helpers ----
+ * paddq/punpcklqdq/movdqu/movq are SSE2 - mandatory on x86-64, so no CPU
+ * dispatch (the f64 path already relies on this). Every encoding here is
+ * byte-tested in tests/encoding_test.c. */
+/* movq xmm, r64 : 66 REX.W 0F 6E /r (reg = xmm dst, rm = gpr src) */
+static void vec_movq_to_xmm(EmitBuf *e, int dst_xmm, int src_gpr) {
+    eb_byte(e, 0x66);
+    rex(e, true, dst_xmm >= 8, false, src_gpr >= 8);
+    eb_byte(e, 0x0F); eb_byte(e, 0x6E);
+    modrm(e, 3, dst_xmm, src_gpr);
+}
+/* punpcklqdq xmm_a, xmm_b : 66 0F 6C /r (interleave low quads, src first).
+ * NOTE the opcode: 0F 6C is PUNPCKLQDQ; 0F 62 is PUNPCKLDQ (dword) and
+ * silently destroys the high lane - the v1.25.0 bring-up bug. */
+static void vec_punpcklqdq(EmitBuf *e, int dst, int src) {
+    eb_byte(e, 0x66);
+    if ((dst | src) & 8) rex(e, false, dst >= 8, false, src >= 8);
+    eb_byte(e, 0x0F); eb_byte(e, 0x6C);
+    modrm(e, 3, dst, src);
+}
+/* movdqu xmm, [base + index*8] : F3 0F 6F /r, mod=2 SIB disp32 form -
+ * same addressing shape as ld_i64 (flat is malloc'd: 8-aligned only) */
+static void vec_movdqu_load(EmitBuf *e, int dst_xmm, int base, int index) {
+    eb_byte(e, 0xF3);
+    rex(e, false, dst_xmm >= 8, index >= 8, base >= 8);
+    eb_byte(e, 0x0F); eb_byte(e, 0x6F);
+    modrm(e, 2, dst_xmm, 4);
+    sib(e, 3, index, base);
+    eb_dword(e, 0);
+}
+/* paddq xmm_a, xmm_b : 66 0F D4 /r (two i64 lanes in parallel) */
+static void vec_paddq(EmitBuf *e, int dst, int src) {
+    eb_byte(e, 0x66);
+    rex(e, false, dst >= 8, false, src >= 8);
+    eb_byte(e, 0x0F); eb_byte(e, 0xD4);
+    modrm(e, 3, dst, src);
+}
+
 /* ---- stack slot access (prologue pushes: [rsp+0]=&loc, [rsp+8]=ok) ---- */
 static void ld_stack(EmitBuf *e, int dst, int off) {
     rex(e, true, dst >= 8, false, false);
@@ -1967,6 +2005,197 @@ static void ra_prelude(JitCompiler *c, int pc) {
 
 /* ---- the main compile loop ---- */
 
+/* ====================================================================
+ * v1.25.0 Phase C: true-SIMD list reduction (paddq) on the dual-acc shape
+ *
+ * pass_list_reduce (opt.c) rewrites the canonical int-list sum loop into
+ * two lanes per iteration using only existing IR ops, so the VM runs it
+ * unchanged. This backend takes the final step: when the emitter reaches
+ * a loop header whose body has the exact dual-acc shape the pass emits,
+ * it prepends a vector PRE-LOOP to the scalar header:
+ *
+ *   ; rdx = flat, rcx = idx, xmm0 = [s_a, s_b] (one paddq per iteration)
+ *   vmin = min(min(cnt - 1, lim), CAP)
+ * .vloop:
+ *   cmp rcx, vmin ; jge .sync       ; exit (OOB-approach or bound)
+ *   movdqu xmm1, [rdx + rcx*8]      ; BOTH elements, one load
+ *   paddq  xmm0, xmm1               ; both lanes, one add
+ *   add    rcx, 2
+ *   jmp .vloop
+ * .sync: store idx, lane0 -> s_a, lane1 -> s_b; fall through
+ * .early: fall through (nothing modified)
+ *
+ * Every unusual condition falls back to the scalar body BEFORE any vector
+ * work, so semantics stay byte-identical with the VM/AOT scalar paths:
+ *   - flat == NULL (GET_LIST_IC's container fallback) -> scalar
+ *   - idx < 0 (the negative-index fixup is per-element scalar work) -> scalar
+ *   - idx >= vmin, where vmin = min(cnt-1, lim, CAP): cnt-1 guards both
+ *     lanes (idx <= cnt-2 keeps idx+1 <= cnt-1), lim is the scalar loop's
+ *     own signed bound, and CAP = 2^62 closes the idx += 2 signed-overflow
+ *     window where `jge` would miss at the wrap - past it the scalar loop
+ *     continues exactly as the un-accelerated path would.
+ *   - the scalar header re-evaluates idx < lim after the handoff, so the
+ *     exit idx, the tail and any IndexError line match the pure scalar
+ *     run instruction for instruction (an over-length bound raises from
+ *     the scalar body's own GET_LIST_IC, never from the vector loop).
+ * The preamble is reached only by fall-through from the pre-header; OSR
+ * enters at pom(header), past it, and AOT emission shares this code with
+ * no relocations (pc-relative jumps and frame-relative loads only).
+ * ==================================================================== */
+
+/* exactly one writer, and it is OP_LDC_I with the given imm (the same
+ * single-writer discipline pass_list_reduce applies to `one`) */
+static bool vec_const_is(IrFunc *fn, s32 vreg, s64 imm) {
+    s32 w = -1;
+    for (s32 pc = 0; pc < fn->n_code; pc++) {
+        bool d, ub, uc;
+        ir_def_use(&fn->code[pc], 0, &d, &ub, &uc);
+        if (d && fn->code[pc].a == vreg) { if (w >= 0) return false; w = pc; }
+    }
+    return w >= 0 && fn->code[w].op == OP_LDC_I && fn->code[w].imm == imm;
+}
+
+/* match the exact dual-accumulator shape pass_list_reduce emits.
+ * pc points at the loop header's LT_I. On match, reports the vregs the
+ * preamble needs. Any deviation (a later pass rewrote something, a
+ * hand-written loop only looks similar) -> no match, pure scalar. */
+static bool vec_reduce_shape(IrFunc *fn, int pc,
+                             s32 *idx_v, s32 *sa_v, s32 *sb_v, s32 *lim_v,
+                             s32 *flat_v, s32 *cnt_v) {
+    if (pc + 10 > fn->n_code) return false;    /* need LT..JMP inclusive */
+    IrInstr *lt = &fn->code[pc], *br = &fn->code[pc + 1];
+    IrInstr *mv = &fn->code[pc + 2], *g1 = &fn->code[pc + 3];
+    IrInstr *a1 = &fn->code[pc + 4], *ai = &fn->code[pc + 5];
+    IrInstr *g2 = &fn->code[pc + 6], *a2 = &fn->code[pc + 7];
+    IrInstr *st = &fn->code[pc + 8], *be = &fn->code[pc + 9];
+    if (lt->op != OP_LT_I || br->op != OP_JMPIFNOT || br->a != lt->a) return false;
+    if (mv->op != OP_MOV || mv->k != RK_I64 || mv->b != lt->b) return false;
+    if (g1->op != OP_GET_LIST_IC || g1->k != RK_I64 || g1->c != mv->a) return false;
+    if (a1->op != OP_ADD_I || a1->k != RK_I64 || a1->a != a1->b || a1->c != g1->a) return false;
+    if (ai->op != OP_ADD_I || ai->k != RK_I64 || ai->a == ai->b || ai->b != lt->b) return false;
+    if (g2->op != OP_GET_LIST_IC || g2->k != RK_I64 || g2->c != ai->a || g2->b != g1->b ||
+        g2->imm != g1->imm) return false;
+    if (a2->op != OP_ADD_I || a2->k != RK_I64 || a2->a != a2->b || a2->c != g2->a) return false;
+    if (st->op != OP_ADD_I || st->k != RK_I64 || st->a != st->b || st->b != lt->b) return false;
+    if (be->op != OP_JMP || be->imm != pc) return false;
+    /* movdqu reads flat[idx] and flat[idx+1] as one 16-byte chunk: the
+     * stride must be the canonical constant 2 and the lane-2 index bump
+     * the canonical constant 1 */
+    if (!vec_const_is(fn, st->c, 2)) return false;
+    if (!vec_const_is(fn, ai->c, 1)) return false;
+    s32 iv = lt->b, sv_a = a1->a, sv_b = a2->a;
+    if (sv_a == sv_b || sv_a == iv || sv_b == iv) return false;
+    s32 fv = (s32)(g1->imm >> 32), cv = (s32)(g1->imm & 0xffffffffLL);
+    if (fv < 0 || cv < 0 || fv >= fn->n_i64 || cv >= fn->n_i64) return false;
+    *idx_v = iv; *sa_v = sv_a; *sb_v = sv_b; *lim_v = lt->c;
+    *flat_v = fv; *cnt_v = cv;
+    return true;
+}
+
+/* emit the vector pre-loop when fn->code[pc] heads a reduce loop */
+static void try_vec_reduce(JitCompiler *c, IrFunc *fn, int pc) {
+    s32 idx_v, sa_v, sb_v, lim_v, flat_v, cnt_v;
+    if (!vec_reduce_shape(fn, pc, &idx_v, &sa_v, &sb_v, &lim_v, &flat_v, &cnt_v)) return;
+    if (getenv("SXL_VEC_TRACE"))
+        fprintf(stderr, "[vec] reduce header pc=%d: paddq pre-loop (idx=%d s=%d/%d flat=%d cnt=%d)\n",
+                pc, idx_v, sa_v, sb_v, flat_v, cnt_v);
+
+    /* memory authoritative, then release every scratch reg the pre-loop
+     * clobbers (all caller-saved pool members; the callee-saved pool and
+     * both f64/XMM pools are untouched - xmm0/xmm1 are never allocated) */
+    ra_flush_dirty(c);
+    { static const int scr[] = { RAX, RCX, RDX, RDI, R8, R9, R10, R11 }; ra_kill_scratch(c, scr, 8); }
+
+    /* xmm0 = [s_a, s_b]: the lane accumulators at their pre-header values.
+     * NOTE the staging registers MUST be RAX/RDX (rm < 8, no REX.B): this
+     * environment mis-executes 66-REX.B movq GPR<->XMM forms through r8+ -
+     * the v1.25.0 bring-up bug (garbage lanes, "missing" summed elements). */
+    ld_i64_l(c, RAX, sa_v);
+    vec_movq_to_xmm(&c->code, 0, RAX);
+    ld_i64_l(c, RDX, sb_v);
+    vec_movq_to_xmm(&c->code, 1, RDX);
+    vec_punpcklqdq(&c->code, 0, 1);
+
+    /* entry guards: flat must be live (the container-fallback shape is
+     * scalar-only) and idx must be non-negative (the per-element fixup is
+     * scalar work). Both jump to .early with NOTHING modified. */
+    ld_i64_l(c, RDX, flat_v);
+    rex(&c->code, true, false, false, false);
+    eb_byte(&c->code, 0x85); modrm(&c->code, 3, RDX, RDX);      /* test rdx, rdx */
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x84);
+    size_t p_flat = eb_pos(&c->code); eb_dword(&c->code, 0);    /* jz .early */
+    ld_i64_l(c, RCX, idx_v);
+    rex(&c->code, true, false, false, false);
+    eb_byte(&c->code, 0x85); modrm(&c->code, 3, RCX, RCX);      /* test rcx, rcx */
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x88);
+    size_t js_early = eb_pos(&c->code); eb_dword(&c->code, 0);  /* js .early */
+
+    /* vmin = min(min(cnt - 1, lim), CAP) - three-way, once, in R11.
+     * R10/R11 in the rm field need REX.B, in the reg field REX.R. */
+    ld_i64_l(c, RAX, cnt_v);
+    ld_i64_l(c, R10, lim_v);
+    mov_rr(&c->code, R11, RAX);
+    rex(&c->code, true, false, false, true);
+    eb_byte(&c->code, 0x83); modrm(&c->code, 3, 5, R11); eb_byte(&c->code, 1);  /* sub r11, 1 */
+    rex(&c->code, true, true, false, true);
+    eb_byte(&c->code, 0x39); modrm(&c->code, 3, R10, R11);      /* cmp r11, r10 */
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x8E);           /* jle rel32 */
+    size_t jle1 = eb_pos(&c->code); eb_dword(&c->code, 0);
+    mov_rr(&c->code, R11, R10);
+    pl_add_abs(&c->patches, jle1, eb_pos(&c->code));
+    mov_imm64_or32(&c->code, R10, (uint64_t)1 << 62);           /* the overflow cap */
+    rex(&c->code, true, true, false, true);
+    eb_byte(&c->code, 0x39); modrm(&c->code, 3, R10, R11);      /* cmp r11, r10 */
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x8E);
+    size_t jle2 = eb_pos(&c->code); eb_dword(&c->code, 0);
+    mov_rr(&c->code, R11, R10);
+    pl_add_abs(&c->patches, jle2, eb_pos(&c->code));
+
+    size_t voff = eb_pos(&c->code);                             /* .vloop */
+    rex(&c->code, true, true, false, false);
+    eb_byte(&c->code, 0x39); modrm(&c->code, 3, R11, RCX);      /* cmp rcx, vmin */
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x8D);
+    size_t p_sync = eb_pos(&c->code); eb_dword(&c->code, 0);    /* jge .sync */
+    vec_movdqu_load(&c->code, 1, RDX, RCX);                     /* both elements */
+    vec_paddq(&c->code, 0, 1);                                  /* both lanes */
+    rex(&c->code, true, false, false, false);
+    eb_byte(&c->code, 0x83); modrm(&c->code, 3, 0, RCX); eb_byte(&c->code, 2);  /* add rcx, 2 */
+    eb_byte(&c->code, 0xE9);                                    /* jmp .vloop (backward,
+                                                                 * target already known) */
+    eb_dword(&c->code, (uint32_t)(int32_t)(voff - (eb_pos(&c->code) + 4)));
+
+    size_t soff = eb_pos(&c->code);                             /* .sync */
+    /* hand idx back first, then extract the lanes through MEMORY: this
+     * platform mis-executes movq r64,xmm / punpckhqdq from JIT pages (the
+     * v1.25.0 bring-up bug: lanes read as the wrong quad), while SSE memory
+     * stores and GPR loads are exact - the same discipline the f64 path's
+     * st_f64 has relied on since v1.8.0. */
+    st_i64_l(c, idx_v, RCX);                                    /* hand back idx */
+    rex(&c->code, true, false, false, false);
+    eb_byte(&c->code, 0x83); modrm(&c->code, 3, 5, RSP); eb_byte(&c->code, 32); /* sub rsp,32 */
+    {                                                           /* movdqu [rsp], xmm0 */
+        eb_byte(&c->code, 0xF3); eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x7F);
+        modrm(&c->code, 0, 0, 4); sib(&c->code, 0, 4, RSP);
+    }
+    {                                                           /* mov rax, [rsp] */
+        rex(&c->code, true, false, false, false);
+        eb_byte(&c->code, 0x8B); modrm(&c->code, 0, RAX, 4); sib(&c->code, 0, 4, RSP);
+    }
+    {                                                           /* mov rcx, [rsp+8] */
+        rex(&c->code, true, false, false, false);
+        eb_byte(&c->code, 0x8B); modrm(&c->code, 1, RCX, 4); sib(&c->code, 0, 4, RSP);
+        eb_byte(&c->code, 8);
+    }
+    rex(&c->code, true, false, false, false);
+    eb_byte(&c->code, 0x83); modrm(&c->code, 3, 0, RSP); eb_byte(&c->code, 32); /* add rsp,32 */
+    st_i64_l(c, sa_v, RAX);
+    st_i64_l(c, sb_v, RCX);
+    size_t eoff = eb_pos(&c->code);                             /* .early */
+    pl_add_abs(&c->patches, p_flat, eoff);
+    pl_add_abs(&c->patches, js_early, eoff);
+    pl_add_abs(&c->patches, p_sync, soff);
+}
+
 static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
 
     /* v1.15.0 ROOT-CAUSE FIX #2: the flush for a join's fall-through
@@ -2442,6 +2671,7 @@ static bool jit_compile_core(JitCompiler *c) {
     emit_prologue(&c->code);
 
     for (s32 pc = 0; pc < fn->n_code; pc++) {
+        try_vec_reduce(c, fn, pc);   /* v1.25.0: paddq pre-loop, falls through */
         compile_instr(c, &fn->code[pc], pc);
     }
 

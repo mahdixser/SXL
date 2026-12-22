@@ -105,6 +105,49 @@ int main(void) {
     }
     eb_free(&e);
 
+    /* ---- v1.25.0 true-SIMD reduce encodings ---- */
+
+    /* vec_movq_to_xmm xmm0, rax: 66 48 0F 6E C0. The RAX form (no REX.B)
+     * is deliberate - this platform mis-executes the r8+ forms from JIT
+     * pages (bring-up finding). */
+    eb_init(&e);
+    vec_movq_to_xmm(&e, 0, RAX);
+    {
+        const unsigned char want[] = { 0x66, 0x48, 0x0F, 0x6E, 0xC0 };
+        expect("vec_movq_to_xmm xmm0,rax (66 48 0F 6E)", e.buf, e.len, want, sizeof(want));
+    }
+    eb_free(&e);
+
+    /* vec_punpcklqdq xmm0, xmm1: 66 0F 6C C1. Opcode 6C (QWORD interleave),
+     * NOT 62 (dword) - the 62 typo zeroed lanes during bring-up. */
+    eb_init(&e);
+    vec_punpcklqdq(&e, 0, 1);
+    {
+        const unsigned char want[] = { 0x66, 0x0F, 0x6C, 0xC1 };
+        expect("vec_punpcklqdq xmm0,xmm1 (66 0F 6C)", e.buf, e.len, want, sizeof(want));
+    }
+    eb_free(&e);
+
+    /* vec_movdqu_load xmm1, [rdx+rcx*8]: F3 (REX 40 filler) 0F 6F 8C CA
+     * disp32=0 - mod=2 SIB form matching ld_i64's addressing shape. */
+    eb_init(&e);
+    vec_movdqu_load(&e, 1, RDX, RCX);
+    {
+        const unsigned char want[] = { 0xF3, 0x40, 0x0F, 0x6F, 0x8C, 0xCA,
+                                       0x00, 0x00, 0x00, 0x00 };
+        expect("vec_movdqu_load xmm1,[rdx+rcx*8] (F3 0F 6F SIB)", e.buf, e.len, want, sizeof(want));
+    }
+    eb_free(&e);
+
+    /* vec_paddq xmm0, xmm1: 66 (REX 40 filler) 0F D4 C1 */
+    eb_init(&e);
+    vec_paddq(&e, 0, 1);
+    {
+        const unsigned char want[] = { 0x66, 0x40, 0x0F, 0xD4, 0xC1 };
+        expect("vec_paddq xmm0,xmm1 (66 0F D4)", e.buf, e.len, want, sizeof(want));
+    }
+    eb_free(&e);
+
     printf("ALL ENCODING TESTS PASSED\n");
     return 0;
 }

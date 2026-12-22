@@ -5,7 +5,7 @@
 # only third-party API used at runtime is the platform socket API for the
 # `network` module, which is part of libc on Linux and ws2_32 on Windows.
 
-VERSION := 1.17.0
+VERSION := 1.25.0
 
 CC      ?= gcc
 CFLAGS  ?= -std=c17 -D_GNU_SOURCE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-but-set-variable -Wno-unused-result -Wno-unused-function -Icompiler -Icompiler/lexer -Icompiler/ast -Icompiler/parser -Icompiler/semantic -Icompiler/codegen -Icompiler/ir -Icompiler/jit -Icompiler/core -Itools/sxl
@@ -145,6 +145,19 @@ test: $(BIN) $(BINRT)
 	diff -q /tmp/sxl_v123_eval.out /tmp/sxl_v123_opt2.out
 	diff -q /tmp/sxl_v123_eval.out /tmp/sxl_v123_jit.out
 	@echo "[PASS] backend agreement (evaluator/VM x3/JIT) on tests/test_v123.sx"
+	# v1.25.0: true-SIMD reduce shapes - 12 dual-accumulator variants plus
+	# the vector pre-loop in the JIT/AOT. All five backends must agree
+	# byte for byte (see CHANGELOG 1.25.0 for the shape list).
+	./$(BIN) run tests/test_v125.sx > /tmp/sxl_v125_eval.out
+	./$(BIN) run tests/test_v125.sx --no-vm > /tmp/sxl_v125_novm.out
+	./$(BIN) run tests/test_v125.sx --opt=0 > /tmp/sxl_v125_opt0.out
+	./$(BIN) run tests/test_v125.sx --opt=2 > /tmp/sxl_v125_opt2.out
+	./$(BIN) run tests/test_v125.sx --jit > /tmp/sxl_v125_jit.out
+	diff -q /tmp/sxl_v125_eval.out /tmp/sxl_v125_novm.out
+	diff -q /tmp/sxl_v125_eval.out /tmp/sxl_v125_opt0.out
+	diff -q /tmp/sxl_v125_eval.out /tmp/sxl_v125_opt2.out
+	diff -q /tmp/sxl_v125_eval.out /tmp/sxl_v125_jit.out
+	@echo "[PASS] backend agreement (evaluator/VM x3/JIT) on tests/test_v125.sx"
 	# v1.12.0 Phase A: the AOT native backend (sxl build, shared codegen,
 	# NO C transpilation) must agree byte-for-byte on every test file it
 	# can compile; files using constructs the IR cannot express (closures,

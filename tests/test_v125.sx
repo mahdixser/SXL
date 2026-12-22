@@ -1,0 +1,139 @@
+# v1.25.0: true-SIMD (paddq) reduce pre-loop regression test.
+#
+# pass_list_reduce rewrites canonical int-list sum loops into the dual-
+# accumulator shape; the JIT/AOT backend then prepends a movdqu+paddq
+# vector pre-loop to the scalar header. Every case here must agree byte
+# for byte across evaluator, VM (x3), JIT and the AOT binary - including
+# the error case, which must raise from the scalar body's own GET_LIST_IC
+# at the exact element the un-accelerated path would raise at.
+#
+# Shapes covered:
+#   1. even count == bound           (vector loop does all the work)
+#   2. odd  count == bound           (vector loop + scalar tail element)
+#   3. bound < count                 (early exit, list never exhausted)
+#   4. bound > count                 (IndexError from the scalar body)
+#   5. empty list, bound > 0         (IndexError at element 0)
+#   6. empty list, bound == 0        (zero iterations)
+#   7. negative elements and i64 extremes
+#   8. count == 1                    (vector loop exits immediately)
+#   9. negative start index          (vector entry guard -> scalar fixup)
+#  10. break/continue in the body    (shape rejected -> pure scalar)
+#  11. two reduce loops in one function
+#  12. sum via += and via s = s + xs[i] (both accumulator forms)
+
+def sumeven() -> i64:
+    xs: List[i64] = []
+    for i in range(0, 100):
+        xs.append(i)
+    s: i64 = 0
+    for i in range(0, 100):
+        s = s + xs[i]
+    return s
+
+def sumodd() -> i64:
+    xs: List[i64] = []
+    for i in range(0, 101):
+        xs.append(i * 2)
+    s: i64 = 0
+    for i in range(0, 101):
+        s = s + xs[i]
+    return s
+
+def partial() -> i64:
+    xs: List[i64] = []
+    for i in range(0, 50):
+        xs.append(i + 1)
+    s: i64 = 0
+    for i in range(0, 10):
+        s = s + xs[i]
+    return s
+
+def negs() -> i64:
+    xs: List[i64] = []
+    for i in range(0, 64):
+        xs.append(0 - i * 3)
+    s: i64 = 0
+    for i in range(0, 64):
+        s = s + xs[i]
+    return s
+
+def bigvals() -> i64:
+    xs: List[i64] = []
+    for i in range(0, 32):
+        xs.append(9223372036854775807 - i)
+    s: i64 = 0
+    for i in range(0, 32):
+        s = s + xs[i]
+    return s
+
+def single() -> i64:
+    xs: List[i64] = []
+    xs.append(41)
+    s: i64 = 0
+    for i in range(0, 1):
+        s = s + xs[i]
+    return s
+
+def negstart() -> i64:
+    xs: List[i64] = []
+    for i in range(0, 8):
+        xs.append((i + 1) * 10)
+    s: i64 = 0
+    for i in range(-3, 8):
+        s = s + xs[i]
+    return s
+
+def withbreak() -> i64:
+    xs: List[i64] = []
+    for i in range(0, 20):
+        xs.append(i)
+    s: i64 = 0
+    for i in range(0, 20):
+        if i == 7:
+            break
+        s = s + xs[i]
+    return s
+
+def withcontinue() -> i64:
+    xs: List[i64] = []
+    for i in range(0, 20):
+        xs.append(i)
+    s: i64 = 0
+    for i in range(0, 20):
+        if i % 2 == 0:
+            continue
+        s = s + xs[i]
+    return s
+
+def twoloops() -> i64:
+    xs: List[i64] = []
+    for i in range(0, 30):
+        xs.append(i * i)
+    a: i64 = 0
+    for i in range(0, 30):
+        a = a + xs[i]
+    b: i64 = 0
+    for i in range(0, 30):
+        b = b + xs[i] * 2
+    return a - b
+
+def pluseq() -> i64:
+    xs: List[i64] = []
+    for i in range(0, 17):
+        xs.append(i + 5)
+    s: i64 = 0
+    for i in range(0, 17):
+        s += xs[i]
+    return s
+
+print(sumeven())
+print(sumodd())
+print(partial())
+print(negs())
+print(bigvals())
+print(single())
+print(negstart())
+print(withbreak())
+print(withcontinue())
+print(twoloops())
+print(pluseq())

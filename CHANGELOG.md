@@ -4,6 +4,61 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.25.0] - 2026-12-22
+
+### Phase C/D: true-SIMD list reduction (paddq) on the dual-acc shape
+
+- **Vector pre-loop in the shared JIT/AOT backend**: when the emitter
+  reaches a loop header whose body has the exact dual-accumulator shape
+  pass_list_reduce emits, it prepends a native vector loop - one movdqu
+  (both elements) + one paddq (both lanes) per iteration instead of two
+  full GET_LIST_IC chains - and falls back to the scalar body for every
+  unusual condition (null flat, negative idx, idx >= min(cnt-1, lim, 2^62)
+  so an over-length bound still raises from the scalar body's own
+  GET_LIST_IC at the exact element). The scalar header re-evaluates
+  idx < lim after the handoff, so exit idx, tail and any error line match
+  the pure scalar run instruction for instruction. VM/AOT run the same IR
+  unchanged; AOT picks the vector pre-loop up through the shared encoder
+  with no relocations (pc-relative jumps, frame-relative loads only).
+- **Bring-up found and fixed three real backend bugs**, each caught by the
+  byte-identity harness or the runtime lane probe (SXL_VEC_DEBUG writes
+  the lanes into the list's flat mirror so the program's own output
+  reveals them):
+  1. hand-encoded R10/R11 ModRM bytes without REX.R/REX.B decoded as
+     rbx/rdx (the vloop compare became `cmp r9, rbx` and corrupted the
+     caller-saved pool) - every SSE helper now sets the REX bits its
+     fields need, and the rel8 conditional jumps became rel32 because the
+     abs-patch fixup assumes a 4-byte displacement;
+  2. punpcklqdq was emitted with opcode 0F 62 (PUNPCKLDQ, dword
+     interleave) instead of 0F 6C - the high lane was silently destroyed
+     (objdump even labels the wrong-opcode bytes "punpckldq");
+  3. this platform mis-executes `movq r64, xmm` / `punpckhqdq` from
+     JIT/AOT pages (a lane came back as the wrong quad - rdx's form read
+     the HIGH quad, legacy AND VEX encodings both affected), so the lane
+     extraction no longer uses them: the .sync stores xmm0 to a stack
+     scratch (movdqu store, the same discipline as the f64 path's
+     st_f64) and reloads both lanes with plain GPR loads.
+- **Every new encoding is byte-tested** in tests/encoding_test.c
+  (vec_movq_to_xmm 66 48 0F 6E, vec_punpcklqdq 66 0F 6C,
+  vec_movdqu_load F3 0F 6F SIB+disp32, vec_paddq 66 0F D4) per the
+  v1.13.0 rule that every new instruction encoding gets an exact-bytes
+  unit test.
+- **tests/test_v125.sx** (new in the matrix): 12 reduce-shape variants -
+  even/odd counts, bound < count, empty list, negative elements, i64
+  overflow wrap, negative start index (vector entry guard -> scalar
+  fixup), break/continue (shape rejected -> pure scalar), two loops in
+  one function, += form - all byte-identical across evaluator, VM x3,
+  JIT and the AOT binary, and against the v1.24.0 scalar JIT build.
+  Known pre-existing v1.24.0 debt, confirmed on the baseline binary and
+  recorded as follow-up: top-level runtime-error LOCATIONS and exit
+  codes still diverge across backends (evaluator 10:15/exit 3 vs VM 1:1/
+  exit 0), so error-path tests stay out of the matrix until that plumbing
+  is unified.
+- Numbers: isolated vector-sum throughput (20x 1M-element int-list sums,
+  JIT) 0.054s -> 0.031s median (1.78x); mixed workload (3M append + 3M
+  sum) 1.12x; loop_sum (no list reads) unchanged at 1.00x. Matrix PASS
+  throughout, including SXL_NO_REGALLOC.
+
 ## [1.24.0] - 2026-12-22
 
 ### Phase D: 2x-unrolled dual-accumulator list reduction

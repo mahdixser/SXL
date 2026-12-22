@@ -1,0 +1,11 @@
+# v1.25.0 vector-reduce error case: the loop bound exceeds the list
+# length. The scalar body's GET_LIST_IC must raise at exactly the element
+# the un-accelerated path raises at (5 here) - the vector pre-loop exits
+# at vmin = cnt-1 = 4 and the scalar header re-enters the body.
+xs: List[i64] = []
+for i in range(0, 5):
+    xs.append(i)
+s: i64 = 0
+for i in range(0, 10):
+    s = s + xs[i]
+print(s)
