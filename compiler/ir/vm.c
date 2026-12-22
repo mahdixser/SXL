@@ -75,7 +75,12 @@ int sxl_vm_registry_add(IrFunc *fn) {   /* v1.14.0: returns the registry index *
      * On-stack replacement is recorded as the follow-up that would make
      * tiering safe; fn->hot_calls and the back-edge counter below are the
      * plumbing it will need. */
-    if (sxl_jit_enabled) {
+    /* v1.24.0-wip: lazy tiering - registration no longer compiles. A
+     * function compiles when its call+back-edge heat crosses
+     * SXL_JIT_HOT_CALLS (the promotion check in sxl_vm_call, or the OSR
+     * trigger in the interpreter loop). SXL_EAGER_JIT=1 restores the old
+     * compile-at-registration behavior. */
+    if (sxl_jit_enabled && getenv("SXL_EAGER_JIT")) {
         if (!g_jit_ctx) g_jit_ctx = sxl_jit_ctx_new();
         sxl_jit_compile(g_jit_ctx, fn);
     }
@@ -847,6 +852,14 @@ SxlValue sxl_vm_call(IrFunc *fn, SxlValue *args, int n_args,
      * result back. (v1.9.0: loc is passed by pointer - SxlLoc is a 16-byte
      * struct and passing it by value would eat a second argument register,
      * which the v1.8.0 prologue misaccounted for.) */
+    /* v1.24.0-wip: call-count promotion for lazily-tiered functions */
+    if (!fn->jit_entry && sxl_jit_enabled && !getenv("SXL_NO_TIER")) {
+        fn->hot_calls++;
+        if (fn->hot_calls >= SXL_JIT_HOT_CALLS) {
+            if (!g_jit_ctx) g_jit_ctx = sxl_jit_ctx_new();
+            sxl_jit_compile(g_jit_ctx, fn);
+        }
+    }
     if (fn->jit_entry) {
         SxlJitEntry je = (SxlJitEntry)fn->jit_entry;
         SxlValue r = je(&f, globals, &loc, ok);
@@ -872,11 +885,14 @@ SxlValue sxl_vm_call(IrFunc *fn, SxlValue *args, int n_args,
 
     int pc = 0;
     f.try_n = 0;
+    int prev_pc = -1;
     while (pc >= 0 && pc < fn->n_code) {
+        prev_pc = pc;
         pc = vm_step(&f, fn, pc, globals, benv, &argbuf, &argbuf_cap,
                      loc, ok, &result);
         if (pc == SXL_VM_DONE) break;
         if (pc < 0) {
+            /* v1.15.0 Phase B3: try/except unwinding (unchanged) */
             /* v1.15.0 Phase B3: try/except unwinding. An op failed
              * (*ok false, error pending); when this activation has an
              * active handler, clear the error exactly like the
@@ -892,6 +908,40 @@ SxlValue sxl_vm_call(IrFunc *fn, SxlValue *args, int n_args,
                 continue;
             }
             break;
+        }
+        /* v1.24.0-wip OSR: a backward step pumps the tiering heat
+         * (vm_step adds the back-edge weight); at the threshold replace
+         * the rest of this activation with the native code, entering at
+         * the loop header. The header is a JOIN, so the join-unassign
+         * discipline guarantees the entered code reloads every value it
+         * needs from the frame - and the frame's ri/rf/ro ARE the
+         * interpreter's live register files, so the current state carries
+         * over untouched. try/except functions never compile, so they
+         * keep interpreting (their handler stack is interpreter-owned). */
+        if (pc < prev_pc && pc >= 0 && sxl_jit_enabled &&
+            !getenv("SXL_NO_OSR") && fn->hot_calls >= SXL_JIT_HOT_CALLS) {
+            if (!fn->jit_entry) {
+                if (!g_jit_ctx) g_jit_ctx = sxl_jit_ctx_new();
+                sxl_jit_compile(g_jit_ctx, fn);
+            }
+            s64 osr_off = -1;
+            if (fn->jit_entry && fn->osr_stub) {
+                for (s32 k = 0; k < fn->n_osr_map; k++)
+                    if (fn->osr_map[k].pc == pc) { osr_off = fn->osr_map[k].off; break; }
+            }
+            if (osr_off >= 0) {
+                f.osr_target = (s64)((char *)fn->jit_entry + osr_off);
+                SxlJitEntry stub = (SxlJitEntry)fn->osr_stub;
+                SxlValue r = stub(&f, globals, &loc, ok);
+                /* teardown mirrors the interpreter's own tail exactly -
+                 * frame_free releases the register files; the native
+                 * path's param/obj releases and frame_recycle do NOT
+                 * apply here (the OSR frame came from the interpreter) */
+                free(argbuf);
+                frame_free(&f, fn, base);
+                sxl_rt_arena_leave();
+                return r;
+            }
         }
     }
 

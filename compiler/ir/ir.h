@@ -57,6 +57,12 @@ typedef struct {
      * functions containing try/except are interpret-only. */
     s32       try_stack[8];
     s32       try_n;
+    /* v1.24.0-wip OSR: the interpreter fills this with the absolute
+     * (jit_entry + pom[header]) address before calling the OSR stub; the
+     * stub's epilogue-free jump lands there. The interpreter's live
+     * register files ARE the frame's ri/rf/ro, so the entered code picks
+     * the current state up through the join's reload discipline. */
+    s64       osr_target;
 } SxlVmFrame;
 
 /* ---- register kinds ---- */
@@ -258,6 +264,12 @@ typedef struct {
      * SXL_JIT_HOT_CALLS invocations - short scripts skip the compile
      * entirely, hot loops still get the native path. */
     s32 hot_calls;
+    /* v1.24.0-wip OSR: the pc->code-offset map (copied from the compile's
+     * pc_off table) and the OSR entry stub. Runtime-only, never
+     * serialized - a fresh process starts both NULL. */
+    struct { s32 pc; s64 off; } *osr_map;
+    s32 n_osr_map;
+    void *osr_stub;
     /* v1.14.0 closures: hidden capture params appended after the real
      * params, each an OBJ register holding a 1-element LIST cell shared
      * with the defining scope (late binding). caps_name_idx indexes this

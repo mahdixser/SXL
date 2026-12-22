@@ -2521,6 +2521,29 @@ bool sxl_jit_compile(SxlJitCtx *ctx, IrFunc *fn) {
         return false;
     }
 
+    /* v1.24.0-wip OSR: append the entry stub AFTER the body. The stub is
+     * the main entry's prologue verbatim (it sets r12=frame and loads
+     * ri/rf/ro the same way) followed by mov rax, [r12+osr_target]; jmp
+     * rax - the target is computed by the interpreter at trigger time and
+     * travels in the frame, so the stub holds no absolute addresses and
+     * AOT emission is unaffected. */
+    size_t stub_off = 0;
+    {
+        size_t pro = c.pc_off.count ? (size_t)c.pc_off.items[0].off : 0;
+        stub_off = c.code.len;
+        for (size_t k = 0; k < pro; k++) eb_byte(&c.code, c.code.buf[k]);
+        eb_byte(&c.code, 0x49); eb_byte(&c.code, 0x8B); eb_byte(&c.code, 0x84); eb_byte(&c.code, 0x24);
+        eb_dword(&c.code, (uint32_t)offsetof(SxlVmFrame, osr_target));
+        eb_byte(&c.code, 0xFF); eb_byte(&c.code, 0xE0);
+        /* the pc->offset map survives on the IrFunc for OSR lookups */
+        fn->n_osr_map = (s32)c.pc_off.count;
+        fn->osr_map = malloc((size_t)(c.pc_off.count ? c.pc_off.count : 1) * sizeof(*fn->osr_map));
+        for (size_t k = 0; k < c.pc_off.count; k++) {
+            fn->osr_map[k].pc = c.pc_off.items[k].pc;
+            fn->osr_map[k].off = (s64)c.pc_off.items[k].off;
+        }
+    }
+
     /* Copy into mmap'd exec memory. */
     size_t sz = c.code.len;
     size_t page = sysconf(_SC_PAGESIZE);
@@ -2545,6 +2568,7 @@ bool sxl_jit_compile(SxlJitCtx *ctx, IrFunc *fn) {
     ctx->chunks = chunk;
 
     fn->jit_entry = mem;
+    fn->osr_stub = (char *)mem + stub_off;
     ctx->stats.compiled++;
     ctx->stats.code_bytes += sz;
 
