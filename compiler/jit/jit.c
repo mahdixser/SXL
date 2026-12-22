@@ -1837,13 +1837,14 @@ static void ra_sync_at_fork(JitCompiler *c) {
     for (s32 i = 0; i < ra->n_gpr; i++)
         if (ra->gpr[i].vreg >= 0 && ra->gpr[i].dirty) {
             st_i64(&c->code, ra->gpr[i].vreg, gpr_pool[i]);
-            ld_i64(&c->code, gpr_pool[i], ra->gpr[i].vreg);
+            /* v1.24.0-wip: the paired reload was pure redundancy - the
+             * store writes the frame FROM this register, which still
+             * holds the value. The load re-read what was just written. */
             ra->gpr[i].dirty = false;
         }
     for (s32 i = 0; i < ra->n_xmm; i++)
         if (ra->xmm[i].vreg >= 0 && ra->xmm[i].dirty) {
             st_f64(&c->code, ra->xmm[i].vreg, xmm_pool[i]);
-            ld_f64(&c->code, xmm_pool[i], ra->xmm[i].vreg);
             ra->xmm[i].dirty = false;
         }
 }
