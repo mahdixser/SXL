@@ -905,6 +905,47 @@ int sxl_jit_op(SxlVmFrame *f, IrInstr *in, IrFunc *fn, SxlScope *globals,
                SxlLoc *loc, bool *ok) {
     switch (in->op) {
 
+    /* v1.26.0 FIX: the native GET_LIST_IC / LIST_HDR fast paths (v1.23.0)
+     * escape their error shapes to this helper, which had no case for
+     * either op - the default returned -1 WITHOUT setting *ok, so a
+     * top-level or OSR-entered out-of-bounds read silently vanished
+     * (exit 0, no diagnostic; the v1.25.0 parity harness caught it).
+     * These cases mirror vm.c's implementations byte for byte. */
+    case OP_LIST_HDR: {
+        SxlValue *cv = &f->ro[in->b];
+        if (cv->kind != VAL_LIST && cv->kind != VAL_TUPLE) {
+            sxl_rt_error(*loc, "not a list, line %d", in->line); *ok = false; return -1;
+        }
+        SxlObject *o = cv->u.obj;
+        f->ri[in->a] = (s64)o->list_count;
+        f->ri[in->c] = (s64)(intptr_t)o->flat;
+        return 0; }
+    case OP_GET_LIST_IC: {
+        s64 *flat = (s64 *)(intptr_t)f->ri[(s32)(in->imm >> 32)];
+        s64 cnt = f->ri[(s32)(in->imm & 0xffffffffLL)];
+        s64 idx = f->ri[in->c];
+        if (!flat) {
+            /* null-flat fallback through the container - identical
+             * semantics to OP_GET_LIST_I's boxed path */
+            SxlObject *o = f->ro[in->b].u.obj;
+            if (idx < 0) idx += (s64)o->list_count;
+            if (idx < 0 || (size_t)idx >= o->list_count) {
+                sxl_rt_error(*loc, "List index out of range: %lld, line %d", (long long)idx, in->line);
+                *ok = false; return -1;
+            }
+            s64 v; SxlValue el = o->list[idx];
+            if (!jit_unbox_i(el, &v)) { sxl_rt_error(*loc, "list element is not an integer, line %d", in->line); *ok = false; return -1; }
+            f->ri[in->a] = v;
+            return 0;
+        }
+        if (idx < 0) idx += cnt;
+        if (idx < 0 || idx >= cnt) {
+            sxl_rt_error(*loc, "List index out of range: %lld, line %d", (long long)idx, in->line);
+            *ok = false; return -1;
+        }
+        f->ri[in->a] = flat[idx];
+        return 0; }
+
     case OP_GET_LIST_I: case OP_GET_LIST_F: case OP_GET_LIST_O: {
         if (f->ro[in->b].kind != VAL_LIST && f->ro[in->b].kind != VAL_TUPLE) {
             sxl_rt_error(*loc, "not a list, line %d", in->line); *ok = false; return -1;
@@ -1043,6 +1084,12 @@ int sxl_jit_op(SxlVmFrame *f, IrInstr *in, IrFunc *fn, SxlScope *globals,
         return 0; }
 
     default:
+        /* v1.26.0 FIX: an op reaching the helper without a case used to
+         * return -1 with *ok untouched - the raise silently vanished
+         * (exit 0, no diagnostic). Any future op added to the native
+         * emitters without a matching case now fails LOUDLY. */
+        sxl_rt_error(*loc, "unhandled IR op %d in native fallback, line %d", in->op, in->line);
+        *ok = false;
         return -1;
     }
 }

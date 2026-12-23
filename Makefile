@@ -5,7 +5,7 @@
 # only third-party API used at runtime is the platform socket API for the
 # `network` module, which is part of libc on Linux and ws2_32 on Windows.
 
-VERSION := 1.25.0
+VERSION := 1.26.0
 
 CC      ?= gcc
 CFLAGS  ?= -std=c17 -D_GNU_SOURCE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-but-set-variable -Wno-unused-result -Wno-unused-function -Icompiler -Icompiler/lexer -Icompiler/ast -Icompiler/parser -Icompiler/semantic -Icompiler/codegen -Icompiler/ir -Icompiler/jit -Icompiler/core -Itools/sxl
@@ -218,6 +218,26 @@ test: $(BIN) $(BINRT)
 	@./$(BIN) run tests/test_v190_zero.sx >/dev/null 2>&1 && \
 	    { echo "[FAIL] zero-div did not raise (interp)"; exit 1; } || \
 	    echo "[PASS] tests/test_v190_zero.sx raises (interp)"
+	# v1.26.0: the OSR/native cold path swallowed out-of-bounds list reads
+	# (sxl_jit_op had no GET_LIST_IC/LIST_HDR cases and returned -1 without
+	# setting *ok - exit 0, no diagnostic; the v1.25.0 parity harness caught
+	# it). The error cases must RAISE on every backend now. Locations still
+	# differ across backends (evaluator AST loc vs VM caller loc) - that
+	# plumbing unification is recorded follow-up; what is contract here is
+	# the raise + exit 3, never a silent success.
+	@for m in "" "--no-vm" "--opt=0" "--opt=2" "--jit"; do \
+	  ./$(BIN) run tests/test_v125_over.sx $$m >/dev/null 2>&1 && \
+	    { echo "[FAIL] over-bound read accepted (mode '$$m')"; exit 1; }; \
+	  ./$(BIN) run tests/test_v125_empty.sx $$m >/dev/null 2>&1 && \
+	    { echo "[FAIL] empty-list read accepted (mode '$$m')"; exit 1; }; \
+	done; \
+	./$(BIN) build -o /tmp/sxl_v126.bin tests/test_v125_over.sx >/dev/null 2>&1 && \
+	  /tmp/sxl_v126.bin >/dev/null 2>&1 && \
+	  { echo "[FAIL] over-bound read accepted (AOT)"; exit 1; }; \
+	./$(BIN) build -o /tmp/sxl_v126.bin tests/test_v125_empty.sx >/dev/null 2>&1 && \
+	  /tmp/sxl_v126.bin >/dev/null 2>&1 && \
+	  { echo "[FAIL] empty-list read accepted (AOT)"; exit 1; }; \
+	echo "[PASS] test_v125_over/test_v125_empty raise on VM x4/JIT/AOT"
 
 clean:
 	rm -f $(BIN) $(OBJ)

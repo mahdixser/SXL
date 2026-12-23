@@ -4,6 +4,41 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.26.0] - 2026-12-23
+
+### Fix: the native cold path no longer swallows runtime errors (the silent-exit-0 bug)
+
+- **sxl_jit_op had no OP_GET_LIST_IC / OP_LIST_HDR cases.** The native
+  GET_LIST_IC fast path (v1.23.0 typed-list read hoisting) escapes its
+  error shapes - null flat, negative after fixup, out-of-bounds - through
+  emit_op_helper -> sxl_jit_op, which fell through to `default: return -1`
+  WITHOUT setting *ok. The raise silently vanished: exit 0, no diagnostic,
+  the loop continuing on stale register values. Top-level loops, OSR-entered
+  loops and in-function calls were all affected; the four-backend error
+  parity harness written for the v1.25.0 vector work caught it.
+- The two cases now mirror vm.c's implementations byte for byte (same
+  diagnostics, same null-flat container fallback, same negative-index
+  fixup), and the default case is hardened: an op reaching the helper
+  without a matching case fails LOUDLY ("unhandled IR op %d in native
+  fallback") instead of vanishing.
+- Result: tests/test_v125_over.sx (bound > length) and test_v125_empty.sx
+  (empty list) now RAISE with exit 3 on evaluator, VM x3, JIT and the AOT
+  binary - previously VM/opt2/JIT/AOT silently exited 0 and opt0 raised
+  with a divergent location. The in-function case prints "before" and
+  raises the same diagnostic on every backend (the old "type error:
+  expected integer" conversion at the print boundary is gone).
+- tests/test_v125_over.sx / test_v125_empty.sx join the matrix with
+  raise-on-every-backend assertions (VM x4/JIT/AOT), the test_v190_zero
+  pattern. Matrix 56 PASS / 0 FAIL.
+- Recorded follow-up (v1.24.0 debt, unchanged): the error LOCATION and
+  message TEXT still differ across backends (evaluator reports the AST
+  node's file:line:col - 10:15; the VM/JIT report the caller's loc - 1:1 -
+  and embed ", line %d" in the message text). Full parity needs the AST
+  column plumbed into IrInstr and the message texts unified; the raise +
+  exit code are the contract this release pins. loop_sum/OSR and the
+  v1.25.0 vector pre-loop are unaffected (same 1.8x vector-sum
+  throughput, byte-identical outputs).
+
 ## [1.25.0] - 2026-12-22
 
 ### Phase C/D: true-SIMD list reduction (paddq) on the dual-acc shape
