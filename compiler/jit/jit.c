@@ -48,8 +48,12 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <stddef.h>
+#ifndef _WIN32
 #include <sys/mman.h>
 #include <unistd.h>
+#else
+#include "../core/win_compat.h"
+#endif
 
 /* The IR function registry (vm.c) - CALL_USER's callee index resolves
  * through it at compile time. */

@@ -24,7 +24,11 @@ void sxl_vm_registry_reset(void);
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#ifndef _WIN32
 #include <sys/stat.h>
+#else
+#include "../compiler/core/win_compat.h"
+#endif
 #include <sys/types.h>
 #include <unistd.h>
 #include <sys/stat.h>

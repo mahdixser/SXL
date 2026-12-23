@@ -4,6 +4,48 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.27.0] - 2026-12-23
+
+### Windows port: sxl.exe + a registered installer (PATH, App Paths, Uninstall, .sx association)
+
+- **sxl.exe** - the full compiler (evaluator + VM + JIT) cross-built for
+  x86-64 Windows with llvm-mingw. One shim (compiler/core/win_compat.h)
+  routes mmap/mprotect/munmap/sysconf to VirtualAlloc/VirtualProtect and
+  resolves the two /proc/self/exe sites through GetModuleFileName; the
+  evaluator, VM, value runtime and CLI are plain C and were already
+  ws2_32-aware (the network module). PE32+ console, imports only system
+  DLLs (UCRT api-ms-win-crt-*, WS2_32, KERNEL32, USER32) - nothing to
+  redistribute on Windows 10/11. `sxl build` (AOT) reports "not
+  supported in this Windows build yet": it emits Linux ELF binaries and
+  stays a Linux-only feature for now.
+- **SXL-1.27.0-win64-setup.exe** (NSIS 3.10, x86-unicode, silent /S
+  supported): per-user install to %LOCALAPPDATA%\Programs\SXL, no
+  elevation. Registers everything the way Python does:
+  - PATH: the install dir is appended to the user PATH
+    (HKCU\Environment) with a WM_SETTINGCHANGE broadcast, so `sxl` runs
+    from ANY console - no cd-ing into the install folder;
+  - App Paths (HKCU ...\App Paths\sxl.exe) for Start/Run `sxl`;
+  - an Uninstall entry (HKCU ...\Uninstall\SXL) with version, publisher
+    and estimated size, backed by a working uninstaller;
+  - PEP-514-style discovery (HKCU Software\SXL\SXLCore\1.27 with
+    InstallPath + ExecutablePath) so other tools can locate the install
+    the way they locate PythonCore;
+  - the .sx file association (SXL.Script, open-with command);
+  - a full uninstall: registry keys removed, the PATH entry stripped,
+    files deleted.
+- **Code signing (Authenticode)**: sxl.exe (before packing) and the
+  setup are signed with osslsigncode 2.9 over a SHA-256 digest. The
+  certificate is SELF-SIGNED (CN=SXL Project) - structurally valid
+  Authenticode, verifiable with `osslsigncode verify`; SmartScreen will
+  still warn until a CA-issued code-signing certificate is used.
+  Purchasing one is recorded follow-up.
+- **Verification scope (honest)**: PE header/import/section checks
+  (pefile + mingw objdump), the NSIS build itself, and
+  `osslsigncode verify` on both binaries. A runtime smoke under
+  portable wine was attempted but this sandbox's seccomp profile blocks
+  wine's syscalls - first real-Windows execution stays follow-up.
+  The Linux build is untouched: matrix 56 PASS / 0 FAIL.
+
 ## [1.26.0] - 2026-12-23
 
 ### Fix: the native cold path no longer swallows runtime errors (the silent-exit-0 bug)

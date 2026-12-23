@@ -14,9 +14,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#else
+#include "../../compiler/core/win_compat.h"
+#endif
 #include <sys/stat.h>
 
 #include "eval.h"

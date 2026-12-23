@@ -5,7 +5,7 @@
 # only third-party API used at runtime is the platform socket API for the
 # `network` module, which is part of libc on Linux and ws2_32 on Windows.
 
-VERSION := 1.26.0
+VERSION := 1.27.0
 
 CC      ?= gcc
 CFLAGS  ?= -std=c17 -D_GNU_SOURCE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-but-set-variable -Wno-unused-result -Wno-unused-function -Icompiler -Icompiler/lexer -Icompiler/ast -Icompiler/parser -Icompiler/semantic -Icompiler/codegen -Icompiler/ir -Icompiler/jit -Icompiler/core -Itools/sxl
@@ -72,6 +72,14 @@ HDRS = compiler/common.h compiler/ast/ast.h compiler/ir/ir.h \
 
 $(BIN): $(SRC) $(HDRS)
 	$(CC) $(CFLAGS) -o $(BIN) $(SRC) $(LDFLAGS) $(LDLIBS)
+
+# v1.27.0: Windows cross build (llvm-mingw). Same sources, one shim:
+# compiler/core/win_compat.h routes mmap/mprotect/munmap/sysconf to
+# VirtualAlloc/VirtualProtect; the network module already targets ws2_32.
+CC_WIN    ?= x86_64-w64-mingw32-gcc
+LDLIBS_WIN ?= -lm -lws2_32
+sxl.exe: $(SRC)
+	$(CC_WIN) $(CFLAGS) -o $@ $(SRC) $(LDFLAGS) $(LDLIBS_WIN)
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c -o $@ $<
