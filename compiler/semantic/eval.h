@@ -44,6 +44,10 @@ typedef enum {
     VAL_RANGE,      /* lazy range iterable */
     VAL_MODULE,     /* imported module namespace */
     VAL_ITER,       /* generic iterator wrapper */
+    /* v1.28.0 concurrency */
+    VAL_THREAD,     /* OS-thread handle (threading.spawn) */
+    VAL_LOCK,       /* mutual-exclusion lock (threading.Lock) */
+    VAL_CORO,       /* coroutine / awaitable (async def call, asyncio natives) */
 } ValKind;
 
 typedef struct SxlObject SxlObject;
@@ -125,6 +129,11 @@ struct SxlObject {
     /* bound method */
     SxlValue receiver;
     SxlValue method;
+    /* v1.28.0 concurrency payload: VAL_THREAD / VAL_LOCK / VAL_CORO keep
+     * their runtime record here. NULL for every other kind. Freed through
+     * sxl_conc_release_object when the object's refcount hits zero. */
+    void *conc;
+    int   conc_kind;   /* SXL_CONC_THREAD / SXL_CONC_LOCK / SXL_CONC_CORO */
 };
 
 /* A scope is a name->value binding. Scopes are chained to form environments.
@@ -170,5 +179,16 @@ int sxl_eval_program(AstBlock *program, const char *file, SxlEvalResult *err);
 
 /* Pretty-print a value to a growable buffer, used by print and str(). */
 void sxl_value_str(SxlValue v, char **out, size_t *out_len, size_t *out_cap, bool repr);
+
+/* ---- v1.28.0 concurrency ---- */
+
+/* Tags for SxlObject.conc payloads (defined in eval.c). */
+#define SXL_CONC_THREAD 1
+#define SXL_CONC_LOCK   2
+#define SXL_CONC_CORO   3
+
+/* Free the concurrency record behind an object being destroyed. Defined
+ * in eval.c; called from obj_free_contents when refcount reaches zero. */
+void sxl_conc_release_object(void *conc, int kind);
 
 #endif /* SXL_EVAL_H */

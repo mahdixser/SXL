@@ -28,6 +28,7 @@ typedef enum {
     AST_BINOP, AST_UNARY, AST_LOGICAL, AST_COMPARE, AST_CALL,
     AST_INDEX, AST_ATTR, AST_SLICE, AST_ASSIGN, AST_AUGASSIGN,
     AST_TERNARY, AST_LAMBDA, AST_FSTRING,
+    AST_AWAIT,     /* v1.28.0: await expr (inside async functions) */
     AST_LISTCOMP,  /* list comprehension: [expr for target in iter (if cond)*] */
     AST_SETCOMP,   /* set comprehension: {expr for target in iter (if cond)*} */
     /* Statements */
@@ -246,6 +247,11 @@ struct AstNode {
             AstNode **defaults;  /* NULL when no default */
             AstNode *body;       /* single expression (not a block) */
         } lambda;
+
+        /* v1.28.0: await expression - `await <expr>` */
+        struct {
+            AstNode *expr;
+        } await_expr;
 
         /* List comprehension: [expr for target in iter (if cond)*]
          * Multiple for-clauses chain via nested comprehension. */

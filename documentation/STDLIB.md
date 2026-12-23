@@ -328,3 +328,57 @@ Descriptive statistics over a list of numbers.
 | `statistics.pstdev(data)`       | Population standard deviation                    |
 | `statistics.harmonic_mean(data)`| Harmonic mean                                    |
 | `statistics.geometric_mean(data)` | Geometric mean                                 |
+
+## `threading` (v1.28)
+
+Real OS threads under a global interpreter lock (GIL), the same model as
+CPython: the interpreter (evaluator, VM, JIT) holds one process-wide lock
+while running SXL code and releases it at blocking points - `time.sleep`,
+`thread.join`, `lock.acquire`, subprocess waits and network reads - so
+I/O-bound threads overlap while CPU-bound code stays serialized and
+memory-safe. Works in `sxl run` and in standalone `sxl build` binaries.
+
+| Function / method              | Description                                      |
+|--------------------------------|--------------------------------------------------|
+| `threading.spawn(fn, *args)`   | Start `fn(*args)` on a new OS thread; returns a thread handle |
+| `threading.start_new_thread(fn, *args)` | Alias of `spawn`                       |
+| `threading.Lock()`             | Create a mutual-exclusion lock                   |
+| `threading.active_count()`     | Number of threads that have not finished yet     |
+| `threading.yield_now()`        | Cooperatively hand the GIL to another thread     |
+| `t.join([timeout])`            | Wait for the thread; with a timeout returns `True` when it finished |
+| `t.result()`                   | Join, then return the thread's return value (re-raises a thread error) |
+| `t.is_alive()`                 | `True` while the thread body is still running    |
+| `lk.acquire([blocking])`       | Take the lock (waits); `acquire(False)` tries and returns `True`/`False` |
+| `lk.release()`                 | Release the lock                                 |
+| `lk.locked()`                  | `True` when the lock is currently held           |
+
+A thread body that raises stores the error; `t.result()` re-raises it at
+the join site. Threads still running when the program ends are joined
+before exit, like Python's non-daemon threads. The `--arena` scratch
+allocation is disabled automatically for runs that use threads or
+coroutines (a fiber can suspend inside an arena scope, which a single
+process-wide arena cannot represent).
+
+## `asyncio` (v1.28)
+
+Stackful coroutines: calling an `async def` function creates a coroutine
+object without running it; `await` suspends the current coroutine until
+the awaited child completes; `asyncio.run()` drives the event loop on
+real fibers (ucontext on POSIX, Win32 fibers on Windows). Sync code keeps
+its full native VM/JIT speed - async function bodies bail IR lowering and
+run on the evaluator inside their fibers, and `sxl build` rejects async
+functions with a loud diagnostic instead of silently wrong native code.
+
+| Function                       | Description                                      |
+|--------------------------------|--------------------------------------------------|
+| `asyncio.run(coro)`            | Run the event loop until the coroutine finishes; returns its result |
+| `asyncio.sleep(t)`             | Awaitable that suspends the caller for `t` seconds; `sleep(0)` yields |
+| `asyncio.gather(*coros)`       | Awaitable completing when all children finish; results in argument order; first child error propagates |
+| `asyncio.spawn(coro)` / `asyncio.Task(coro)` | Fire-and-forget: schedule a task now, get the coroutine back |
+
+`await` is only valid inside `async def` bodies. An awaited coroutine
+error re-raises at the await site and is catchable with `try/except`.
+Coroutines that are created but never awaited produce a warning and fail
+their awaiter with `coroutine was never awaited`; a genuine await cycle
+fails the loop with `event loop stalled`. `async for` / `async with` are
+not part of this release.

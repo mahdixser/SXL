@@ -1771,8 +1771,17 @@ int sxl_c_emit_program(const AstBlock *program, const char *file,
     if (program) {
         for (size_t i = 0; i < program->count; i++) {
             AstNode *s = program->items[i];
-            if (s && s->kind == AST_FUNC)
+            if (s && s->kind == AST_FUNC) {
+                /* v1.28.0: async functions cannot run as plain C - they
+                 * need the coroutine runtime. Fail the build loudly. */
+                if (s->u.func.is_async) {
+                    emit_errorf(&e, s->loc,
+                        "native mode: async def '%s' not supported yet "
+                        "(run with the interpreter instead)", s->u.func.name);
+                    continue;
+                }
                 emit_func_body(&e, s);
+            }
         }
     }
 

@@ -1940,6 +1940,11 @@ static V emit_expr(Builder *b, AstNode *e) {
              * `return move a` all take the exact evaluator shapes. */
             return emit_expr(b, e->u.move_expr.expr);
         }
+        case AST_AWAIT:
+            /* v1.28.0: coroutines run on the evaluator (fiber-suspended
+             * tree-walk); the VM/JIT keep full native speed for sync code */
+            BAIL(b, "await is not IR-lowerable (async functions run on the evaluator)");
+            return (V){ RK_OBJ, 0 };
         default: {
             char buf[80];
             snprintf(buf, sizeof(buf), "unsupported expression kind %d (line %d)", e->kind, e->loc.line);

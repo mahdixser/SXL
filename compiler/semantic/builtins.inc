@@ -1054,12 +1054,10 @@ static SxlValue time_sleep(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int
     (void)env; (void)kw; (void)nkw; (void)ok;
     if (n < 1) return make_none();
     double s = args[0].kind == VAL_FLOAT ? args[0].u.f : (double)args[0].u.i;
-#ifdef _WIN32
-    Sleep((DWORD)(s * 1000));
-#else
-    struct timespec ts = { (time_t)s, (long)((s - (time_t)s) * 1e9) };
-    nanosleep(&ts, NULL);
-#endif
+    /* v1.28.0: release the GIL while sleeping so worker threads progress */
+    sxl_gil_release();
+    sxl_conc_sleep(s > 0 ? s : 0);
+    sxl_gil_acquire();
     return make_none();
 }
 
@@ -1067,6 +1065,66 @@ static SxlScope *make_time_module(void) {
     SxlScope *m = scope_new(NULL);
     reg_builtin(m, "now", time_now);
     reg_builtin(m, "sleep", time_sleep);
+    return m;
+}
+
+/* ---------- threading module (v1.28.0) ----------
+ *
+ * Real OS threads under a GIL: the interpreter (evaluator, VM, JIT) holds
+ * one process-wide lock while running SXL code and releases it at blocking
+ * points (sleep, join, lock acquire, subprocess wait, network reads), so
+ * I/O-bound threads overlap while CPU-bound code stays serialized and
+ * memory-safe - the same model as CPython. */
+
+static SxlValue bi_thread_spawn(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)kw; (void)nkw;
+    return sxl_conc_thread_spawn(env, args, n, g_err.loc, ok);
+}
+
+static SxlValue bi_thread_lock(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)args; (void)n; (void)kw; (void)nkw;
+    SxlValue v = sxl_conc_make_lock(g_err.loc);
+    if (v.kind == VAL_NONE) *ok = false;   /* make_lock reports the error */
+    return v;
+}
+
+static SxlValue bi_thread_active_count(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)args; (void)n; (void)kw; (void)nkw; (void)ok;
+    return make_int((sxl_i64)sxl_conc_thread_count());
+}
+
+static SxlValue bi_thread_yield_now(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)args; (void)n; (void)kw; (void)nkw; (void)ok;
+    /* cooperative hand-off: release the GIL briefly so a waiting worker
+     * can take it before we acquire it again */
+    sxl_gil_release();
+    sxl_conc_sleep(0);
+    sxl_gil_acquire();
+    return make_none();
+}
+
+static SxlScope *make_threading_module(void) {
+    SxlScope *m = scope_new(NULL);
+    reg_builtin(m, "spawn", bi_thread_spawn);            /* spawn(fn, *args) -> thread */
+    reg_builtin(m, "start_new_thread", bi_thread_spawn); /* python alias */
+    reg_builtin(m, "Lock", bi_thread_lock);
+    reg_builtin(m, "active_count", bi_thread_active_count);
+    reg_builtin(m, "yield_now", bi_thread_yield_now);
+    return m;
+}
+
+/* ---------- asyncio module (v1.28.0) ----------
+ *
+ * Stackful coroutines: async def calls create coroutine objects, await
+ * suspends the current fiber, asyncio.run() drives the event loop. */
+
+static SxlScope *make_asyncio_module(void) {
+    SxlScope *m = scope_new(NULL);
+    reg_builtin(m, "run", bi_asyncio_run);        /* run(coro) -> result */
+    reg_builtin(m, "sleep", bi_asyncio_sleep);    /* sleep(t) -> awaitable */
+    reg_builtin(m, "gather", bi_asyncio_gather);  /* gather(*coros) -> awaitable */
+    reg_builtin(m, "spawn", bi_asyncio_spawn);    /* spawn(coro) -> task */
+    reg_builtin(m, "Task", bi_asyncio_spawn);
     return m;
 }
 
@@ -1280,8 +1338,13 @@ static SxlValue network_get(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, in
     addr.sin_family = AF_INET;
     addr.sin_port = htons(80);
     memcpy(&addr.sin_addr, he->h_addr_list[0], (size_t)he->h_length);
+    /* v1.28.0: the whole HTTP round-trip is one blocking region - release
+     * the GIL so worker threads progress while this thread waits on the
+     * socket */
+    sxl_gil_release();
     if (connect(sock, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
         sxl_sock_close(sock);
+        sxl_gil_acquire();
         SxlValue out = make_dict(); dict_set(out, make_string_c("status"), make_int(0)); return out;
     }
     char req[1024];
@@ -1294,6 +1357,7 @@ static SxlValue network_get(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, in
         len += r;
         if (len + 1 >= cap) { cap *= 2; buf = realloc(buf, cap); }
     }
+    sxl_gil_acquire();
     buf[len] = 0;
     sxl_sock_close(sock);
     /* parse status and body */
@@ -1641,7 +1705,10 @@ static SxlValue subprocess_run(SxlEnv *env, SxlValue *args, int n, SxlValue *kw,
         if (len + 1 >= cap) { cap *= 2; buf = realloc(buf, cap); }
     }
     buf[len] = 0;
+    /* v1.28.0: pclose blocks on the child process - release the GIL */
+    sxl_gil_release();
     int status = pclose(p);
+    sxl_gil_acquire();
     SxlValue d = make_dict();
     dict_set(d, make_string_c("exit"), make_int((sxl_i64)status));
     dict_set(d, make_string_c("output"), make_string(buf, len));
@@ -2047,6 +2114,9 @@ static const char *value_type_name(SxlValue v) {
             ? v.u.obj->cls->u.obj->class_node->u.class_def.name : "instance";
         case VAL_RANGE: return "range";
         case VAL_MODULE: return "module";
+        case VAL_THREAD: return "thread";
+        case VAL_LOCK: return "lock";
+        case VAL_CORO: return "coroutine";
         default: return "unknown";
     }
 }
@@ -2991,6 +3061,8 @@ static SxlValue import_module(const char *name, SxlEnv *env, bool *ok) {
     else if (strcmp(name, "re") == 0)         m = make_re_module();
     else if (strcmp(name, "regex") == 0)      m = make_re_module();
     else if (strcmp(name, "statistics") == 0) m = make_statistics_module();
+    else if (strcmp(name, "threading") == 0)  m = make_threading_module();
+    else if (strcmp(name, "asyncio") == 0)    m = make_asyncio_module();
     else {
         set_error(g_err.loc, "No module named '%s'", name);
         *ok = false;

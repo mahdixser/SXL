@@ -136,6 +136,35 @@ Classes support single inheritance, instance attributes via `self`, and
 method dispatch. The `__init__` method is called automatically on
 construction with the arguments passed to the class.
 
+### `async def` and `await` (v1.28)
+
+```python
+import asyncio
+
+async def worker(name, n):
+    await asyncio.sleep(0.05)
+    return name * n
+
+async def main():
+    one = await worker("ab", 3)
+    both = await asyncio.gather(worker("x", 5), worker("y", 2))
+    return [one, both]
+
+print(asyncio.run(main()))
+```
+
+Calling an `async def` function produces a coroutine object without
+running it. `await` runs the coroutine to its next suspension point and
+hands control to the event loop; `asyncio.run(coro)` drives the loop
+until the top coroutine finishes and returns its result. Awaiting raises
+are catchable with `try/except` at the await site. Under the hood each
+coroutine is a real fiber, so nested calls, closures and deep recursion
+all work; `await` outside an async function is a compile-time syntax
+error and async bodies are never natively compiled (sync code keeps the
+full VM/JIT speed). OS-level parallelism is available through the
+`threading` module (see STDLIB.md); `asyncio.spawn` schedules
+fire-and-forget tasks on the loop itself.
+
 ### `import`
 
 ```python

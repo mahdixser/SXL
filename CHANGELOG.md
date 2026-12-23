@@ -4,6 +4,66 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.28.0] - 2026-12-23
+
+### Concurrency: real async/await on fibers + a threading module (the language's biggest open gap, closed)
+
+- **`async def` / `await` are real now.** `async def` parsed since v1.0 but
+  bodies ran synchronously and bare `await` was a Syntax Error; now calling
+  an async function creates a coroutine object and `await` suspends the
+  caller on a stackful fiber until the child completes. `asyncio.run(coro)`
+  drives an event loop (FIFO ready queue + deadline wheel), `asyncio.sleep`
+  starts its timer at the await (Python semantics; `sleep(0)` is a yield),
+  `asyncio.gather` completes when all children finish and returns results
+  in argument order, and `asyncio.spawn`/`Task` schedules fire-and-forget
+  tasks. Fibers: ucontext on POSIX, Win32 fibers on Windows - 1 MB stacks,
+  created lazily on first schedule, destroyed as soon as the body finishes.
+- **`threading` with real OS threads under a GIL.** `spawn(fn, *args)`
+  (alias `start_new_thread`) runs the function on a pthread/Win32 thread;
+  the interpreter holds one process-wide recursive lock while running SXL
+  code and releases it at blocking points (`time.sleep`, `join`, `lock
+  .acquire`, subprocess `pclose`, the network GET round-trip, event-loop
+  idle), so I/O-bound threads overlap while CPU-bound code stays
+  serialized and memory-safe - the CPython model. Lock objects
+  (`acquire/release/locked`, non-blocking `acquire(False)`), `join(timeout)`,
+  `result()` (re-raises a thread error at the join site), `is_alive`,
+  `active_count`, `yield_now`. Threads still running at program end are
+  joined before the globals scope dies (non-daemon semantics).
+- **Semantics details that are pinned by tests** (tests/test_v128_async.sx,
+  9 assertions; tests/test_v128_threading.sx, 8 assertions; both in the
+  matrix with a backend-agreement block for the async file): gather
+  results in argument order even when completion order differs; awaited
+  errors re-raise at the await site and are catchable with try/except;
+  awaiting a finished coroutine returns its stored result; awaiting a
+  never-awaited coroutine fails it with "coroutine was never awaited";
+  an await cycle fails the loop with "event loop stalled" instead of
+  hanging; two 50 ms sleeps on two threads overlap (wall-clock assertion).
+- **Compilation boundaries stay honest.** Async functions bail IR lowering
+  (the check already existed in sxl_ir_build_func_caps; AST_AWAIT now bails
+  with a clear message) so the VM/JIT never see them - sync code keeps its
+  full native speed. `sxl build` with an async function fails loudly
+  ("not IR-lowerable"), and the legacy native-mode C emitter now rejects
+  async defs explicitly instead of emitting them as plain functions. AOT
+  binaries DO run threads: the sxlrt template carries the concurrency
+  runtime, and an AOT-compiled 4-thread locked counter produced 400.
+- **`--arena` is force-disabled for runs that use threads or coroutines**
+  (a fiber can suspend inside a scratch-arena scope, which one process-wide
+  arena cannot represent) with a stderr notice.
+- **Refcounting/lifetime design for the new value kinds** (VAL_THREAD,
+  VAL_LOCK, VAL_CORO): the loop registry owns one reference per
+  participating coroutine so a queued/suspended coro cannot be freed out
+  from under the scheduler; thread records are reaped either by the handle
+  value's release or by the exit-time join, whichever comes last (an
+  `obj_alive` flag prevents the double free); zombie fibers are destroyed
+  by the scheduler right after the body finishes.
+- **Windows/Linux parity**: both platforms compile from the same sources -
+  the platform layer (sxl_conc_rt.c) is ucontext/pthread vs Win32
+  fibers/CRITICAL_SECTION/CreateThread, nothing else differs; the matrix
+  runs 56 PASS / 0 FAIL with the two new files included.
+- Recorded follow-up: `async for` / `async with`, thread-safe network
+  timeouts, and per-task timeouts are the natural next concurrency steps;
+  the error-location parity debt from v1.24.0 is unchanged.
+
 ## [1.27.0] - 2026-12-23
 
 ### Windows port: sxl.exe + a registered installer (PATH, App Paths, Uninstall, .sx association)

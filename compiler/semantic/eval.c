@@ -38,6 +38,7 @@ static SxlScope *g_rt_globals = NULL;
 #include <sys/types.h>
 #include <unistd.h>
 #include "../ir/ir.h"   /* v1.14.0: IrFunc n_caps for closure calls */
+#include "sxl_conc_rt.h"   /* v1.28.0: fibers, threads, GIL, monotonic clock */
 
 /* Phase 5c: when set (via --arena), the runtime activates a process-wide
  * scratch arena and reports its statistics alongside the IR stats. The
@@ -107,6 +108,103 @@ typedef struct {
 } EvalError;
 
 static EvalError g_err;
+
+/* ---- v1.28.0 concurrency machinery (implemented at end of file) ---- */
+#define SXL_CORO_STACK_BYTES (1024u * 1024u)   /* per-coroutine fiber stack */
+
+/* coroutine statuses */
+#define CORO_READY   0   /* created, not scheduled yet */
+#define CORO_RUNNING 1   /* on the CPU inside its fiber right now */
+#define CORO_SLEEPING 2  /* native sleep, parked until its deadline */
+#define CORO_WAITING 3   /* suspended awaiting a child / native awaitable */
+#define CORO_DONE    4
+#define CORO_FAILED  5
+
+/* native coroutine flavors */
+#define CORO_USER   0    /* async def call */
+#define CORO_SLEEP  1    /* asyncio.sleep(t) awaitable */
+#define CORO_GATHER 2    /* asyncio.gather(...) awaitable */
+
+typedef struct SxlCoro SxlCoro;
+typedef struct SxlThreadRec SxlThreadRec;
+typedef struct SxlLockRec SxlLockRec;
+
+struct SxlCoro {
+    int status;
+    int native;                 /* CORO_USER / CORO_SLEEP / CORO_GATHER */
+    /* bookkeeping */
+    int in_registry;            /* registry holds a retained value for us */
+    int queued;                 /* currently in the ready queue */
+    int abandoned_warned;
+    /* user coro call state (all retained until the coro dies) */
+    SxlValue fn;
+    SxlValue bound_self;        /* VAL_NONE when not a bound method call */
+    SxlValue *args; int n_args;
+    char **kwnames; SxlValue *kwvals; int n_kw;
+    SxlScope *globals;
+    /* results */
+    SxlValue result;            /* owned when DONE */
+    char *error_msg; SxlLoc error_loc;   /* when FAILED */
+    int error_consumed;
+    /* fiber */
+    sxl_fiber *fiber;           /* allocated on first schedule */
+    int fiber_zombie;           /* body finished; fiber may be destroyed */
+    /* sleep flavor: wake_at doubles as the requested duration until the
+     * await converts it into an absolute deadline */
+    double wake_at;
+    /* gather flavor: children as retained values so the scheduler can
+     * activate (queue) them when the gather is awaited */
+    SxlValue *children; int n_children;
+    /* the coro this one is suspended on (backlink, not a reference) */
+    SxlCoro *await_target;
+    /* coros suspended until this one completes */
+    SxlCoro **waiters; int n_waiters, waiters_cap;
+    /* resume payload for a WAITING coro (set by the notifier) */
+    SxlValue resume_val;
+    char *resume_err; SxlLoc resume_loc;
+};
+
+struct SxlThreadRec {
+    sxl_sthread *os;            /* OS thread handle (NULL until started) */
+    sxl_smutex *mu;
+    sxl_scond  *cv;
+    int done;
+    int exited;                 /* trampoline published everything and will
+                                 * not touch the record again */
+    int failed;
+    int detached;               /* handle value dropped while running: the
+                                 * record is reaped by wait_all at exit */
+    int obj_alive;              /* a SxlValue still owns this record */
+    SxlValue fn;                /* retained until the body ran */
+    SxlValue *args; int n_args;
+    SxlScope *globals;
+    SxlValue result;            /* owned when done && !failed */
+    char *error_msg; SxlLoc error_loc;   /* owned when failed */
+};
+
+struct SxlLockRec {
+    sxl_smutex *mu;
+};
+
+static SxlValue sxl_conc_coro_from_call(SxlValue fn, SxlValue bound_self, bool has_self,
+                                        SxlValue *argvals, int n_args,
+                                        AstNode **kwargs, int n_kwargs,
+                                        SxlEnv *env, SxlScope *globals, SxlLoc loc, bool *ok);
+static SxlValue sxl_conc_await_value(SxlValue x, SxlLoc loc, bool *ok);
+static SxlValue sxl_conc_asyncio_run(SxlEnv *env, SxlValue *args, int n, SxlLoc loc, bool *ok);
+static SxlValue sxl_conc_thread_spawn(SxlEnv *env, SxlValue *args, int n, SxlLoc loc, bool *ok);
+static SxlValue sxl_conc_make_lock(SxlLoc loc);
+static SxlValue sxl_conc_core_method(SxlValue obj, const char *m, SxlValue *args,
+                                     int n_args, SxlLoc loc, bool *ok);
+void sxl_conc_threads_wait_all(void);
+/* asyncio + threading builtins (defined after builtins.inc include) */
+static SxlValue bi_asyncio_run(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok);
+static SxlValue bi_asyncio_sleep(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok);
+static SxlValue bi_asyncio_gather(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok);
+static SxlValue bi_asyncio_spawn(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok);
+static int sxl_conc_thread_count(void);
+/* also declared in eval.h: void sxl_conc_release_object(void *conc, int kind); */
+static SxlCoro *g_cur_coro;   /* coro currently running (defined below) */
 
 #ifdef _WIN32
 /* memmem is a glibc extension; provide a portable equivalent. */
@@ -583,6 +681,7 @@ static void obj_free_contents(SxlObject *o) {
     if (o->attrs) env_free(o->attrs);
     if (o->module_env) env_free(o->module_env);
     if (o->cls) { value_release(*o->cls); free(o->cls); }
+    if (o->conc) sxl_conc_release_object(o->conc, o->conc_kind);
     free(o);
 }
 
@@ -605,7 +704,8 @@ static SxlValue value_retain(SxlValue v) {
         v.kind == VAL_DICT || v.kind == VAL_SET || v.kind == VAL_FUNC ||
         v.kind == VAL_BUILTIN || v.kind == VAL_BOUND || v.kind == VAL_CLASS ||
         v.kind == VAL_INSTANCE || v.kind == VAL_RANGE || v.kind == VAL_MODULE ||
-        v.kind == VAL_ITER) {
+        v.kind == VAL_ITER ||
+        v.kind == VAL_THREAD || v.kind == VAL_LOCK || v.kind == VAL_CORO) {
         obj_retain(v.u.obj);
     }
     return v;
@@ -616,7 +716,8 @@ static void value_release(SxlValue v) {
         v.kind == VAL_DICT || v.kind == VAL_SET || v.kind == VAL_FUNC ||
         v.kind == VAL_BUILTIN || v.kind == VAL_BOUND || v.kind == VAL_CLASS ||
         v.kind == VAL_INSTANCE || v.kind == VAL_RANGE || v.kind == VAL_MODULE ||
-        v.kind == VAL_ITER) {
+        v.kind == VAL_ITER ||
+        v.kind == VAL_THREAD || v.kind == VAL_LOCK || v.kind == VAL_CORO) {
         obj_release(v.u.obj);
     }
 }
@@ -991,6 +1092,20 @@ void sxl_value_str(SxlValue v, char **out, size_t *out_len, size_t *out_cap, boo
         }
         case VAL_ITER: {
             str_append_c(out, out_len, out_cap, "<iterator>");
+            return;
+        }
+        case VAL_THREAD: {
+            char buf[64];
+            int n = snprintf(buf, sizeof(buf), "<thread>");
+            str_append(out, out_len, out_cap, buf, (size_t)n);
+            return;
+        }
+        case VAL_LOCK: {
+            str_append_c(out, out_len, out_cap, "<lock>");
+            return;
+        }
+        case VAL_CORO: {
+            str_append_c(out, out_len, out_cap, "<coroutine>");
             return;
         }
     }
@@ -1559,6 +1674,22 @@ static SxlValue eval_node(AstNode *n, SxlEnv *env, bool *ok) {
         case AST_CALL: {
             return eval_call(n->u.call.callee, n->u.call.args, (int)n->u.call.arg_count,
                              n->u.call.kwargs, (int)n->u.call.kw_count, env, n->loc, ok);
+        }
+
+        case AST_AWAIT: {
+            /* v1.28.0: await a coroutine - only meaningful inside an async
+             * function body running under asyncio.run() (the body only
+             * runs inside a coro fiber, so g_cur_coro is the guard) */
+            if (!g_cur_coro) {
+                set_error(n->loc, "await is only valid inside async functions");
+                *ok = false;
+                return make_none();
+            }
+            SxlValue x = eval_node(n->u.await_expr.expr, env, ok);
+            if (!*ok) return make_none();
+            SxlValue r = sxl_conc_await_value(x, n->loc, ok);
+            value_release(x);
+            return r;
         }
 
         case AST_INDEX: {
@@ -2685,6 +2816,25 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
                 free(buf); value_release(obj);
                 return out;
             }
+            /* v1.28.0: threading objects - evaluate args to values and
+             * route to the shared concurrency method impl */
+            if (obj.kind == VAL_THREAD || obj.kind == VAL_LOCK) {
+                SxlValue *vargs = NULL;
+                if (n_args > 0) vargs = malloc(sizeof(SxlValue) * (size_t)n_args);
+                for (int i = 0; i < n_args; i++) {
+                    vargs[i] = eval_node(args[i], env, ok);
+                    if (!*ok) {
+                        for (int j = 0; j < i; j++) value_release(vargs[j]);
+                        free(vargs);
+                        value_release(obj);
+                        return make_none();
+                    }
+                }
+                SxlValue r = sxl_conc_core_method(obj, m, vargs, n_args, loc, ok);
+                if (vargs) { for (int i = 0; i < n_args; i++) value_release(vargs[i]); free(vargs); }
+                value_release(obj);
+                return r;
+            }
             set_error(loc, "Value has no method '%s'", m);
             *ok = false; value_release(obj);
             return make_none();
@@ -2759,6 +2909,18 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
             return vr;
         }
         AstNode *fnode = fn.u.obj->func_node;
+        /* v1.28.0: calling an async def produces a coroutine object - the
+         * body runs only when awaited under asyncio.run() */
+        if (fnode && fnode->u.func.is_async) {
+            SxlValue coro = sxl_conc_coro_from_call(fn, bound_self, has_self,
+                                                    argvals, n_args,
+                                                    kwargs, n_kwargs,
+                                                    env, env->globals, loc, ok);
+            if (argvals) { for (int i = 0; i < n_args; i++) value_release(argvals[i]); free(argvals); }
+            if (has_self) value_release(bound_self);
+            value_release(fn);
+            return coro;
+        }
         SxlEnv *callenv = env_new(env->globals);
         callenv->locals = scope_new(fn.u.obj->closure ? fn.u.obj->closure->locals : NULL);
         /* bind parameters. When called as a bound method, the first
@@ -3279,6 +3441,11 @@ int sxl_eval_program(AstBlock *program, const char *file, SxlEvalResult *err) {
         err->loc = g_err.loc;
         exit_code = SXL_EXIT_RUNTIME;
     }
+
+    /* v1.28.0: join any threads still running before the globals scope is
+     * freed - thread bodies reference it (like Python's non-daemon
+     * threads at interpreter exit). */
+    sxl_conc_threads_wait_all();
 
     env_free(env);
     /* globals freed by env_free because env->locals == globals */
@@ -4413,6 +4580,10 @@ SxlValue sxl_rt_core_method(SxlValue obj, const char *m, SxlValue *args, int n_a
             return make_bool(result);
         }
     }
+    /* v1.28.0: threading objects */
+    if (obj.kind == VAL_THREAD || obj.kind == VAL_LOCK) {
+        return sxl_conc_core_method(obj, m, args, n_args, loc, ok);
+    }
     sxl_rt_error(loc, "unsupported method '%s'", m);
     *ok = false;
     return make_none();
@@ -4436,6 +4607,13 @@ SxlValue sxl_rt_call_value(SxlScope *globals, SxlValue fn,
         return r;
     }
     if (fn.kind == VAL_FUNC) {
+        /* v1.28.0: async def callee -> coroutine object (shared VM fallback
+         * path; async functions never lower to IR so they always land here
+         * when called dynamically) */
+        if (fn.u.obj->func_node && fn.u.obj->func_node->u.func.is_async) {
+            return sxl_conc_coro_from_call(fn, make_none(), false, args, n_args,
+                                           NULL, 0, NULL, globals, loc, ok);
+        }
         /* v1.14.0: closure with hidden capture params - MAKE_FUNC objects
          * carry func_node == NULL, so this must run before any func_node
          * dereference. Cells come from the object's closure scope. */
@@ -4589,4 +4767,914 @@ bool sxl_error_take(SxlLoc *loc, char **msg) {
     g_err.set = false;
     g_err.msg = NULL;
     return true;
+}
+
+/* ================= v1.28.0: concurrency machinery =================
+ *
+ * Everything below runs only on the evaluator path: async functions bail
+ * IR lowering, so the VM and JIT never see them (sync code keeps its full
+ * native speed). Threads share the process globals under a GIL that the
+ * interpreter holds while running and releases at blocking points, so
+ * the evaluator/VM/JIT stay single-threaded-safe (same model as CPython).
+ *
+ * The arena is force-disabled when threads or coroutines exist: a fiber
+ * can suspend inside a scratch-arena scope, which a single process-wide
+ * arena cannot represent. */
+
+static void sxl_conc_disable_arena(void) {
+    if (sxl_arena_enabled) {
+        sxl_arena_enabled = 0;
+        fprintf(stderr, "[sxl] note: --arena disabled for this run "
+                        "(incompatible with threading/asyncio)\n");
+    }
+}
+
+/* ---- coro record helpers ---- */
+
+static SxlCoro *coro_rec_new(int native) {
+    SxlCoro *c = calloc(1, sizeof(SxlCoro));
+    if (!c) return NULL;
+    c->status = CORO_READY;
+    c->native = native;
+    c->bound_self.kind = VAL_NONE;
+    c->result.kind = VAL_NONE;
+    c->resume_val.kind = VAL_NONE;
+    return c;
+}
+
+static void coro_waiters_push(SxlCoro *c, SxlCoro *w) {
+    if (c->n_waiters == c->waiters_cap) {
+        c->waiters_cap = c->waiters_cap ? c->waiters_cap * 2 : 4;
+        c->waiters = realloc(c->waiters, sizeof(SxlCoro *) * c->waiters_cap);
+    }
+    c->waiters[c->n_waiters++] = w;
+}
+
+/* free the coro record's contents (not the fiber - see release_object) */
+static void coro_rec_free(SxlCoro *c) {
+    value_release(c->fn);
+    value_release(c->bound_self);
+    for (int i = 0; i < c->n_args; i++) value_release(c->args[i]);
+    free(c->args);
+    for (int i = 0; i < c->n_kw; i++) { free(c->kwnames[i]); value_release(c->kwvals[i]); }
+    free(c->kwnames); free(c->kwvals);
+    if (c->globals) scope_release(c->globals);
+    value_release(c->result);
+    value_release(c->resume_val);
+    free(c->error_msg);
+    free(c->resume_err);
+    if (c->children) {
+        for (int i = 0; i < c->n_children; i++) value_release(c->children[i]);
+        free(c->children);
+    }
+    free(c->waiters);
+    free(c);
+}
+
+static SxlValue make_coro_value(SxlCoro *c) {
+    SxlValue v = {0};
+    v.kind = VAL_CORO;
+    SxlObject *o = obj_new(VAL_CORO);
+    o->conc = c;
+    o->conc_kind = SXL_CONC_CORO;
+    v.u.obj = o;
+    return v;
+}
+
+/* ---- scheduler state ---- */
+
+static int g_loop_active = 0;
+static sxl_fiber *g_sched = NULL;
+static SxlCoro *g_cur_coro = NULL;
+static SxlCoro **g_ready = NULL; static int g_ready_n = 0, g_ready_cap = 0;
+static SxlValue *g_registry = NULL; static int g_reg_n = 0, g_reg_cap = 0;
+
+static void sched_queue_push(SxlCoro *c) {
+    if (g_ready_n == g_ready_cap) {
+        g_ready_cap = g_ready_cap ? g_ready_cap * 2 : 16;
+        g_ready = realloc(g_ready, sizeof(SxlCoro *) * g_ready_cap);
+    }
+    g_ready[g_ready_n++] = c;
+    c->queued = 1;
+}
+
+static SxlCoro *sched_queue_pop(void) {
+    if (g_ready_n == 0) return NULL;
+    SxlCoro *c = g_ready[0];
+    memmove(g_ready, g_ready + 1, sizeof(SxlCoro *) * (size_t)(g_ready_n - 1));
+    g_ready_n--;
+    c->queued = 0;
+    return c;
+}
+
+/* The registry owns one reference to every coro value that participates
+ * in the active loop, so a queued/running/suspended coro cannot be freed
+ * while the scheduler can still reach it. */
+static void sched_register_value(SxlValue v) {
+    if (v.kind != VAL_CORO || !v.u.obj->conc) return;
+    SxlCoro *c = v.u.obj->conc;
+    if (c->in_registry) return;
+    if (g_reg_n == g_reg_cap) {
+        g_reg_cap = g_reg_cap ? g_reg_cap * 2 : 16;
+        g_registry = realloc(g_registry, sizeof(SxlValue) * (size_t)g_reg_cap);
+    }
+    g_registry[g_reg_n++] = value_retain(v);
+    c->in_registry = 1;
+}
+
+/* wrap a coro into a value and register it with the active loop */
+static SxlValue coro_register_value(SxlCoro *c) {
+    SxlValue v = make_coro_value(c);
+    if (g_loop_active) sched_register_value(v);
+    return v;
+}
+
+/* ---- notify waiters when a coro reaches a terminal state ---- */
+
+static void coro_finalize(SxlCoro *c);   /* fwd (gather completion) */
+
+static void coro_notify_waiters(SxlCoro *c) {
+    for (int i = 0; i < c->n_waiters; i++) {
+        SxlCoro *w = c->waiters[i];
+        if (w->native == CORO_GATHER) {
+            coro_finalize(w);   /* may complete now that a child finished */
+            continue;
+        }
+        /* user coro: hand over the result / error as the resume payload */
+        free(w->resume_err); w->resume_err = NULL;
+        value_release(w->resume_val); w->resume_val = make_none();
+        if (c->status == CORO_DONE) {
+            w->resume_val = value_retain(c->result);
+        } else {
+            w->resume_err = c->error_msg ? strdup(c->error_msg) : strdup("error");
+            w->resume_loc = c->error_loc;
+            c->error_consumed = 1;   /* delivered to the waiter */
+        }
+        w->status = CORO_READY;
+        sched_queue_push(w);
+    }
+    c->n_waiters = 0;
+}
+
+/* gather completion: fires when all children reached a terminal state */
+static void coro_finalize(SxlCoro *g) {
+    if (g->native != CORO_GATHER) return;
+    if (g->status != CORO_READY && g->status != CORO_WAITING) return;
+    for (int i = 0; i < g->n_children; i++) {
+        SxlCoro *ch = g->children[i].u.obj->conc;
+        if (ch->status != CORO_DONE && ch->status != CORO_FAILED) return;   /* still running */
+    }
+    /* all children terminal: build the results list (argument order);
+     * their individual errors/results are consumed through this gather */
+    for (int i = 0; i < g->n_children; i++) {
+        SxlCoro *ch = g->children[i].u.obj->conc;
+        ch->error_consumed = 1;
+    }
+    SxlValue list = make_list();
+    for (int i = 0; i < g->n_children; i++) {
+        SxlCoro *ch = g->children[i].u.obj->conc;
+        if (ch->status == CORO_FAILED) {
+            value_release(list);
+            g->status = CORO_FAILED;
+            g->error_consumed = 1;   /* consumed by the awaiting parent */
+            g->error_msg = ch->error_msg ? strdup(ch->error_msg) : strdup("error");
+            g->error_loc = ch->error_loc;
+            coro_notify_waiters(g);
+            return;
+        }
+        list_push(list, ch->result);
+    }
+    g->status = CORO_DONE;
+    value_release(g->result);
+    g->result = list;
+    coro_notify_waiters(g);
+}
+
+/* ---- coroutine fiber body ---- */
+
+/* Run the async function body with pre-evaluated arguments (the values
+ * path of eval_call's VAL_FUNC branch: self, positional, kwargs, defaults). */
+static SxlValue coro_run_body(SxlCoro *c, bool *ok) {
+    *ok = true;
+    AstNode *fnode = c->fn.u.obj->func_node;
+    SxlEnv *callenv = env_new(c->globals);
+    callenv->locals = scope_new(c->fn.u.obj->closure ? c->fn.u.obj->closure->locals : NULL);
+    size_t param_start = 0;
+    if (c->bound_self.kind != VAL_NONE) {
+        if (fnode->u.func.param_count > 0) {
+            scope_set(callenv->locals, fnode->u.func.params[0], c->bound_self);
+            param_start = 1;
+        }
+    }
+    for (size_t i = param_start; i < fnode->u.func.param_count && *ok; i++) {
+        const char *pname = fnode->u.func.params[i];
+        int idx = (int)i - (int)param_start;
+        if (idx >= 0 && idx < c->n_args) {
+            scope_set(callenv->locals, pname, c->args[idx]);
+        } else if (fnode->u.func.defaults[i]) {
+            bool defok;
+            SxlValue dv = eval_node(fnode->u.func.defaults[i],
+                                    c->fn.u.obj->closure ? c->fn.u.obj->closure : callenv, &defok);
+            if (!defok) *ok = false;
+            scope_set(callenv->locals, pname, dv);
+            value_release(dv);
+        } else {
+            bool found_kw = false;
+            for (int k = 0; k < c->n_kw; k++) {
+                if (strcmp(c->kwnames[k], pname) == 0) {
+                    scope_set(callenv->locals, pname, c->kwvals[k]);
+                    found_kw = true;
+                    break;
+                }
+            }
+            if (!found_kw) {
+                set_error(c->error_loc, "Missing argument '%s' to async function", pname);
+                *ok = false;
+            }
+        }
+    }
+    SxlValue result = make_none();
+    if (*ok) {
+        sxl_rt_arena_enter();
+        Flow fl = eval_block(fnode->u.func.body, callenv, ok);
+        sxl_rt_arena_leave();
+        if (fl.kind == FLOW_RETURN) {
+            value_release(result);
+            result = fl.value;
+            value_retain(result);
+        }
+    }
+    env_free(callenv);
+    return result;
+}
+
+static void coro_entry(void *arg) {
+    SxlCoro *c = arg;
+    g_cur_coro = c;
+    c->status = CORO_RUNNING;
+    bool ok = true;
+    if (c->native == CORO_USER) {
+        SxlValue r = coro_run_body(c, &ok);
+        if (ok) {
+            c->status = CORO_DONE;
+            value_release(c->result);
+            c->result = r;
+        } else {
+            value_release(r);
+            c->status = CORO_FAILED;
+            if (!sxl_error_take(&c->error_loc, &c->error_msg))
+                c->error_msg = strdup("async function failed");
+        }
+    }
+    g_cur_coro = NULL;
+    c->fiber_zombie = 1;
+    /* publish the result/error to anyone suspended on this coro */
+    coro_notify_waiters(c);
+    if (g_sched) sxl_fiber_switch(g_sched);
+    /* not reached */
+}
+
+/* run every READY coroutine until the queue drains */
+static void sched_run_ready(void) {
+    while (g_ready_n > 0) {
+        SxlCoro *c = sched_queue_pop();
+        if (c->status != CORO_READY && c->status != CORO_WAITING) continue;
+        if (c->native != CORO_USER) continue;   /* native awaitables never run bodies */
+        if (c->status == CORO_READY && !c->fiber) {
+            c->fiber = sxl_fiber_new(SXL_CORO_STACK_BYTES, coro_entry, c);
+            if (!c->fiber) {
+                c->status = CORO_FAILED;
+                c->error_msg = strdup("cannot allocate coroutine stack");
+                coro_notify_waiters(c);
+                continue;
+            }
+        }
+        /* g_cur_coro is a process-wide global but fibers run one at a
+         * time: (re)bind it to the coro we are about to (re)enter, so a
+         * resumed fiber sees ITSELF (coro_entry only runs on first start) */
+        g_cur_coro = c;
+        sxl_fiber_switch(c->fiber);
+        if (c->fiber_zombie) {
+            sxl_fiber_destroy(c->fiber);
+            c->fiber = NULL;
+        }
+        g_cur_coro = NULL;   /* scheduler context: no coroutine is running */
+    }
+}
+
+/* ---- await machinery ---- */
+
+/* Evaluate an awaited value inside a coroutine fiber. May switch away to
+ * the scheduler and back. */
+static SxlValue sxl_conc_await_value(SxlValue x, SxlLoc loc, bool *ok) {
+    *ok = true;
+    if (x.kind != VAL_CORO || !x.u.obj->conc) {
+        set_error(loc, "await expects a coroutine (async def call, asyncio.sleep or asyncio.gather)");
+        *ok = false;
+        return make_none();
+    }
+    SxlCoro *self = g_cur_coro;
+    SxlCoro *child = x.u.obj->conc;
+    if (child == self) {
+        set_error(loc, "cannot await a coroutine inside itself");
+        *ok = false;
+        return make_none();
+    }
+    if (child->status == CORO_DONE) return value_retain(child->result);
+    if (child->status == CORO_FAILED) {
+        child->error_consumed = 1;
+        set_error(loc, "%s", child->error_msg ? child->error_msg : "coroutine failed");
+        *ok = false;
+        return make_none();
+    }
+    if (!g_loop_active || !g_sched) {
+        set_error(loc, "await outside asyncio.run");
+        *ok = false;
+        return make_none();
+    }
+
+    /* activate the child */
+    sched_register_value(x);
+    if (child->native == CORO_SLEEP && child->status == CORO_READY) {
+        double dur = child->wake_at;   /* stored duration until the await */
+        child->wake_at = sxl_conc_now() + dur;
+        child->status = dur > 0 ? CORO_SLEEPING : CORO_DONE;
+        if (child->status == CORO_DONE) child->result = make_none();
+    }
+    if (child->native == CORO_GATHER && child->status == CORO_READY) {
+        /* the gather parks itself on every non-terminal child: each child
+         * completion re-enters coro_finalize(child->waiter gather) */
+        child->status = CORO_WAITING;
+        for (int i = 0; i < child->n_children; i++) {
+            SxlCoro *ch = child->children[i].u.obj->conc;
+            sched_register_value(child->children[i]);
+            if (ch->status == CORO_READY && !ch->queued) sched_queue_push(ch);
+            if (ch->status != CORO_DONE && ch->status != CORO_FAILED)
+                coro_waiters_push(ch, child);
+        }
+    }
+    /* only USER coros have fibers and get queued; native awaitables
+     * (sleep deadline / gather completion) are driven by the scheduler */
+    if (child->native == CORO_USER && child->status == CORO_READY && !child->queued)
+        sched_queue_push(child);
+
+    /* sleep(0): plain yield - suspend once so the loop can run the other
+     * coros, then resume with none */
+    if (child->native == CORO_SLEEP && child->status == CORO_DONE) {
+        self->status = CORO_READY;
+        sched_queue_push(self);
+        sxl_fiber_switch(g_sched);
+        return make_none();
+    }
+
+    coro_waiters_push(child, self);
+    self->status = CORO_WAITING;
+    self->await_target = child;
+    self->error_loc = loc;
+    sxl_fiber_switch(g_sched);   /* suspend; resumed when the child completes */
+    /* resumed */
+    self->await_target = NULL;
+    if (self->resume_err) {
+        set_error(loc, "%s", self->resume_err);
+        free(self->resume_err); self->resume_err = NULL;
+        *ok = false;
+        value_release(self->resume_val); self->resume_val = make_none();
+        return make_none();
+    }
+    SxlValue r = self->resume_val;
+    self->resume_val = make_none();
+    return r;
+}
+
+/* ---- coroutine creation from a call site ---- */
+
+static SxlValue sxl_conc_coro_from_call(SxlValue fn, SxlValue bound_self, bool has_self,
+                                        SxlValue *argvals, int n_args,
+                                        AstNode **kwargs, int n_kwargs,
+                                        SxlEnv *env, SxlScope *globals, SxlLoc loc, bool *ok) {
+    *ok = true;
+    SxlCoro *c = coro_rec_new(CORO_USER);
+    if (!c) { set_error(loc, "out of memory"); *ok = false; return make_none(); }
+    c->fn = value_retain(fn);
+    if (has_self) c->bound_self = value_retain(bound_self);
+    c->error_loc = loc;
+    c->n_args = n_args;
+    if (n_args > 0) {
+        c->args = malloc(sizeof(SxlValue) * (size_t)n_args);
+        for (int i = 0; i < n_args; i++) c->args[i] = value_retain(argvals[i]);
+    }
+    c->n_kw = n_kwargs;
+    if (n_kwargs > 0) {
+        c->kwnames = malloc(sizeof(char *) * (size_t)n_kwargs);
+        c->kwvals = malloc(sizeof(SxlValue) * (size_t)n_kwargs);
+        for (int i = 0; i < n_kwargs; i++) {
+            c->kwnames[i] = strdup(kwargs[i]->u.kwarg.key);
+            SxlValue kv = eval_node(kwargs[i]->u.kwarg.value, env, ok);
+            if (!*ok) { value_release(kv); kv = make_none(); }
+            c->kwvals[i] = value_retain(kv);
+            value_release(kv);
+        }
+    }
+    c->globals = globals;
+    scope_retain(c->globals);
+    if (!g_loop_active) {
+        /* Called outside asyncio.run: plain Python semantics - calling an
+         * async function produces a coroutine object that does nothing
+         * until awaited. Awaiting it outside a loop is an error, reported
+         * from the await site. */
+        return make_coro_value(c);
+    }
+    return coro_register_value(c);
+}
+
+/* ---- asyncio module builtins ---- */
+
+static SxlValue bi_asyncio_run(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)kw; (void)nkw;
+    SxlLoc loc = g_err.loc;
+    if (n != 1 || args[0].kind != VAL_CORO) {
+        set_error(loc, "asyncio.run() expects one coroutine (call an async function)");
+        *ok = false;
+        return make_none();
+    }
+    return sxl_conc_asyncio_run(env, args, n, loc, ok);
+}
+
+static SxlValue sxl_conc_asyncio_run(SxlEnv *env, SxlValue *args, int n, SxlLoc loc, bool *ok) {
+    (void)env; (void)n;
+    *ok = true;
+    if (g_loop_active) {
+        set_error(loc, "asyncio.run() cannot be nested");
+        *ok = false;
+        return make_none();
+    }
+    if (!sxl_fiber_root()) {
+        set_error(loc, "asyncio.run() failed to initialize fibers");
+        *ok = false;
+        return make_none();
+    }
+    sxl_conc_disable_arena();
+    SxlCoro *main = args[0].u.obj->conc;
+
+    g_loop_active = 1;
+    g_sched = sxl_fiber_root();
+    sched_register_value(args[0]);
+    sched_queue_push(main);
+
+    for (;;) {
+        sched_run_ready();
+        double now = sxl_conc_now();
+        double earliest = -1.0;
+        int sleeping = 0, busy = 0;
+        for (int i = 0; i < g_reg_n; i++) {
+            SxlCoro *c = g_registry[i].u.obj->conc;
+            if (c->status == CORO_SLEEPING) {
+                sleeping = 1;
+                if (earliest < 0 || c->wake_at < earliest) earliest = c->wake_at;
+            } else if (c->status == CORO_RUNNING || c->status == CORO_WAITING ||
+                       (c->status == CORO_READY && c->queued)) {
+                busy = 1;
+            }
+        }
+        if (!sleeping && !busy) break;
+        if (sleeping) {
+            double wait = earliest > now ? earliest - now : 0.005;
+            sxl_gil_release();
+            sxl_conc_sleep(wait);
+            sxl_gil_acquire();
+            now = sxl_conc_now();
+            for (int i = 0; i < g_reg_n; i++) {
+                SxlCoro *c = g_registry[i].u.obj->conc;
+                if (c->status == CORO_SLEEPING && c->wake_at <= now) {
+                    c->status = CORO_DONE;
+                    value_release(c->result);
+                    c->result = make_none();
+                    coro_notify_waiters(c);
+                }
+            }
+        } else {
+            /* Busy but nothing runnable and nothing sleeping: some coros
+             * wait on coros that will never run (created but never awaited)
+             * or on an await cycle. Fail the stalled ones deterministically. */
+            int progress = 0;
+            for (int i = 0; i < g_reg_n; i++) {
+                SxlCoro *c = g_registry[i].u.obj->conc;
+                if (c->status != CORO_WAITING || c->native != CORO_USER) continue;
+                SxlCoro *t = c->await_target;
+                if (t && t->status == CORO_READY && !t->queued) {
+                    /* created but never awaited: fail it, which resumes
+                     * its waiter with the error (fail-fast at the await) */
+                    if (!t->abandoned_warned) {
+                        fprintf(stderr, "[sxl] warning: coroutine was never awaited\n");
+                        t->abandoned_warned = 1;
+                    }
+                    t->status = CORO_FAILED;
+                    t->error_consumed = 1;
+                    t->error_msg = strdup("coroutine was never awaited");
+                    t->error_loc = c->error_loc;
+                    coro_notify_waiters(t);
+                    progress = 1;
+                }
+            }
+            if (!progress) {
+                /* genuine await cycle: fail every remaining waiter */
+                for (int i = 0; i < g_reg_n; i++) {
+                    SxlCoro *c = g_registry[i].u.obj->conc;
+                    if (c->status == CORO_WAITING && c->native == CORO_USER) {
+                        c->status = CORO_FAILED;
+                        c->error_consumed = 1;
+                        c->error_msg = strdup("event loop stalled: await cycle detected");
+                        c->error_loc = c->error_loc.line ? c->error_loc : loc;
+                        coro_notify_waiters(c);
+                    }
+                }
+            }
+        }
+    }
+
+    /* unhandled task failures: coros that failed and were never awaited */
+    for (int i = 0; i < g_reg_n; i++) {
+        SxlCoro *c = g_registry[i].u.obj->conc;
+        if (c->status == CORO_FAILED && !c->error_consumed && c->native == CORO_USER) {
+            set_error(loc, "unhandled task error: %s",
+                      c->error_msg ? c->error_msg : "coroutine failed");
+            *ok = false;
+            break;
+        }
+    }
+
+    SxlValue result = make_none();
+    if (*ok) {
+        if (main->status == CORO_DONE) {
+            value_release(result);
+            result = value_retain(main->result);
+        } else if (main->status == CORO_FAILED) {
+            main->error_consumed = 1;
+            set_error(loc, "%s", main->error_msg ? main->error_msg : "coroutine failed");
+            *ok = false;
+        }
+    }
+
+    /* tear the loop down: registry references released, zombie fibers freed */
+    for (int i = 0; i < g_reg_n; i++) {
+        SxlCoro *c = g_registry[i].u.obj->conc;
+        if (c->fiber && c->fiber_zombie) { sxl_fiber_destroy(c->fiber); c->fiber = NULL; }
+        c->in_registry = 0;
+        value_release(g_registry[i]);
+    }
+    g_reg_n = 0;
+    g_ready_n = 0;
+    g_loop_active = 0;
+    g_sched = NULL;
+    return result;
+}
+
+static SxlValue bi_asyncio_sleep(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    SxlLoc loc = g_err.loc;
+    if (n < 1 || (args[0].kind != VAL_INT && args[0].kind != VAL_FLOAT)) {
+        set_error(loc, "asyncio.sleep() expects a number of seconds");
+        *ok = false;
+        return make_none();
+    }
+    double s = args[0].kind == VAL_FLOAT ? args[0].u.f : (double)args[0].u.i;
+    if (s < 0) s = 0;
+    SxlCoro *c = coro_rec_new(CORO_SLEEP);
+    if (!c) { set_error(loc, "out of memory"); *ok = false; return make_none(); }
+    c->wake_at = s;   /* duration for now; the await makes it a deadline */
+    return coro_register_value(c);
+}
+
+static SxlValue bi_asyncio_gather(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    SxlLoc loc = g_err.loc;
+    for (int i = 0; i < n; i++) {
+        if (args[i].kind != VAL_CORO) {
+            set_error(loc, "asyncio.gather() expects coroutines");
+            *ok = false;
+            return make_none();
+        }
+    }
+    SxlCoro *g = coro_rec_new(CORO_GATHER);
+    if (!g) { set_error(loc, "out of memory"); *ok = false; return make_none(); }
+    g->n_children = n;
+    if (n > 0) {
+        g->children = malloc(sizeof(SxlValue) * (size_t)n);
+        for (int i = 0; i < n; i++) g->children[i] = value_retain(args[i]);
+    }
+    return coro_register_value(g);
+}
+
+/* fire-and-forget: schedule a coroutine now */
+static SxlValue bi_asyncio_spawn(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    SxlLoc loc = g_err.loc;
+    if (n != 1 || args[0].kind != VAL_CORO) {
+        set_error(loc, "asyncio.spawn() expects one coroutine");
+        *ok = false;
+        return make_none();
+    }
+    if (!g_loop_active) {
+        set_error(loc, "asyncio.spawn() is only valid inside asyncio.run()");
+        *ok = false;
+        return make_none();
+    }
+    SxlCoro *c = args[0].u.obj->conc;
+    sched_register_value(args[0]);
+    if (c->status == CORO_READY && !c->queued && !c->fiber) {
+        sched_queue_push(c);
+    }
+    return value_retain(args[0]);
+}
+
+/* ---- OS threads (threading module) ---- */
+
+static SxlThreadRec **g_threads = NULL;
+static int g_threads_n = 0, g_threads_cap = 0;
+
+static int sxl_conc_thread_count(void) {
+    int live = 0;
+    for (int i = 0; i < g_threads_n; i++) {
+        if (!g_threads[i]) continue;
+        sxl_smutex_lock(g_threads[i]->mu);
+        live += !g_threads[i]->done;
+        sxl_smutex_unlock(g_threads[i]->mu);
+    }
+    return live;
+}
+
+static void threads_registry_add(SxlThreadRec *t) {
+    if (g_threads_n == g_threads_cap) {
+        g_threads_cap = g_threads_cap ? g_threads_cap * 2 : 8;
+        g_threads = realloc(g_threads, sizeof(SxlThreadRec *) * (size_t)g_threads_cap);
+    }
+    g_threads[g_threads_n++] = t;
+}
+
+static void thread_rec_free(SxlThreadRec *t) {
+    value_release(t->fn);
+    for (int i = 0; i < t->n_args; i++) value_release(t->args[i]);
+    free(t->args);
+    if (t->globals) scope_release(t->globals);
+    value_release(t->result);
+    free(t->error_msg);
+    if (t->mu) sxl_smutex_free(t->mu);
+    if (t->cv) sxl_scond_free(t->cv);
+    if (t->os) free(t->os);
+    free(t);
+}
+
+static void thread_trampoline(void *arg) {
+    SxlThreadRec *t = arg;
+    sxl_gil_acquire();
+    bool ok = true;
+    SxlValue r = sxl_rt_call_value(t->globals, t->fn, t->args, t->n_args, t->error_loc, &ok);
+    if (ok) {
+        t->result = r;
+    } else {
+        value_release(r);
+        t->failed = 1;
+        if (!sxl_error_take(&t->error_loc, &t->error_msg))
+            t->error_msg = strdup("thread failed");
+    }
+    /* drop the spawn-time references */
+    value_release(t->fn); t->fn.kind = VAL_NONE;
+    for (int i = 0; i < t->n_args; i++) value_release(t->args[i]);
+    free(t->args); t->args = NULL; t->n_args = 0;
+    /* exit protocol: everything the main thread may read is published
+     * under mu; after this block the trampoline never touches t again */
+    sxl_smutex_lock(t->mu);
+    t->done = 1;
+    t->exited = 1;
+    sxl_scond_broadcast(t->cv);
+    sxl_smutex_unlock(t->mu);
+    sxl_gil_release();
+}
+
+static SxlValue sxl_conc_thread_spawn(SxlEnv *env, SxlValue *args, int n, SxlLoc loc, bool *ok) {
+    *ok = true;
+    if (n < 1 || args[0].kind != VAL_FUNC) {
+        set_error(loc, "threading.spawn() expects a function to run");
+        *ok = false;
+        return make_none();
+    }
+    sxl_conc_disable_arena();
+    /* turn the GIL on and hold it (once): this thread keeps running
+     * interpreter code, workers acquire it whenever we release at a
+     * blocking point */
+    sxl_gil_activate();
+    sxl_gil_hold();
+
+    SxlThreadRec *t = calloc(1, sizeof(SxlThreadRec));
+    if (!t) { set_error(loc, "out of memory"); *ok = false; return make_none(); }
+    t->obj_alive = 1;
+    t->mu = sxl_smutex_new();
+    t->cv = sxl_scond_new();
+    t->fn.kind = VAL_NONE;
+    t->result.kind = VAL_NONE;
+    t->error_loc = loc;
+    if (!t->mu || !t->cv) { thread_rec_free(t); set_error(loc, "out of memory"); *ok = false; return make_none(); }
+    t->fn = value_retain(args[0]);
+    t->n_args = n - 1;
+    if (t->n_args > 0) {
+        t->args = malloc(sizeof(SxlValue) * (size_t)t->n_args);
+        for (int i = 0; i < t->n_args; i++) t->args[i] = value_retain(args[i + 1]);
+    }
+    t->globals = env->globals;
+    scope_retain(t->globals);
+    threads_registry_add(t);
+    t->os = sxl_sthread_spawn(thread_trampoline, t);
+    if (!t->os) {
+        /* roll the registry entry back by neutralizing it */
+        g_threads_n--;
+        thread_rec_free(t);
+        set_error(loc, "threading.spawn(): cannot start OS thread");
+        *ok = false;
+        return make_none();
+    }
+    SxlValue v = {0};
+    v.kind = VAL_THREAD;
+    SxlObject *o = obj_new(VAL_THREAD);
+    o->conc = t;
+    o->conc_kind = SXL_CONC_THREAD;
+    v.u.obj = o;
+    return v;
+}
+
+/* join with an optional timeout (seconds; wait forever when has_timeout=0).
+ * Returns 1 when the thread finished. Releases the GIL while waiting. */
+static int thread_join_impl(SxlThreadRec *t, double timeout, int has_timeout) {
+    double deadline = has_timeout ? sxl_conc_now() + timeout : 0.0;
+    if (!has_timeout && sxl_sthread_is_current(t->os)) return 0;  /* self-join guard */
+    for (;;) {
+        sxl_smutex_lock(t->mu);
+        if (t->done) { sxl_smutex_unlock(t->mu); return 1; }
+        sxl_smutex_unlock(t->mu);
+        if (has_timeout && sxl_conc_now() >= deadline) return 0;
+        sxl_gil_release();
+        sxl_conc_sleep(0.004);
+        sxl_gil_acquire();
+    }
+}
+
+/* join every live thread before the globals scope dies (program exit) */
+void sxl_conc_threads_wait_all(void) {
+    for (int i = 0; i < g_threads_n; i++) {
+        SxlThreadRec *t = g_threads[i];
+        if (!t) continue;
+        sxl_smutex_lock(t->mu);
+        int done = t->done;
+        int mine = !t->obj_alive;   /* value owner gone: we must reap */
+        sxl_smutex_unlock(t->mu);
+        if (!done) thread_join_impl(t, 0, 0);
+        if (mine) {
+            thread_rec_free(t);
+            g_threads[i] = NULL;
+        }
+        /* obj_alive records stay alive: their value's release (during
+         * env_free, right after this) frees them */
+    }
+    g_threads_n = 0;
+    /* this thread may still hold the GIL (join/sleep re-acquire on the
+     * way out) - drop it before switching the GIL off, no worker exists */
+    sxl_gil_release();
+    sxl_gil_deactivate();
+}
+
+/* ---- SxlObject.conc cleanup (called from obj_free_contents) ---- */
+
+void sxl_conc_release_object(void *conc, int kind) {
+    if (!conc) return;
+    if (kind == SXL_CONC_LOCK) {
+        SxlLockRec *l = conc;
+        sxl_smutex_free(l->mu);
+        free(l);
+        return;
+    }
+    if (kind == SXL_CONC_CORO) {
+        SxlCoro *c = conc;
+        if (c->fiber && c->fiber_zombie) {
+            sxl_fiber_destroy(c->fiber);
+            c->fiber = NULL;
+        }
+        coro_rec_free(c);
+        return;
+    }
+    if (kind == SXL_CONC_THREAD) {
+        SxlThreadRec *t = conc;
+        sxl_smutex_lock(t->mu);
+        int exited = t->exited;
+        t->obj_alive = 0;
+        if (!exited) t->detached = 1;   /* trampoline publishes state under
+                                           mu; wait_all reaps it at exit */
+        sxl_smutex_unlock(t->mu);
+        if (exited) thread_rec_free(t);   /* else wait_all reaps it */
+        return;
+    }
+}
+
+/* ---- threading.Lock ---- */
+
+static SxlValue sxl_conc_make_lock(SxlLoc loc) {
+    SxlLockRec *l = calloc(1, sizeof(SxlLockRec));
+    if (!l) { set_error(loc, "out of memory"); return make_none(); }
+    l->mu = sxl_smutex_new();
+    if (!l->mu) { free(l); set_error(loc, "out of memory"); return make_none(); }
+    SxlValue v = {0};
+    v.kind = VAL_LOCK;
+    SxlObject *o = obj_new(VAL_LOCK);
+    o->conc = l;
+    o->conc_kind = SXL_CONC_LOCK;
+    v.u.obj = o;
+    return v;
+}
+
+/* Shared method dispatch for VAL_THREAD / VAL_LOCK values (called from
+ * both the evaluator's inline method dispatch and sxl_rt_core_method). */
+static SxlValue sxl_conc_core_method(SxlValue obj, const char *m, SxlValue *args,
+                                     int n_args, SxlLoc loc, bool *ok) {
+    *ok = true;
+    if (obj.kind == VAL_THREAD) {
+        SxlThreadRec *t = obj.u.obj->conc;
+        if (strcmp(m, "join") == 0) {
+            if (sxl_sthread_is_current(t->os)) {
+                set_error(loc, "thread.join(): a thread cannot join itself");
+                *ok = false;
+                return make_none();
+            }
+            if (n_args == 0) {
+                thread_join_impl(t, 0, 0);
+                return make_none();
+            }
+            if (n_args == 1 && (args[0].kind == VAL_INT || args[0].kind == VAL_FLOAT)) {
+                double timeout = args[0].kind == VAL_FLOAT ? args[0].u.f : (double)args[0].u.i;
+                int finished = thread_join_impl(t, timeout, 1);
+                return make_bool(finished ? true : false);
+            }
+            set_error(loc, "thread.join() expects an optional timeout in seconds");
+            *ok = false;
+            return make_none();
+        }
+        if (strcmp(m, "result") == 0) {
+            if (!thread_join_impl(t, 0, 0)) {
+                set_error(loc, "thread.result(): thread did not finish");
+                *ok = false;
+                return make_none();
+            }
+            if (t->failed) {
+                set_error(loc, "thread failed: %s", t->error_msg ? t->error_msg : "error");
+                *ok = false;
+                return make_none();
+            }
+            return value_retain(t->result);
+        }
+        if (strcmp(m, "is_alive") == 0) {
+            sxl_smutex_lock(t->mu);
+            int alive = !t->done;
+            sxl_smutex_unlock(t->mu);
+            return make_bool(alive ? true : false);
+        }
+    }
+    if (obj.kind == VAL_LOCK) {
+        SxlLockRec *l = obj.u.obj->conc;
+        if (strcmp(m, "acquire") == 0) {
+            if (n_args == 0) {
+                sxl_gil_release();
+                sxl_smutex_lock(l->mu);
+                sxl_gil_acquire();
+                return make_bool(true);
+            }
+            if (n_args == 1 && (args[0].kind == VAL_INT || args[0].kind == VAL_BOOL ||
+                                args[0].kind == VAL_FLOAT)) {
+                int blocking = args[0].kind == VAL_BOOL ? args[0].u.b : (args[0].kind == VAL_FLOAT ? args[0].u.f != 0.0 : args[0].u.i != 0);
+                if (blocking) {
+                    sxl_gil_release();
+                    sxl_smutex_lock(l->mu);
+                    sxl_gil_acquire();
+                    return make_bool(true);
+                }
+                sxl_gil_release();
+                int got = sxl_smutex_trylock(l->mu);
+                sxl_gil_acquire();
+                return make_bool(got ? true : false);
+            }
+            set_error(loc, "lock.acquire() expects an optional blocking flag");
+            *ok = false;
+            return make_none();
+        }
+        if (strcmp(m, "release") == 0) {
+            sxl_smutex_unlock(l->mu);
+            return make_none();
+        }
+        if (strcmp(m, "locked") == 0) {
+            sxl_gil_release();
+            int got = sxl_smutex_trylock(l->mu);
+            if (got) sxl_smutex_unlock(l->mu);
+            sxl_gil_acquire();
+            return make_bool(!got);
+        }
+    }
+    set_error(loc, "unsupported method '%s'", m);
+    *ok = false;
+    return make_none();
 }

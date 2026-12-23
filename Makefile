@@ -5,7 +5,7 @@
 # only third-party API used at runtime is the platform socket API for the
 # `network` module, which is part of libc on Linux and ws2_32 on Windows.
 
-VERSION := 1.27.0
+VERSION := 1.28.0
 
 CC      ?= gcc
 CFLAGS  ?= -std=c17 -D_GNU_SOURCE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-but-set-variable -Wno-unused-result -Wno-unused-function -Icompiler -Icompiler/lexer -Icompiler/ast -Icompiler/parser -Icompiler/semantic -Icompiler/codegen -Icompiler/ir -Icompiler/jit -Icompiler/core -Itools/sxl
@@ -22,7 +22,7 @@ ifeq ($(OS),Windows_NT)
 else ifeq ($(UNAME_S),Linux)
     BIN := sxl
     BINRT := sxlrt
-    LDLIBS += -lrt
+    LDLIBS += -lrt -lpthread
 else ifneq (,$(findstring MINGW,$(UNAME_S)))
     BIN := sxl.exe
     LDLIBS += -lws2_32
@@ -45,6 +45,7 @@ SRC = \
     compiler/semantic/type.c \
     compiler/semantic/typecheck.c \
     compiler/semantic/borrow.c \
+    compiler/semantic/sxl_conc_rt.c \
     compiler/codegen/c_emit.c \
     compiler/core/aot_boot.c \
     compiler/semantic/eval.c \
@@ -89,6 +90,7 @@ sxl.exe: $(SRC)
 # helpers, arena and boot loader; NO compiler, NO generated code.
 SXLRT_SRC = \
     compiler/semantic/eval.c \
+    compiler/semantic/sxl_conc_rt.c \
     compiler/ir/vm.c \
     compiler/jit/jit.c \
     compiler/ir/ir_build.c \
@@ -185,7 +187,8 @@ test: $(BIN) $(BINRT)
 	# v1.13.0: disassembly-level encoding tests (C7/0 imm32 form, frame
 	# SIB+disp32 loads, mov_rr elimination) - exact byte assertions
 	$(CC) $(CFLAGS) -w -o /tmp/sxl_enc_test tests/encoding_test.c \
-	    compiler/semantic/eval.c compiler/ir/vm.c compiler/ir/ir_build.c \
+	    compiler/semantic/eval.c compiler/semantic/sxl_conc_rt.c \
+	    compiler/ir/vm.c compiler/ir/ir_build.c \
 	    compiler/ir/opt.c compiler/semantic/type.c compiler/core/sxl_arena.c $(LDLIBS)
 	/tmp/sxl_enc_test | tail -1
 	# payload structure check: trailer magic, image magic, reloc sanity
@@ -246,6 +249,21 @@ test: $(BIN) $(BINRT)
 	  /tmp/sxl_v126.bin >/dev/null 2>&1 && \
 	  { echo "[FAIL] empty-list read accepted (AOT)"; exit 1; }; \
 	echo "[PASS] test_v125_over/test_v125_empty raise on VM x4/JIT/AOT"
+	# v1.28.0: real concurrency - threads under a GIL and fiber-based
+	# async/await with an event loop. The threading file runs on the plain
+	# harness only (wall-clock assertions); the async file is deterministic
+	# and must agree across evaluator/VM x3/JIT (async bodies bail IR and
+	# run on the evaluator; sync scaffolding keeps the native paths).
+	./$(BIN) test tests/test_v128_threading.sx
+	./$(BIN) test tests/test_v128_async.sx
+	@for m in run "--no-vm" "--opt=0" "--opt=2" "--jit"; do \
+	  ./$(BIN) run tests/test_v128_async.sx $$m > /tmp/sxl_v128_ref.out || \
+	    { echo "[FAIL] async under mode '$$m'"; exit 1; }; \
+	  ./$(BIN) run tests/test_v128_async.sx > /tmp/sxl_v128_base.out; \
+	  diff -q /tmp/sxl_v128_ref.out /tmp/sxl_v128_base.out >/dev/null || \
+	    { echo "[FAIL] async output diverges (mode '$$m')"; exit 1; }; \
+	done; \
+	echo "[PASS] backend agreement (evaluator/VM x3/JIT) on tests/test_v128_async.sx"
 
 clean:
 	rm -f $(BIN) $(OBJ)

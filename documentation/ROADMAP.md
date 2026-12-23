@@ -7,6 +7,17 @@ cases. Each subsequent release will move SXL closer to its long-term goal of
 native execution performance while preserving the simple developer
 experience.
 
+## v1.28.0 - Concurrency (complete)
+
+- Real `async def` / `await` on stackful fibers with an event loop
+  (`asyncio.run`/`sleep`/`gather`/`spawn`) - the keywords reserved since
+  v1.0 finally work end to end.
+- A `threading` module with real OS threads under a GIL (locks, joins,
+  results, error propagation), I/O blocking points release the lock so
+  threads genuinely overlap.
+- `sxl build` rejects async functions loudly and runs threads natively in
+  standalone AOT binaries.
+
 The versioning policy is `MAJOR.MINOR.PATCH`:
 
 - **MAJOR** for very large changes (a new execution engine, breaking syntax

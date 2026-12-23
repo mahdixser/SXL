@@ -1,0 +1,88 @@
+# v1.28.0 - threading module: real OS threads under a GIL
+import threading
+
+results = []
+passed = 0
+failed = 0
+
+def expect(name, actual, expected):
+    global passed, failed
+    if actual == expected:
+        passed = passed + 1
+    else:
+        failed = failed + 1
+        print("FAIL " + name + ": got " + str(actual) + " want " + str(expected))
+
+def expect_true(name, cond):
+    global passed, failed
+    if cond:
+        passed = passed + 1
+    else:
+        failed = failed + 1
+        print("FAIL " + name)
+
+# ---- 1. threads run and return values ----
+def add(a, b):
+    return a + b
+
+t1 = threading.spawn(add, 2, 3)
+t2 = threading.spawn(lambda: 40 + 2)
+expect("spawn result 1", t1.result(), 5)
+expect("spawn result 2", t2.result(), 42)
+
+# ---- 2. shared counter protected by a Lock ----
+counter = [0]
+lock = threading.Lock()
+
+def bump(n):
+    for i in range(n):
+        lock.acquire()
+        counter[0] = counter[0] + 1
+        lock.release()
+
+workers = []
+for i in range(4):
+    workers.append(threading.spawn(bump, 250))
+for w in workers:
+    w.join()
+expect("locked counter", counter[0], 1000)
+
+# ---- 3. is_alive transitions ----
+def quick():
+    return 1
+
+t3 = threading.spawn(quick)
+t3.join()
+expect_true("is_alive false after join", t3.is_alive() == False)
+
+# ---- 4. many threads, all joined ----
+hs = []
+for i in range(16):
+    hs.append(threading.spawn(add, i, 1))
+sum_results = 0
+for h in hs:
+    sum_results = sum_results + h.result()
+expect("16 threads sum", sum_results, 136)
+
+# ---- 5. time.sleep releases the GIL: two sleepers overlap ----
+import time
+def sleeper(ms, tag):
+    time.sleep(ms)
+    return tag
+
+a = threading.spawn(sleeper, 0.05, "a")
+b = threading.spawn(sleeper, 0.05, "b")
+start = time.now()
+a.join()
+b.join()
+elapsed = time.now() - start
+# two 50ms sleeps in parallel must take much less than 100ms serial
+expect_true("sleeps overlap under GIL", elapsed < 0.09)
+expect("sleep a", a.result(), "a")
+expect("sleep b", b.result(), "b")
+
+print("THREADING TESTS: " + str(passed) + " passed, " + str(failed) + " failed")
+if failed > 0:
+    print("TEST SUITE FAILED")
+else:
+    print("ALL TESTS PASSED")

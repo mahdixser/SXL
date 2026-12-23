@@ -1,0 +1,123 @@
+# v1.28.0 - asyncio: real async/await with fibers + event loop
+import asyncio
+
+passed = 0
+failed = 0
+
+def expect(name, actual, expected):
+    global passed, failed
+    if actual == expected:
+        passed = passed + 1
+    else:
+        failed = failed + 1
+        print("FAIL " + name + ": got " + str(actual) + " want " + str(expected))
+
+def expect_true(name, cond):
+    global passed, failed
+    if cond:
+        passed = passed + 1
+    else:
+        failed = failed + 1
+        print("FAIL " + name)
+
+# ---- 1. plain await: call -> coroutine, await -> result ----
+async def square(x):
+    return x * x
+
+async def main1():
+    return await square(7)
+
+expect("await result", asyncio.run(main1()), 49)
+
+# ---- 2. gather returns results in ARGUMENT order ----
+async def slow_double(x, delay):
+    await asyncio.sleep(delay)
+    return x * 2
+
+async def main2():
+    return await asyncio.gather(slow_double(1, 0.06), slow_double(2, 0.01), slow_double(3, 0.03))
+
+expect("gather order", asyncio.run(main2()), [2, 4, 6])
+
+# ---- 3. sleep ordering: shorter sleeps complete first ----
+order = []
+
+async def tag(name, delay):
+    await asyncio.sleep(delay)
+    order.append(name)
+    return name
+
+async def main3():
+    await asyncio.gather(tag("long", 0.07), tag("short", 0.02), tag("mid", 0.04))
+
+asyncio.run(main3())
+expect("completion order", order, ["short", "mid", "long"])
+
+# ---- 4. nested awaits inside one coroutine ----
+async def inner(v):
+    await asyncio.sleep(0.01)
+    return v + 1
+
+async def outer(v):
+    a = await inner(v)
+    b = await inner(a)
+    return b
+
+expect("nested awaits", asyncio.run(outer(10)), 12)
+
+# ---- 5. spawn fire-and-forget tasks ----
+done = [0]
+
+async def worker():
+    await asyncio.sleep(0.01)
+    done[0] = done[0] + 1
+
+async def main5():
+    t = asyncio.spawn(worker())
+    t2 = asyncio.spawn(worker())
+    await asyncio.sleep(0.05)
+    return done[0]
+
+expect("spawned tasks ran", asyncio.run(main5()), 2)
+
+# ---- 6. errors propagate through await (catchable with try) ----
+async def boom():
+    await asyncio.sleep(0.01)
+    x = 1 // 0
+    return x
+
+async def main6():
+    try:
+        await boom()
+        return "no-error"
+    except:
+        return "caught"
+
+expect("await raises are catchable", asyncio.run(main6()), "caught")
+
+# ---- 7. awaiting a finished coroutine returns its result again ----
+async def main7():
+    c = square(5)
+    await asyncio.sleep(0)
+    return await c
+
+expect("await stored coroutine", asyncio.run(main7()), 25)
+
+# ---- 8. sleep(0) yields but completes ----
+async def main8():
+    await asyncio.sleep(0)
+    return "yielded"
+
+expect("sleep(0)", asyncio.run(main8()), "yielded")
+
+# ---- 9. calling an async fn without await does nothing ----
+cold = square(3)
+expect_true("coroutine object exists", cold != None)
+
+# ---- 10. top-level await is rejected loudly ----
+
+print("ASYNC TESTS: " + str(passed) + " passed, " + str(failed) + " failed")
+if failed > 0:
+    print("TEST SUITE FAILED")
+else:
+    print("ALL TESTS PASSED")

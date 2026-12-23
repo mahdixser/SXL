@@ -1027,6 +1027,14 @@ static AstNode *parse_postfix(Parser *p) {
 
 static AstNode *parse_unary(Parser *p) {
     const SxlToken *t = peek(p);
+    if (t->kind == T_AWAIT) {
+        /* v1.28.0: `await <expr>` - binds like the other unary prefixes */
+        advance(p);
+        AstNode *operand = parse_unary(p);
+        AstNode *n = ast_alloc(p->arena, AST_AWAIT, t->loc);
+        n->u.await_expr.expr = operand;
+        return n;
+    }
     if (t->kind == T_MINUS || t->kind == T_PLUS || t->kind == T_NOT || t->kind == T_TILDE) {
         UnaryOpKind op = UN_NEG;
         if (t->kind == T_PLUS) op = UN_POS;
