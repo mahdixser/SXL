@@ -230,3 +230,70 @@ AstNode *ast_move(AstArena *a, AstNode *expr, SxlLoc loc) {
     n->u.move_expr.expr = expr;
     return n;
 }
+AstNode *ast_match(AstArena *a, AstNode *subject, SxlLoc loc) {
+    AstNode *n = ast_alloc(a, AST_MATCH, loc);
+    n->u.match_stmt.subject = subject;
+    n->u.match_stmt.alts = NULL;
+    n->u.match_stmt.alt_counts = NULL;
+    n->u.match_stmt.guards = NULL;
+    n->u.match_stmt.bodies = NULL;
+    n->u.match_stmt.case_count = 0;
+    n->u.match_stmt.case_cap = 0;
+    return n;
+}
+void ast_match_case_add(AstArena *a, AstNode *m, AstNode **alts, size_t alt_count,
+                        AstNode *guard, AstBlock *body) {
+    if (m->u.match_stmt.case_count >= m->u.match_stmt.case_cap) {
+        m->u.match_stmt.case_cap = m->u.match_stmt.case_cap ? m->u.match_stmt.case_cap * 2 : 4;
+        m->u.match_stmt.alts = realloc(m->u.match_stmt.alts,
+            m->u.match_stmt.case_cap * sizeof(AstNode **));
+        m->u.match_stmt.alt_counts = realloc(m->u.match_stmt.alt_counts,
+            m->u.match_stmt.case_cap * sizeof(size_t));
+        m->u.match_stmt.guards = realloc(m->u.match_stmt.guards,
+            m->u.match_stmt.case_cap * sizeof(AstNode *));
+        m->u.match_stmt.bodies = realloc(m->u.match_stmt.bodies,
+            m->u.match_stmt.case_cap * sizeof(AstBlock *));
+    }
+    size_t i = m->u.match_stmt.case_count++;
+    m->u.match_stmt.alts[i] = alts;
+    m->u.match_stmt.alt_counts[i] = alt_count;
+    m->u.match_stmt.guards[i] = guard;
+    m->u.match_stmt.bodies[i] = body;
+}
+AstNode *ast_enum(AstArena *a, const char *name, size_t n, SxlLoc loc) {
+    AstNode *node = ast_alloc(a, AST_ENUM, loc);
+    node->u.enum_def.name = ast_strdup(a, name, n);
+    node->u.enum_def.name_len = n;
+    node->u.enum_def.ctors = NULL;
+    node->u.enum_def.ctor_count = 0;
+    node->u.enum_def.ctor_cap = 0;
+    return node;
+}
+void ast_enum_ctor_add(AstArena *a, AstNode *e, const char *tag, size_t tag_len) {
+    if (e->u.enum_def.ctor_count >= e->u.enum_def.ctor_cap) {
+        e->u.enum_def.ctor_cap = e->u.enum_def.ctor_cap ? e->u.enum_def.ctor_cap * 2 : 4;
+        e->u.enum_def.ctors = realloc(e->u.enum_def.ctors,
+            e->u.enum_def.ctor_cap * sizeof(*e->u.enum_def.ctors));
+    }
+    size_t i = e->u.enum_def.ctor_count++;
+    memset(&e->u.enum_def.ctors[i], 0, sizeof(e->u.enum_def.ctors[i]));
+    e->u.enum_def.ctors[i].tag = ast_strdup(a, tag, tag_len);
+    e->u.enum_def.ctors[i].tag_len = tag_len;
+}
+void ast_enum_field_add(AstArena *a, AstNode *e, size_t idx, const char *f, size_t flen) {
+    size_t *cnt = &e->u.enum_def.ctors[idx].field_count;
+    size_t *cap = &e->u.enum_def.ctors[idx].field_cap;
+    if (*cnt >= *cap) {
+        *cap = *cap ? *cap * 2 : 4;
+        e->u.enum_def.ctors[idx].fields = realloc(e->u.enum_def.ctors[idx].fields,
+            *cap * sizeof(char *));
+    }
+    e->u.enum_def.ctors[idx].fields[(*cnt)++] = ast_strdup(a, f, flen);
+}
+AstNode *ast_trait(AstArena *a, const char *name, size_t n, SxlLoc loc) {
+    AstNode *node = ast_alloc(a, AST_TRAIT, loc);
+    node->u.trait_def.name = ast_strdup(a, name, n);
+    node->u.trait_def.name_len = n;
+    node->u.trait_def.body = ast_block_new(a);
+    return node;
+}

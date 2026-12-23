@@ -29,6 +29,9 @@ typedef enum {
     AST_INDEX, AST_ATTR, AST_SLICE, AST_ASSIGN, AST_AUGASSIGN,
     AST_TERNARY, AST_LAMBDA, AST_FSTRING,
     AST_AWAIT,     /* v1.28.0: await expr (inside async functions) */
+    AST_MATCH,     /* v1.29.0: match/case statement */
+    AST_ENUM,      /* v1.29.0: user-defined enum (tagged constructors) */
+    AST_TRAIT,     /* v1.29.0: trait declaration (required/default methods) */
     AST_LISTCOMP,  /* list comprehension: [expr for target in iter (if cond)*] */
     AST_SETCOMP,   /* set comprehension: {expr for target in iter (if cond)*} */
     /* Statements */
@@ -253,6 +256,33 @@ struct AstNode {
             AstNode *expr;
         } await_expr;
 
+        /* v1.29.0: match statement - one case = alternation of patterns,
+         * an optional `if` guard, and the body block */
+        struct {
+            AstNode *subject;
+            AstNode ***alts;      /* per case: array of pattern nodes */
+            size_t *alt_counts;
+            AstNode **guards;     /* NULL when no guard */
+            AstBlock **bodies;
+            size_t case_count, case_cap;
+        } match_stmt;
+
+        /* v1.29.0: enum declaration - `enum Name: Ctor(fields), Bare, ...` */
+        struct {
+            char *name; size_t name_len;
+            struct {
+                char *tag; size_t tag_len;
+                char **fields; size_t field_count, field_cap;
+            } *ctors;
+            size_t ctor_count, ctor_cap;
+        } enum_def;
+
+        /* v1.29.0: trait declaration - `trait Name: def m(self), def n(self): ...` */
+        struct {
+            char *name; size_t name_len;
+            AstBlock *body;       /* def statements; empty body = abstract */
+        } trait_def;
+
         /* List comprehension: [expr for target in iter (if cond)*]
          * Multiple for-clauses chain via nested comprehension. */
         struct {
@@ -275,6 +305,14 @@ typedef struct {
 void        ast_arena_init(AstArena *a);
 void        ast_arena_free(AstArena *a);
 AstNode    *ast_alloc(AstArena *a, AstKind kind, SxlLoc loc);
+/* v1.29.0: match / enum / trait */
+AstNode *ast_match(AstArena *a, AstNode *subject, SxlLoc loc);
+void ast_match_case_add(AstArena *a, AstNode *m, AstNode **alts, size_t alt_count,
+                        AstNode *guard, AstBlock *body);
+AstNode *ast_enum(AstArena *a, const char *name, size_t n, SxlLoc loc);
+void ast_enum_ctor_add(AstArena *a, AstNode *e, const char *tag, size_t tag_len);
+void ast_enum_field_add(AstArena *a, AstNode *e, size_t idx, const char *f, size_t flen);
+AstNode *ast_trait(AstArena *a, const char *name, size_t n, SxlLoc loc);
 char       *ast_strdup(AstArena *a, const char *s, size_t n);
 AstBlock   *ast_block_new(AstArena *a);
 void        ast_block_push(AstArena *a, AstBlock *b, AstNode *n);

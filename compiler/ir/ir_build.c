@@ -1945,6 +1945,11 @@ static V emit_expr(Builder *b, AstNode *e) {
              * tree-walk); the VM/JIT keep full native speed for sync code */
             BAIL(b, "await is not IR-lowerable (async functions run on the evaluator)");
             return (V){ RK_OBJ, 0 };
+        case AST_MATCH: case AST_ENUM: case AST_TRAIT:
+            /* v1.29.0: ADTs / pattern matching / traits run on the
+             * evaluator; a module using them falls back to it entirely */
+            BAIL(b, "match/enum/trait are not IR-lowerable (evaluator semantics)");
+            return (V){ RK_OBJ, 0 };
         default: {
             char buf[80];
             snprintf(buf, sizeof(buf), "unsupported expression kind %d (line %d)", e->kind, e->loc.line);

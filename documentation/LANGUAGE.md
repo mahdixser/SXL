@@ -165,6 +165,54 @@ full VM/JIT speed). OS-level parallelism is available through the
 `threading` module (see STDLIB.md); `asyncio.spawn` schedules
 fire-and-forget tasks on the loop itself.
 
+### `enum`, `match` and `trait` (v1.29)
+
+```python
+enum Option: Some(v), Nothing
+enum Shape: Circle(r), Rect(w, h), Point
+
+def area(s):
+    match s:
+        case Circle(r):
+            return 3 * r * r
+        case Rect(w, h):
+            return w * h
+        case Point():
+            return 0
+
+print(area(Circle(2)))   # 12
+print(Some(1) == Some(1))  # True - structural equality
+```
+
+An `enum` declares tagged constructors: calling one binds its fields
+positionally, no-field tags are singleton values, and the enum name acts
+as a namespace (`Option.Some(3)`). Equality is structural and `type()`
+reports the constructor tag. `match` runs the subject once and tries each
+`case` in order: literals, wildcard `_`, captures, sequence patterns
+(`[a, b]` on lists/tuples), constructor patterns (nestable), alternation
+(`case A | B:`) and `if` guards; captures bind in the enclosing scope and
+a failed guard rolls them back. A name that is an enum constructor in
+scope is a tag pattern and never captures.
+
+```python
+trait Drawable:
+    def draw(self)          # abstract: required
+    def label(self):        # default implementation
+        return "drawable"
+
+class Box(Drawable):
+    def draw(self):
+        return "box"
+```
+
+A `trait` lists required methods (defs with no body) and optional
+defaults. A class inheriting a trait must implement every required method
+- a missing one is a loud error at class definition - and
+`isinstance(x, Trait)` reports conformance. `match`, `enum` and `trait`
+are soft keywords: code that uses them as identifiers (like `re.match`)
+keeps working. These constructs run on the evaluator; sync code keeps its
+full VM/JIT speed and `sxl build` rejects them loudly for now.
+
 ### `import`
 
 ```python

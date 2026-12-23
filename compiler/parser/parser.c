@@ -257,6 +257,12 @@ static AstNode *parse_func(Parser *p, bool is_async) {
     AstNode *n = ast_func(p->arena, t->name, t->name_len, loc);
     n->u.func.is_async = is_async;
     parse_params(p, n);
+    /* v1.29.0: `def name(self)` with no colon/body is an ABSTRACT method -
+     * only meaningful inside a trait, where it becomes a requirement */
+    if (check(p, T_NEWLINE) || check(p, T_EOF) || check(p, T_SEMI) || check(p, T_DEDENT)) {
+        n->u.func.body = ast_block_new(p->arena);
+        return n;
+    }
     n->u.func.body = parse_block(p);
     return n;
 }
@@ -339,9 +345,195 @@ static AstNode *parse_import(Parser *p, bool from_form) {
 
 /* ---------- statements ---------- */
 
+/* v1.29.0: soft-keyword statement dispatch. `match`/`enum`/`trait` stay
+ * plain T_NAMEs in the lexer so existing identifiers keep working
+ * (re.match(...), m.match, ...); at STATEMENT START they introduce their
+ * new statement forms, except when followed by tokens that only make
+ * sense as an identifier use (= (call), . (attr), assignment ops). */
+static bool softkw_statement_ahead(Parser *p, const char *kw, size_t klen);
+static AstNode *parse_match_stmt(Parser *p);
+static AstNode *parse_enum_stmt(Parser *p);
+static AstNode *parse_trait_stmt(Parser *p);
+
+/* ---- v1.29.0: patterns, match, enum, trait ---- */
+
+/* A `match`/`enum`/`trait` statement only when the following token makes
+ * the statement form unambiguous; otherwise the name stays an identifier
+ * (re.match(...), enum = 5, ... all keep working). */
+static bool softkw_statement_ahead(Parser *p, const char *kw, size_t klen) {
+    const SxlToken *n = peek_at(p, 1);
+    if (klen == 5 && memcmp(kw, "match", 5) == 0) {
+        switch (n->kind) {
+            case T_LPAREN: case T_DOT: case T_ASSIGN: case T_PLUSEQ:
+            case T_MINUSEQ: case T_STAREQ: case T_SLASHEQ: case T_DSLASHEQ:
+            case T_PERCENTEQ: case T_DSTAREQ:
+                return false;   /* identifier use */
+            default:
+                return true;    /* match <subject>: */
+        }
+    }
+    return n->kind == T_NAME;   /* enum Name: / trait Name: */
+}
+
+static AstNode *parse_pattern(Parser *p) {
+    const SxlToken *t = peek(p);
+    switch (t->kind) {
+        case T_INT:    advance(p); return ast_int(p->arena, t->ival, t->loc);
+        case T_FLOAT:  advance(p); return ast_float(p->arena, t->fval, t->loc);
+        case T_STRING: advance(p); return ast_string(p->arena, t->str, t->len, t->loc);
+        case T_TRUE:   advance(p); return ast_bool(p->arena, true, t->loc);
+        case T_FALSE:  advance(p); return ast_bool(p->arena, false, t->loc);
+        case T_NONE:   advance(p); return ast_none(p->arena, t->loc);
+        case T_MINUS: {
+            advance(p);
+            const SxlToken *nt = peek(p);
+            if (nt->kind == T_INT)   { advance(p); return ast_int(p->arena, -nt->ival, t->loc); }
+            if (nt->kind == T_FLOAT) { advance(p); return ast_float(p->arena, -nt->fval, t->loc); }
+            parse_error(p, t->loc, "expected a number after '-' in pattern");
+            return ast_name(p->arena, "_", 1, t->loc);
+        }
+        case T_LBRACKET: {
+            /* sequence pattern [p1, p2, ...] (matches lists and tuples) */
+            advance(p);
+            AstNode *lst = ast_list(p->arena, t->loc);
+            if (lst->u.list.capacity == 0) { lst->u.list.capacity = 4; lst->u.list.items = malloc(4*sizeof(AstNode*)); }
+            while (!check(p, T_RBRACKET) && !p->had_error) {
+                AstNode *el = parse_pattern(p);
+                if (lst->u.list.count >= lst->u.list.capacity) {
+                    lst->u.list.capacity *= 2;
+                    lst->u.list.items = realloc(lst->u.list.items, lst->u.list.capacity*sizeof(AstNode*));
+                }
+                lst->u.list.items[lst->u.list.count++] = el;
+                if (!match(p, T_COMMA)) break;
+            }
+            expect(p, T_RBRACKET, "']'");
+            return lst;
+        }
+        case T_LPAREN: {
+            /* tuple pattern (p1, p2, ...) - same matching rules as [] */
+            advance(p);
+            AstNode *lst = ast_list(p->arena, t->loc);
+            if (lst->u.list.capacity == 0) { lst->u.list.capacity = 4; lst->u.list.items = malloc(4*sizeof(AstNode*)); }
+            while (!check(p, T_RPAREN) && !p->had_error) {
+                AstNode *el = parse_pattern(p);
+                if (lst->u.list.count >= lst->u.list.capacity) {
+                    lst->u.list.capacity *= 2;
+                    lst->u.list.items = realloc(lst->u.list.items, lst->u.list.capacity*sizeof(AstNode*));
+                }
+                lst->u.list.items[lst->u.list.count++] = el;
+                if (!match(p, T_COMMA)) break;
+            }
+            expect(p, T_RPAREN, "')'");
+            return lst;
+        }
+        case T_NAME: {
+            advance(p);
+            if (check(p, T_LPAREN)) {
+                /* constructor pattern: Tag(pat1, pat2, ...) */
+                advance(p);
+                AstNode *call = ast_call(p->arena, ast_name(p->arena, t->name, t->name_len, t->loc), t->loc);
+                if (call->u.call.arg_cap == 0) { call->u.call.arg_cap = 4; call->u.call.args = malloc(4*sizeof(AstNode*)); }
+                while (!check(p, T_RPAREN) && !p->had_error) {
+                    AstNode *a = parse_pattern(p);
+                    if (call->u.call.arg_count >= call->u.call.arg_cap) {
+                        call->u.call.arg_cap *= 2;
+                        call->u.call.args = realloc(call->u.call.args, call->u.call.arg_cap*sizeof(AstNode*));
+                    }
+                    call->u.call.args[call->u.call.arg_count++] = a;
+                    if (!match(p, T_COMMA)) break;
+                }
+                expect(p, T_RPAREN, "')'");
+                return call;
+            }
+            /* bare name: '_' = wildcard, an enum tag, or a capture */
+            return ast_name(p->arena, t->name, t->name_len, t->loc);
+        }
+        default: {
+            parse_error(p, t->loc, "expected a pattern (literal, name, constructor, sequence or '_')");
+            return ast_name(p->arena, "_", 1, t->loc);
+        }
+    }
+}
+
+static AstNode *parse_match_stmt(Parser *p) {
+    SxlLoc loc = advance(p)->loc;   /* 'match' */
+    AstNode *subject = parse_expr(p);
+    AstNode *n = ast_match(p->arena, subject, loc);
+    expect(p, T_COLON, "':' after match subject");
+    while (check(p, T_NEWLINE)) advance(p);
+    if (!match(p, T_INDENT)) return n;   /* `match x:` with no cases */
+    while (!check(p, T_DEDENT) && !check(p, T_EOF) && !p->had_error) {
+        while (check(p, T_NEWLINE)) advance(p);
+        if (check(p, T_DEDENT) || check(p, T_EOF)) break;
+        const SxlToken *ct = peek(p);
+        if (!(ct->kind == T_NAME && ct->name_len == 4 && memcmp(ct->name, "case", 4) == 0)) {
+            parse_error(p, ct->loc, "expected 'case' inside match block");
+            break;
+        }
+        advance(p);
+        AstNode **alts = NULL; size_t alt_count = 0, alt_cap = 0;
+        for (;;) {
+            AstNode *pat = parse_pattern(p);
+            if (alt_count >= alt_cap) { alt_cap = alt_cap ? alt_cap * 2 : 4; alts = realloc(alts, alt_cap * sizeof(AstNode *)); }
+            alts[alt_count++] = pat;
+            if (!match(p, T_PIPE)) break;
+        }
+        AstNode *guard = NULL;
+        if (check(p, T_IF)) { advance(p); guard = parse_expr(p); }
+        AstBlock *body = parse_block(p);   /* consumes the ':' */
+        ast_match_case_add(p->arena, n, alts, alt_count, guard, body);
+    }
+    expect(p, T_DEDENT, "dedent to close match block");
+    return n;
+}
+
+static AstNode *parse_enum_stmt(Parser *p) {
+    SxlLoc loc = advance(p)->loc;   /* 'enum' */
+    const SxlToken *nt = expect(p, T_NAME, "enum name");
+    AstNode *n = ast_enum(p->arena, nt->name, nt->name_len, loc);
+    expect(p, T_COLON, "':' after enum name");
+    /* constructors on the same line, comma separated */
+    while (!check(p, T_NEWLINE) && !check(p, T_EOF) && !check(p, T_SEMI) && !p->had_error) {
+        const SxlToken *ct = expect(p, T_NAME, "constructor name");
+        size_t idx = n->u.enum_def.ctor_count;
+        ast_enum_ctor_add(p->arena, n, ct->name, ct->name_len);
+        if (match(p, T_LPAREN)) {
+            while (!check(p, T_RPAREN) && !p->had_error) {
+                const SxlToken *ft = expect(p, T_NAME, "field name");
+                ast_enum_field_add(p->arena, n, idx, ft->name, ft->name_len);
+                if (!match(p, T_COMMA)) break;
+            }
+            expect(p, T_RPAREN, "')'");
+        }
+        if (!match(p, T_COMMA)) break;
+    }
+    return n;
+}
+
+static AstNode *parse_trait_stmt(Parser *p) {
+    SxlLoc loc = advance(p)->loc;   /* 'trait' */
+    const SxlToken *nt = expect(p, T_NAME, "trait name");
+    AstNode *n = ast_trait(p->arena, nt->name, nt->name_len, loc);
+    /* v1.29: no trait inheritance yet - a trait stands alone. Its body is
+     * a block of defs; a def with an empty body is abstract. */
+    n->u.trait_def.body = parse_block(p);
+    return n;
+}
+
 static AstNode *parse_statement(Parser *p) {
     skip_newlines(p);
     const SxlToken *t = peek(p);
+    if (t->kind == T_NAME) {
+        if (t->name_len == 5 && memcmp(t->name, "match", 5) == 0 &&
+            softkw_statement_ahead(p, "match", 5))
+            return parse_match_stmt(p);
+        if (t->name_len == 4 && memcmp(t->name, "enum", 4) == 0 &&
+            softkw_statement_ahead(p, "enum", 4))
+            return parse_enum_stmt(p);
+        if (t->name_len == 5 && memcmp(t->name, "trait", 5) == 0 &&
+            softkw_statement_ahead(p, "trait", 5))
+            return parse_trait_stmt(p);
+    }
     switch (t->kind) {
         case T_IF:       return parse_if(p);
         case T_WHILE:    return parse_while(p);

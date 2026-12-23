@@ -1,0 +1,151 @@
+# v1.29.0 - user-defined enums (ADTs), match/case, traits
+passed = 0
+failed = 0
+
+def expect(name, actual, expected):
+    global passed, failed
+    if actual == expected:
+        passed = passed + 1
+    else:
+        failed = failed + 1
+        print("FAIL " + name + ": got " + str(actual) + " want " + str(expected))
+
+def expect_true(name, cond):
+    global passed, failed
+    if cond:
+        passed = passed + 1
+    else:
+        failed = failed + 1
+        print("FAIL " + name)
+
+# ---- 1. enum declaration + constructors ----
+enum Option: Some(v), Nothing
+enum Shape: Circle(r), Rect(w, h), Point
+
+expect_true("constructor value", Some(42) != Nothing)
+expect("tag type name", type(Some(1)), "Some")
+expect("field access", Some(7).v, 7)
+expect("enum namespace", Option.Some(3).v, 3)
+expect("no-arg ctor", type(Point()), "Point")
+
+# ---- 2. structural equality ----
+expect("enum equality", Some(1) == Some(1), True)
+expect("enum inequality", Some(1) == Some(2), False)
+expect("tag inequality", Some(1) == Nothing, False)
+expect("nested equality", Some(Some(1)) == Some(Some(1)), True)
+
+# ---- 3. printing ----
+expect("enum repr", str(Some(42)), "Some(42)")
+expect("bare ctor repr", str(Nothing), "Nothing")
+
+# ---- 4. match: literal, capture, constructor, wildcard ----
+def describe(x):
+    match x:
+        case 1:
+            return "one"
+        case Some(n):
+            return "some " + str(n)
+        case Nothing:
+            return "none"
+        case _:
+            return "other"
+
+expect("match literal", describe(1), "one")
+expect("match ctor", describe(Some(5)), "some 5")
+expect("match tag", describe(Nothing), "none")
+expect("match wildcard", describe("zzz"), "other")
+
+# ---- 5. match with sequences, guards, alternation ----
+def area(s):
+    match s:
+        case Circle(r):
+            return 3 * r * r
+        case Rect(w, h):
+            return w * h
+        case Point():
+            return 0
+
+expect("ctor pattern area", area(Circle(2)), 12)
+expect("multi-field ctor", area(Rect(3, 4)), 12)
+expect("no-field ctor", area(Point()), 0)
+
+def classify(pair):
+    match pair:
+        case [0, b]:
+            return "zero-first " + str(b)
+        case [a, 0]:
+            return "zero-second " + str(a)
+        case [a, b] if a == b:
+            return "equal"
+        case [a, b] | (a, b):
+            return "pair " + str(a) + str(b)
+        case _:
+            return "?"
+
+expect("seq pattern", classify([0, 9]), "zero-first 9")
+expect("seq reversed", classify([9, 0]), "zero-second 9")
+expect("guard", classify([4, 4]), "equal")
+expect("alt patterns", classify([2, 3]), "pair 23")
+expect("tuple subject", classify((2, 3)), "pair 23")
+
+# ---- 6. nested patterns ----
+def deep(v):
+    match v:
+        case Some(Some(n)):
+            return n * 2
+        case Some(_):
+            return 1
+        case _:
+            return 0
+
+expect("nested ctor pattern", deep(Some(Some(21))), 42)
+expect("wildcard field", deep(Some("x")), 1)
+
+# ---- 7. traits ----
+trait Drawable:
+    def draw(self)
+    def label(self):
+        return "drawable"
+
+class Box(Drawable):
+    def __init__(self, tag):
+        self.tag = tag
+    def draw(self):
+        return "box:" + self.tag
+
+b = Box("b1")
+expect("trait default method", b.label(), "drawable")
+expect("own method", b.draw(), "box:b1")
+expect("isinstance trait", isinstance(b, Drawable), True)
+expect("isinstance non-trait", isinstance(b, Some), False)
+
+# a class that misses a trait method fails at class creation
+# (covered by tests/test_v129_adt_err.sx in the matrix)
+
+# ---- 8. match subject evaluated once ----
+count = [0]
+def subject():
+    count[0] = count[0] + 1
+    return 5
+
+match subject():
+    case 1:
+        pass
+    case 5:
+        pass
+expect("subject evaluated once", count[0], 1)
+
+# ---- 9. failed guard rolls captures back cleanly ----
+holder = [None]
+match [1, 2]:
+    case [a, b] if a > 5:
+        holder[0] = a
+    case [c, d]:
+        holder[0] = c + d
+expect("guard fallthrough", holder[0], 3)
+
+print("ADT TESTS: " + str(passed) + " passed, " + str(failed) + " failed")
+if failed > 0:
+    print("TEST SUITE FAILED")
+else:
+    print("ALL TESTS PASSED")

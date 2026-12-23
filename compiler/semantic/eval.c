@@ -1057,6 +1057,12 @@ void sxl_value_str(SxlValue v, char **out, size_t *out_len, size_t *out_cap, boo
             return;
         }
         case VAL_CLASS: {
+            /* v1.29.0: a bare enum constructor prints as its tag */
+            SxlValue tag;
+            if (scope_get(v.u.obj->class_env->locals, "__enum_tag__", &tag)) {
+                str_append(out, out_len, out_cap, tag.u.obj->str, tag.u.obj->str_len);
+                return;
+            }
             const char *name = v.u.obj->class_node && v.u.obj->class_node->u.class_def.name
                 ? v.u.obj->class_node->u.class_def.name : "<class>";
             char buf[128];
@@ -1065,6 +1071,23 @@ void sxl_value_str(SxlValue v, char **out, size_t *out_len, size_t *out_cap, boo
             return;
         }
         case VAL_INSTANCE: {
+            /* v1.29.0: enum values print as Tag(field, ...) */
+            SxlValue tag;
+            if (v.u.obj->cls &&
+                scope_get(v.u.obj->cls->u.obj->class_env->locals, "__enum_tag__", &tag)) {
+                str_append(out, out_len, out_cap, tag.u.obj->str, tag.u.obj->str_len);
+                SxlValue fv;
+                scope_get(v.u.obj->cls->u.obj->class_env->locals, "__enum_fields__", &fv);
+                str_append_c(out, out_len, out_cap, "(");
+                for (size_t i = 0; i < fv.u.obj->list_count; i++) {
+                    if (i) str_append_c(out, out_len, out_cap, ", ");
+                    SxlValue av;
+                    if (scope_get(v.u.obj->attrs->locals, fv.u.obj->list[i].u.obj->str, &av))
+                        sxl_value_str(av, out, out_len, out_cap, repr);
+                }
+                str_append_c(out, out_len, out_cap, ")");
+                return;
+            }
             const char *name = v.u.obj->cls && v.u.obj->cls->u.obj->class_node &&
                 v.u.obj->cls->u.obj->class_node->u.class_def.name
                 ? v.u.obj->cls->u.obj->class_node->u.class_def.name : "object";
@@ -1174,6 +1197,29 @@ static bool value_equals(SxlValue a, SxlValue b, bool *ok) {
                 if (!value_equals(a.u.obj->vals[i], bv, &ok2)) return false;
             }
             return true;
+        }
+        case VAL_INSTANCE: {
+            /* v1.29.0: enum values compare structurally - same constructor
+             * plus equal fields; plain instances stay identity-compared */
+            if (a.u.obj->cls && b.u.obj->cls) {
+                SxlValue fa, fb;
+                bool ae = scope_get(a.u.obj->cls->u.obj->class_env->locals, "__enum_fields__", &fa);
+                bool be = scope_get(b.u.obj->cls->u.obj->class_env->locals, "__enum_fields__", &fb);
+                if (ae && be) {
+                    if (a.u.obj->cls->u.obj != b.u.obj->cls->u.obj) return false;
+                    size_t n = fa.u.obj->list_count;
+                    if (fb.u.obj->list_count != n) return false;
+                    for (size_t i = 0; i < n; i++) {
+                        SxlValue av, bv;
+                        if (!scope_get(a.u.obj->attrs->locals, fa.u.obj->list[i].u.obj->str, &av)) return false;
+                        if (!scope_get(b.u.obj->attrs->locals, fb.u.obj->list[i].u.obj->str, &bv)) return false;
+                        bool eok;
+                        if (!value_equals(av, bv, &eok)) return false;
+                    }
+                    return true;
+                }
+            }
+            return a.u.obj == b.u.obj;
         }
         default:
             return a.u.obj == b.u.obj;
@@ -2985,7 +3031,28 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
         o->attrs = env_new(env->globals);
         o->attrs->locals = scope_new(NULL);
         SxlValue inst = {0}; inst.kind = VAL_INSTANCE; inst.u.obj = o;
+        /* v1.29.0: enum constructor - bind fields positionally onto the
+         * instance already created above; no __init__ runs */
+        bool enum_ctor = false;
+        SxlValue ef;
+        if (scope_get(fn.u.obj->class_env->locals, "__enum_fields__", &ef)) {
+            enum_ctor = true;
+            size_t nfields = ef.u.obj->list_count;
+            if (n_args != (int)nfields) {
+                SxlValue tagv;
+                scope_get(fn.u.obj->class_env->locals, "__enum_tag__", &tagv);
+                set_error(loc, "enum constructor '%s' expects %zu argument(s), got %d",
+                          tagv.u.obj->str, nfields, n_args);
+                *ok = false;
+            } else {
+                for (size_t i = 0; i < nfields; i++) {
+                    scope_set(o->attrs->locals, ef.u.obj->list[i].u.obj->str, argvals[i]);
+                }
+            }
+        }
+        if (!enum_ctor)
         /* run __init__ if present */
+        {
         SxlValue init;
         if (scope_get(fn.u.obj->class_env->locals, "__init__", &init)) {
             if (init.kind == VAL_FUNC) {
@@ -3002,6 +3069,7 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
                 if (!bkok) *ok = false;
                 env_free(callenv);
             }
+        }
         }
         result = inst;
     } else if (fn.kind == VAL_BOUND) {
@@ -3057,6 +3125,147 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
 }
 
 /* ---------- statement / block evaluation ---------- */
+
+/* ---------- v1.29.0: enums, pattern matching, traits ---------- */
+
+/* enum constructors are synthetic VAL_CLASS objects: class_node == NULL,
+ * class_env carries hidden __enum_name__ / __enum_tag__ / __enum_fields__. */
+static SxlValue make_enum_ctor(SxlEnv *env, const char *ename, const char *tag,
+                               char **fields, size_t nfields, SxlLoc loc) {
+    (void)loc;
+    SxlValue cv = {0};
+    cv.kind = VAL_CLASS;
+    SxlObject *o = obj_new(VAL_CLASS);
+    o->class_node = NULL;
+    o->class_env = env_new(env->globals);
+    o->class_env->locals = scope_new(env->locals);
+    scope_set(o->class_env->locals, "__enum_name__", make_string_c(ename));
+    scope_set(o->class_env->locals, "__enum_tag__", make_string_c(tag));
+    SxlValue fl = make_list();
+    for (size_t i = 0; i < nfields; i++) list_push(fl, make_string_c(fields[i]));
+    scope_set(o->class_env->locals, "__enum_fields__", fl);
+    value_release(fl);
+    cv.u.obj = o;
+    return cv;
+}
+
+static bool value_is_enum_tagged(SxlValue v) {
+    if (v.kind != VAL_INSTANCE || !v.u.obj->cls) return false;
+    SxlValue tag;
+    return scope_get(v.u.obj->cls->u.obj->class_env->locals, "__enum_tag__", &tag);
+}
+
+static bool scope_has_name(SxlScope *s, const char *name) {
+    for (size_t i = 0; i < s->count; i++)
+        if (strcmp(s->names[i], name) == 0) return true;
+    return false;
+}
+
+static bool is_trait_value(SxlValue v) {
+    if (v.kind != VAL_CLASS) return false;
+    SxlValue flag;
+    return scope_get(v.u.obj->class_env->locals, "__is_trait__", &flag);
+}
+
+/* pattern matching: try to match `pat` against `subj`, binding captures
+ * into env->locals. Bound capture names are recorded so a failed guard
+ * can roll them back. Returns true on match; sets *ok=false on error. */
+static bool match_one_pattern(AstNode *pat, SxlValue subj, SxlEnv *env,
+                              char ***bound, size_t *nbound, size_t *bcap,
+                              SxlLoc loc, bool *ok) {
+    *ok = true;
+    switch (pat->kind) {
+        case AST_INT: case AST_FLOAT: case AST_STRING: case AST_BOOL: case AST_NONE: {
+            SxlValue lit = eval_node(pat, env, ok);
+            if (!*ok) return false;
+            /* value_equals RETURNS the equality; its ok-flag is error state */
+            bool eq = value_equals(lit, subj, ok);
+            value_release(lit);
+            return eq;
+        }
+        case AST_NAME: {
+            const char *nm = pat->u.name.name;
+            if (strcmp(nm, "_") == 0) return true;   /* wildcard */
+            /* an in-scope enum constructor name is a TAG pattern: it matches
+             * only that constructor's values and never captures */
+            SxlValue cv;
+            if (env_get(env, nm, &cv) && cv.kind == VAL_CLASS &&
+                !is_trait_value(cv)) {
+                SxlValue tag;
+                if (scope_get(cv.u.obj->class_env->locals, "__enum_tag__", &tag)) {
+                    /* the constructor value ITSELF is the singleton for a
+                     * no-field tag; instances match through their class */
+                    if (subj.kind == VAL_CLASS)
+                        return subj.u.obj == cv.u.obj;
+                    return value_is_enum_tagged(subj) &&
+                           subj.u.obj->cls->u.obj == cv.u.obj;
+                }
+            }
+            /* capture: bind the name */
+            scope_set(env->locals, nm, subj);
+            if (*nbound >= *bcap) {
+                *bcap = *bcap ? *bcap * 2 : 8;
+                *bound = realloc(*bound, *bcap * sizeof(char *));
+            }
+            (*bound)[(*nbound)++] = strdup(nm);
+            return true;
+        }
+        case AST_CALL: {
+            /* constructor pattern: Tag(pat1, ..., patN) */
+            if (pat->u.call.callee->kind != AST_NAME) {
+                set_error(loc, "match constructor pattern must use a plain name");
+                *ok = false;
+                return false;
+            }
+            const char *tag = pat->u.call.callee->u.name.name;
+            if (!value_is_enum_tagged(subj)) {
+                /* non-enum subject (bare tag, string, plain instance, ...)
+                 * simply does not match a constructor pattern */
+                return false;
+            }
+            SxlValue tagv;
+            scope_get(subj.u.obj->cls->u.obj->class_env->locals, "__enum_tag__", &tagv);
+            if (strcmp(tagv.u.obj->str, tag) != 0) return false;
+            SxlValue fv;
+            scope_get(subj.u.obj->cls->u.obj->class_env->locals, "__enum_fields__", &fv);
+            size_t nfields = fv.u.obj->list_count;
+            if (nfields != pat->u.call.arg_count) {
+                set_error(loc, "pattern '%s' expects %zu field(s), enum value has %zu",
+                          tag, pat->u.call.arg_count, nfields);
+                *ok = false;
+                return false;
+            }
+            for (size_t i = 0; i < nfields; i++) {
+                const char *fname = fv.u.obj->list[i].u.obj->str;
+                SxlValue fieldv;
+                if (!scope_get(subj.u.obj->attrs->locals, fname, &fieldv)) return false;
+                if (!match_one_pattern(pat->u.call.args[i], fieldv, env,
+                                       bound, nbound, bcap, loc, ok)) {
+                    if (!*ok) return false;
+                    return false;   /* field pattern failed */
+                }
+            }
+            return true;
+        }
+        case AST_LIST: {
+            /* sequence pattern: [p1, ..., pN] matches lists and tuples */
+            if (subj.kind != VAL_LIST && subj.kind != VAL_TUPLE) return false;
+            size_t n = subj.u.obj->list_count;
+            if (n != pat->u.list.count) return false;
+            for (size_t i = 0; i < n; i++) {
+                if (!match_one_pattern(pat->u.list.items[i], subj.u.obj->list[i], env,
+                                       bound, nbound, bcap, loc, ok)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        default:
+            set_error(loc, "unsupported pattern kind in match");
+            *ok = false;
+            return false;
+    }
+}
 
 static Flow eval_block(AstBlock *b, SxlEnv *env, bool *ok) {
     *ok = true;
@@ -3184,16 +3393,19 @@ static Flow eval_block(AstBlock *b, SxlEnv *env, bool *ok) {
                 if (!bkok) { *ok = false; return flow; }
                 /* Inherit methods from base classes. For each base, copy any
                  * method the derived class did not itself define. */
+                SxlValue traits_list = make_list();   /* v1.29.0: trait bases */
                 for (size_t bi = 0; bi < s->u.class_def.base_count; bi++) {
                     SxlValue base_val = eval_node(s->u.class_def.bases[bi], env, &bkok);
-                    if (!bkok) { *ok = false; return flow; }
+                    if (!bkok) { *ok = false; value_release(traits_list); return flow; }
                     if (base_val.kind != VAL_CLASS) {
                         set_error(s->loc, "Base class is not a class");
                         *ok = false; value_release(base_val);
                         return flow;
                     }
                     SxlScope *bs = base_val.u.obj->class_env->locals;
-                    for (size_t i = 0; i < bs->count; i++) {
+                    bool base_is_trait = is_trait_value(base_val);   /* v1.29.0 */
+                    for (size_t i = 0; i < bs->count && !base_is_trait; i++) {
+                        if (bs->names[i][0] == '_' && bs->names[i][1] == '_') continue;
                         bool already = false;
                         for (size_t j = 0; j < o->class_env->locals->count; j++) {
                             if (strcmp(o->class_env->locals->names[j], bs->names[i]) == 0) {
@@ -3204,11 +3416,158 @@ static Flow eval_block(AstBlock *b, SxlEnv *env, bool *ok) {
                             scope_set(o->class_env->locals, bs->names[i], bs->vals[i]);
                         }
                     }
+                    /* v1.29.0: a trait base copies only its concrete
+                     * defaults (abstract defs stay abstract) and its
+                     * requireds must be implemented by this class */
+                    if (base_is_trait) {
+                        SxlScope *bs2 = base_val.u.obj->class_env->locals;
+                        for (size_t i = 0; i < bs2->count; i++) {
+                            if (bs2->names[i][0] == '_' && bs2->names[i][1] == '_') continue;
+                            SxlValue mv = bs2->vals[i];
+                            bool concrete = mv.kind == VAL_FUNC && mv.u.obj->func_node &&
+                                            mv.u.obj->func_node->u.func.body->count > 0;
+                            if (!concrete) continue;   /* abstract: not copied */
+                            bool already = false;
+                            for (size_t j = 0; j < o->class_env->locals->count; j++) {
+                                if (strcmp(o->class_env->locals->names[j], bs2->names[i]) == 0) {
+                                    already = true; break;
+                                }
+                            }
+                            if (!already) scope_set(o->class_env->locals, bs2->names[i], mv);
+                        }
+                        SxlValue reqv;
+                        scope_get(bs2, "__trait_required__", &reqv);
+                        SxlValue tn;
+                        scope_get(bs2, "__trait_name__", &tn);
+                        for (size_t i = 0; i < reqv.u.obj->list_count; i++) {
+                            const char *req = reqv.u.obj->list[i].u.obj->str;
+                            if (!scope_has_name(o->class_env->locals, req)) {
+                                set_error(s->loc,
+                                    "class '%s' does not implement trait method '%s' "
+                                    "(required by trait '%s')",
+                                    s->u.class_def.name, req, tn.u.obj->str);
+                                *ok = false;
+                                value_release(base_val);
+                                value_release(traits_list);
+                                return flow;
+                            }
+                        }
+                        list_push(traits_list, base_val);
+                    }
                     value_release(base_val);
                 }
+                scope_set(o->class_env->locals, "__traits__", traits_list);
+                value_release(traits_list);
                 cv.u.obj = o;
                 env_set(env, s->u.class_def.name, cv);
                 value_release(cv);
+                break;
+            }
+            case AST_ENUM: {
+                /* v1.29.0: user-defined enum - synthetic constructor classes
+                 * plus a module-like namespace bound to the enum name */
+                SxlScope *members = scope_new(NULL);
+                for (size_t i = 0; i < s->u.enum_def.ctor_count; i++) {
+                    SxlValue ctor = make_enum_ctor(env, s->u.enum_def.name,
+                                                   s->u.enum_def.ctors[i].tag,
+                                                   s->u.enum_def.ctors[i].fields,
+                                                   s->u.enum_def.ctors[i].field_count,
+                                                   s->loc);
+                    env_set(env, s->u.enum_def.ctors[i].tag, ctor);
+                    scope_set(members, s->u.enum_def.ctors[i].tag, ctor);
+                    value_release(ctor);
+                }
+                SxlValue ns = {0};
+                ns.kind = VAL_MODULE;
+                SxlObject *no = obj_new(VAL_MODULE);
+                no->module_env = env_new(NULL);
+                no->module_env->locals = members;
+                no->module_env->globals = members;
+                ns.u.obj = no;
+                env_set(env, s->u.enum_def.name, ns);
+                value_release(ns);
+                break;
+            }
+            case AST_TRAIT: {
+                /* v1.29.0: trait - a VAL_CLASS marked __is_trait__; body defs
+                 * with empty blocks are abstract (required), others defaults */
+                SxlValue tv = {0};
+                tv.kind = VAL_CLASS;
+                SxlObject *o = obj_new(VAL_CLASS);
+                o->class_node = NULL;
+                o->class_env = env_new(env->globals);
+                o->class_env->locals = scope_new(env->locals);
+                bool bkok;
+                eval_block(s->u.trait_def.body, o->class_env, &bkok);
+                if (!bkok) { *ok = false; return flow; }
+                SxlValue req = make_list();
+                for (size_t i = 0; i < s->u.trait_def.body->count; i++) {
+                    AstNode *d = s->u.trait_def.body->items[i];
+                    if (d->kind == AST_FUNC && d->u.func.body->count == 0 && d->u.func.name)
+                        list_push(req, make_string_c(d->u.func.name));
+                }
+                scope_set(o->class_env->locals, "__is_trait__", make_bool(true));
+                scope_set(o->class_env->locals, "__trait_name__", make_string_c(s->u.trait_def.name));
+                scope_set(o->class_env->locals, "__trait_required__", req);
+                value_release(req);
+                tv.u.obj = o;
+                env_set(env, s->u.trait_def.name, tv);
+                value_release(tv);
+                break;
+            }
+            case AST_MATCH: {
+                /* v1.29.0: match/case with alternation, guards, captures.
+                 * Failed guards roll their captures back. */
+                bool bkok;
+                SxlValue subj = eval_node(s->u.match_stmt.subject, env, ok);
+                if (!*ok) return flow;
+                char **bound = NULL;
+                size_t nb = 0, bc = 0;
+                bool ran = false;
+                for (size_t ci = 0; ci < s->u.match_stmt.case_count && !ran; ci++) {
+                    bool matched = false;
+                    for (size_t ai = 0; ai < s->u.match_stmt.alt_counts[ci]; ai++) {
+                        /* roll back the previous attempt's captures */
+                        for (size_t k = 0; k < nb; k++) scope_remove(env->locals, bound[k]);
+                        nb = 0;
+                        if (!match_one_pattern(s->u.match_stmt.alts[ci][ai], subj, env,
+                                               &bound, &nb, &bc, s->loc, ok)) {
+                            if (!*ok) {
+                                value_release(subj);
+                                for (size_t k = 0; k < nb; k++) free(bound[k]);
+                                free(bound);
+                                return flow;
+                            }
+                            continue;   /* pattern did not match */
+                        }
+                        matched = true;
+                        break;
+                    }
+                    if (!matched) continue;
+                    if (s->u.match_stmt.guards[ci]) {
+                        SxlValue g = eval_node(s->u.match_stmt.guards[ci], env, ok);
+                        if (!*ok) {
+                            value_release(subj);
+                            for (size_t k = 0; k < nb; k++) { scope_remove(env->locals, bound[k]); free(bound[k]); }
+                            free(bound);
+                            return flow;
+                        }
+                        bool t = is_truthy(g);
+                        value_release(g);
+                        if (!t) continue;   /* guard failed: captures rolled back below */
+                    }
+                    Flow bf = eval_block(s->u.match_stmt.bodies[ci], env, &bkok);
+                    ran = true;
+                    for (size_t k = 0; k < nb; k++) free(bound[k]);   /* keep bindings live */
+                    free(bound);
+                    value_release(subj);
+                    if (!bkok) { *ok = false; return flow; }
+                    if (bf.kind != FLOW_NORMAL) return bf;
+                }
+                if (!ran) {
+                    value_release(subj);
+                    free(bound);
+                }
                 break;
             }
             case AST_IMPORT: {
@@ -4698,6 +5057,23 @@ SxlValue sxl_rt_call_value(SxlScope *globals, SxlValue fn,
         inst.kind = VAL_INSTANCE;
         inst.u.obj = o;
         SxlValue init;
+        /* v1.29.0: enum constructor - positional field binding, no __init__ */
+        SxlValue efv;
+        if (scope_get(fn.u.obj->class_env->locals, "__enum_fields__", &efv)) {
+            size_t nfields = efv.u.obj->list_count;
+            if (n_args != (int)nfields) {
+                SxlValue tagv;
+                scope_get(fn.u.obj->class_env->locals, "__enum_tag__", &tagv);
+                sxl_rt_error(loc, "enum constructor '%s' expects %zu argument(s), got %d",
+                             tagv.u.obj->str, nfields, n_args);
+                *ok = false;
+                return inst;
+            }
+            for (size_t i = 0; i < nfields; i++) {
+                scope_set(o->attrs->locals, efv.u.obj->list[i].u.obj->str, args[i]);
+            }
+            return inst;
+        }
         if (scope_get(fn.u.obj->class_env->locals, "__init__", &init)) {
             /* v1.14.0: IR-compiled __init__ runs on the VM with self as
              * param 0 (identical binding to the tree-walker's callenv) */

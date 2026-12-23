@@ -168,7 +168,17 @@ static SxlValue bi_type(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nk
         case VAL_FUNC: name = "function"; break;
         case VAL_BUILTIN: name = "builtin"; break;
         case VAL_CLASS: name = v.u.obj->class_node ? v.u.obj->class_node->u.class_def.name : "class"; break;
-        case VAL_INSTANCE: name = v.u.obj->cls && v.u.obj->cls->u.obj->class_node ? v.u.obj->cls->u.obj->class_node->u.class_def.name : "instance"; break;
+        case VAL_INSTANCE: {
+            /* v1.29.0: enum values report their constructor tag */
+            SxlValue tag;
+            if (v.u.obj->cls &&
+                scope_get(v.u.obj->cls->u.obj->class_env->locals, "__enum_tag__", &tag)) {
+                name = tag.u.obj->str;
+                break;
+            }
+            name = v.u.obj->cls && v.u.obj->cls->u.obj->class_node ? v.u.obj->cls->u.obj->class_node->u.class_def.name : "instance";
+            break;
+        }
         case VAL_RANGE: name = "range"; break;
         case VAL_MODULE: name = "module"; break;
         default: break;
@@ -2110,8 +2120,15 @@ static const char *value_type_name(SxlValue v) {
         case VAL_FUNC: return "function";
         case VAL_BUILTIN: return "builtin";
         case VAL_CLASS: return v.u.obj->class_node ? v.u.obj->class_node->u.class_def.name : "class";
-        case VAL_INSTANCE: return v.u.obj->cls && v.u.obj->cls->u.obj->class_node
+        case VAL_INSTANCE: {
+            /* v1.29.0: enum values type-name as their constructor tag */
+            SxlValue tag;
+            if (v.u.obj->cls &&
+                scope_get(v.u.obj->cls->u.obj->class_env->locals, "__enum_tag__", &tag))
+                return tag.u.obj->str;
+            return v.u.obj->cls && v.u.obj->cls->u.obj->class_node
             ? v.u.obj->cls->u.obj->class_node->u.class_def.name : "instance";
+        }
         case VAL_RANGE: return "range";
         case VAL_MODULE: return "module";
         case VAL_THREAD: return "thread";
@@ -2129,6 +2146,19 @@ static SxlValue bi_isinstance(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, 
     }
     SxlValue v = args[0], t = args[1];
     if (t.kind == VAL_CLASS) {
+        /* v1.29.0: traits - isinstance(x, SomeTrait) checks conformance */
+        SxlValue itr;
+        if (scope_get(t.u.obj->class_env->locals, "__is_trait__", &itr)) {
+            bool result = false;
+            if (v.kind == VAL_INSTANCE && v.u.obj->cls) {
+                SxlValue tv;
+                if (scope_get(v.u.obj->cls->u.obj->class_env->locals, "__traits__", &tv)) {
+                    for (size_t i = 0; i < tv.u.obj->list_count; i++)
+                        if (tv.u.obj->list[i].u.obj == t.u.obj) result = true;
+                }
+            }
+            return make_bool(result);
+        }
         bool result = v.kind == VAL_INSTANCE && v.u.obj->cls &&
                       v.u.obj->cls->u.obj == t.u.obj;
         return make_bool(result);

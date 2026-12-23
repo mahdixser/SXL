@@ -7,6 +7,14 @@ cases. Each subsequent release will move SXL closer to its long-term goal of
 native execution performance while preserving the simple developer
 experience.
 
+## v1.29.0 - ADTs, pattern matching, traits (complete)
+
+- `enum` tagged constructors with structural equality and namespaces.
+- `match`/`case`: literals, captures, wildcard, sequences, (nested)
+  constructor patterns, alternation, guards - subject evaluated once.
+- `trait` with required/default methods, loud conformance errors and
+  `isinstance` support - all soft-keyword safe with existing code.
+
 ## v1.28.0 - Concurrency (complete)
 
 - Real `async def` / `await` on stackful fibers with an event loop

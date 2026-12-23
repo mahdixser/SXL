@@ -4,6 +4,49 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.29.0] - 2026-12-23
+
+### ADTs: user-defined enums + match/case + traits (the second language gap, closed)
+
+- **`enum Name: Ctor(fields), Bare, ...`** - tagged constructors as real
+  values. Calling a constructor binds fields positionally; the enum name
+  becomes a module-like namespace (`Option.Some(3)`); no-field tags are
+  singleton constructor values. `type(Some(1))` reports the tag, `str`
+  prints `Some(42)` / `Nothing`, and equality is STRUCTURAL (same
+  constructor + equal fields), so `Some(1) == Some(1)` is true.
+- **`match`/`case`** with alternation (`case A | B:`), guards
+  (`case C(r) if r > 2:`), literal patterns, captures, wildcard `_`,
+  sequence patterns (`[a, b]` matching lists and tuples), constructor
+  patterns with NESTED sub-patterns (`Some(Some(n))`), and bare tag
+  patterns. The subject is evaluated exactly once (pinned by a test);
+  captures bind in the enclosing scope and a failed guard rolls its
+  captures back. A name that resolves to an enum constructor is a TAG
+  pattern and never captures; a non-enum subject simply fails a
+  constructor pattern (no spurious error).
+- **`trait`** declarations: `def m(self)` with no body is abstract
+  (required), a body is a default implementation. `class X(Trait)` copies
+  only the trait's concrete defaults, must implement every required
+  method (loud error naming the class, method and trait - pinned by
+  tests/test_v129_adt_err.sx raising with exit 3), and gets marked so
+  `isinstance(x, Trait)` reports conformance.
+- **Soft keywords, deliberately**: match/enum/trait stay plain names in
+  the lexer and only introduce their statement forms at statement start
+  with unambiguous lookahead - existing code using `re.match(...)`,
+  `m.match` or variables named `enum` keeps working (test_v120.sx covers
+  `re.match` in the matrix).
+- **Honest boundaries**: match/enum/trait bail IR lowering with a clear
+  message - modules using them run on the evaluator while their sync
+  functions keep full VM/JIT speed; `sxl build` and the native-mode C
+  emitter reject the new statement kinds loudly; backend agreement
+  (evaluator/VM x3/JIT) is asserted in the matrix for the new test file.
+- **Build hygiene**: builtins.inc and sxl_conc_rt.h are now in the
+  Makefile's header dependencies (editing builtins.inc used to leave
+  stale binaries because only eval.c's recompile was triggered).
+- Matrix: 60 PASS / 0 FAIL including tests/test_v129_adt.sx (31
+  assertions) and the trait error contract. Recorded follow-up:
+  struct-style product types with named-field patterns, `async for` /
+  `async with`, trait inheritance (union of requireds).
+
 ## [1.28.0] - 2026-12-23
 
 ### Concurrency: real async/await on fibers + a threading module (the language's biggest open gap, closed)

@@ -1,14 +1,14 @@
-/* ---- SXL Windows installer (v1.28.0) ----
+/* ---- SXL Windows installer (v1.29.0) ----
  * Per-user install like Python: %LOCALAPPDATA%\Programs\SXL, no
  * elevation. Registers the install dir on the user PATH (with a
  * WM_SETTINGCHANGE broadcast), App Paths, an Uninstall entry, a
- * PEP-514-style discovery key (Software\SXL\SXLCore\1.28) and the .sx
+ * PEP-514-style discovery key (Software\SXL\SXLCore\1.29) and the .sx
  * file association. /S runs the whole thing silently. */
 Unicode true
 
-!define VER      "1.28.0"
-!define VERN     "1.28.0.0"
-!define SXLVER   "1.28"
+!define VER      "1.29.0"
+!define VERN     "1.29.0.0"
+!define SXLVER   "1.29"
 
 Name "SXL ${VER} (x64)"
 OutFile "SXL-${VER}-win64-setup.exe"

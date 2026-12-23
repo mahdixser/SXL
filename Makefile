@@ -5,7 +5,7 @@
 # only third-party API used at runtime is the platform socket API for the
 # `network` module, which is part of libc on Linux and ws2_32 on Windows.
 
-VERSION := 1.28.0
+VERSION := 1.29.0
 
 CC      ?= gcc
 CFLAGS  ?= -std=c17 -D_GNU_SOURCE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-but-set-variable -Wno-unused-result -Wno-unused-function -Icompiler -Icompiler/lexer -Icompiler/ast -Icompiler/parser -Icompiler/semantic -Icompiler/codegen -Icompiler/ir -Icompiler/jit -Icompiler/core -Itools/sxl
@@ -69,7 +69,8 @@ all: $(BIN) $(BINRT)
 # shared headers; a version bump rebuilds.
 HDRS = compiler/common.h compiler/ast/ast.h compiler/ir/ir.h \
     compiler/ir/aot_reloc.h compiler/jit/jit.h compiler/parser/parser.h \
-    compiler/semantic/eval.h compiler/core/sxl_arena.h
+    compiler/semantic/eval.h compiler/core/sxl_arena.h \
+    compiler/semantic/builtins.inc compiler/semantic/sxl_conc_rt.h
 
 $(BIN): $(SRC) $(HDRS)
 	$(CC) $(CFLAGS) -o $(BIN) $(SRC) $(LDFLAGS) $(LDLIBS)
@@ -264,6 +265,22 @@ test: $(BIN) $(BINRT)
 	    { echo "[FAIL] async output diverges (mode '$$m')"; exit 1; }; \
 	done; \
 	echo "[PASS] backend agreement (evaluator/VM x3/JIT) on tests/test_v128_async.sx"
+	# v1.29.0: enums (ADTs), match/case patterns and traits. The main file
+	# is deterministic and must agree on every backend (match/enum/trait
+	# bail IR, so all backends run the evaluator); the error file must
+	# raise (exit 3) on the plain harness.
+	./$(BIN) test tests/test_v129_adt.sx
+	@for m in "" "--no-vm" "--opt=0" "--opt=2" "--jit"; do \
+	  ./$(BIN) run tests/test_v129_adt.sx $$m > /tmp/sxl_v129_ref.out || \
+	    { echo "[FAIL] adt under mode '$$m'"; exit 1; }; \
+	  ./$(BIN) run tests/test_v129_adt.sx > /tmp/sxl_v129_base.out; \
+	  diff -q /tmp/sxl_v129_ref.out /tmp/sxl_v129_base.out >/dev/null || \
+	    { echo "[FAIL] adt output diverges (mode '$$m')"; exit 1; }; \
+	done; \
+	echo "[PASS] backend agreement (evaluator/VM x3/JIT) on tests/test_v129_adt.sx"
+	./$(BIN) run tests/test_v129_adt_err.sx >/dev/null 2>&1 && \
+	  { echo "[FAIL] trait non-conformance accepted"; exit 1; }; \
+	echo "[PASS] tests/test_v129_adt_err.sx raises (interp)"
 
 clean:
 	rm -f $(BIN) $(OBJ)

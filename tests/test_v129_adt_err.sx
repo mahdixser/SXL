@@ -1,0 +1,9 @@
+# v1.29.0 error contract: a class that does not implement a trait's
+# required method must RAISE at class creation, on every backend.
+trait Needs:
+    def must_have(self)
+
+class Bad(Needs):
+    pass
+
+print("unreachable")
