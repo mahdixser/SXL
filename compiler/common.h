@@ -35,9 +35,9 @@ typedef double   sxl_f64;
  *   - PATCH for small changes
  * The string form is used by --version and embedded into releases. */
 #define SXL_VERSION_MAJOR 1
-#define SXL_VERSION_MINOR 30
+#define SXL_VERSION_MINOR 31
 #define SXL_VERSION_PATCH 0
-#define SXL_VERSION_STRING "1.30.0"
+#define SXL_VERSION_STRING "1.31.0"
 
 /* Exit codes returned by the SXL CLI. Keeping them stable lets scripts and CI
  * pipelines branch on the result of a run. */
@@ -47,6 +47,7 @@ typedef double   sxl_f64;
 #define SXL_EXIT_RUNTIME   3
 #define SXL_EXIT_INTERNAL  4
 #define SXL_EXIT_NOTFOUND  5
+#define SXL_EXIT_IO        6
 
 /* A simple dynamic-array helper. Many parts of the compiler (token lists,
  * AST node lists, scope frames) need growable arrays; rather than pulling in

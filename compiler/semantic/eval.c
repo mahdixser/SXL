@@ -39,6 +39,7 @@ static SxlScope *g_rt_globals = NULL;
 #include <unistd.h>
 #include "../ir/ir.h"   /* v1.14.0: IrFunc n_caps for closure calls */
 #include "sxl_conc_rt.h"   /* v1.28.0: fibers, threads, GIL, monotonic clock */
+#include "parser.h"        /* v1.31.0: filesystem module imports */
 
 /* Phase 5c: when set (via --arena), the runtime activates a process-wide
  * scratch arena and reports its statistics alongside the IR stats. The
@@ -203,6 +204,15 @@ static SxlValue bi_asyncio_sleep(SxlEnv *env, SxlValue *args, int n, SxlValue *k
 static SxlValue bi_asyncio_gather(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok);
 static SxlValue bi_asyncio_spawn(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok);
 static int sxl_conc_thread_count(void);
+/* v1.31.0: generic annotation enforcement (implemented at end of file) */
+static bool sxl_anno_matches(AstNode *anno, SxlValue v, SxlEnv *env,
+                             AstNode *fnode, char **tpnames, int ntp,
+                             char **tpbound, SxlLoc loc, bool *ok);
+static bool sxl_generics_check(AstNode *fnode, SxlValue *argvals, int n_args,
+                               SxlEnv *env, SxlLoc loc, bool *ok);
+static bool sxl_generics_ret(AstNode *fnode, SxlValue result, SxlEnv *env,
+                             SxlLoc loc, bool *ok);
+static SxlValue fs_import_module(const char *name, SxlEnv *env, bool *ok);
 /* also declared in eval.h: void sxl_conc_release_object(void *conc, int kind); */
 static SxlCoro *g_cur_coro;   /* coro currently running (defined below) */
 
@@ -2955,6 +2965,16 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
             return vr;
         }
         AstNode *fnode = fn.u.obj->func_node;
+        /* v1.31.0: enforce declared generic annotations on the arguments */
+        if (fnode && fnode->u.func.type_param_count > 0) {
+            sxl_generics_check(fnode, argvals, n_args, env, loc, ok);
+            if (!*ok) {
+                if (argvals) { for (int i = 0; i < n_args; i++) value_release(argvals[i]); free(argvals); }
+                if (has_self) value_release(bound_self);
+                value_release(fn);
+                return make_none();
+            }
+        }
         /* v1.28.0: calling an async def produces a coroutine object - the
          * body runs only when awaited under asyncio.run() */
         if (fnode && fnode->u.func.is_async) {
@@ -3020,6 +3040,9 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
                 value_retain(result);
             } else {
                 result = make_none();
+            }
+            if (*ok && fl.kind == FLOW_RETURN && fnode->u.func.type_param_count > 0) {
+                sxl_generics_ret(fnode, result, env, loc, ok);
             }
         }
         env_free(callenv);
@@ -3574,6 +3597,30 @@ static Flow eval_block(AstBlock *b, SxlEnv *env, bool *ok) {
                 for (size_t i = 0; i < s->u.import.name_count; i++) {
                     const char *modname = s->u.import.names[i];
                     SxlValue mv = import_module(modname, env, ok);
+                    if (!*ok) {
+                        /* v1.31.0: fall back to filesystem modules
+                         * (sxl_modules/) - SXP installs there */
+                        char *emsg = NULL;
+                        SxlLoc eloc;
+                        bool have_err = sxl_error_take(&eloc, &emsg);
+                        free(emsg);
+                        bool fok;
+                        mv = fs_import_module(modname, env, &fok);
+                        if (!fok) {
+                            if (have_err) set_error(eloc, "%s", "");
+                            /* restore the builtin-table error message */
+                            char *msg2 = NULL;
+                            SxlLoc l2;
+                            (void)sxl_error_take(&l2, &msg2);
+                            free(msg2);
+                            g_err.set = false; g_err.msg = NULL;
+                            set_error(s->loc, "No module named '%s' "
+                                "(looked in the builtin table and sxl_modules/)", modname);
+                            *ok = false;
+                            return flow;
+                        }
+                        *ok = true;
+                    }
                     if (!*ok) return flow;
                     const char *bind_name = modname;
                     /* for "from X import a", the imported name is a binding
@@ -4302,8 +4349,11 @@ SxlValue sxl_rt_method_call(SxlValue recv, const char *m, SxlValue *args, int n_
      * - the OP_CALL_GNAME helper had the identical bug, fixed in v1.12.0). */
     if (recv.kind == VAL_MODULE) {
         SxlValue callee_v;
+        /* v1.31.0: any callable member (builtins AND user functions from
+         * filesystem-imported modules), not just C builtins */
         if (scope_get(recv.u.obj->module_env->locals, m, &callee_v) &&
-            callee_v.kind == VAL_BUILTIN) {
+            (callee_v.kind == VAL_BUILTIN || callee_v.kind == VAL_FUNC ||
+             callee_v.kind == VAL_CLASS || callee_v.kind == VAL_BOUND)) {
             return sxl_rt_call_value(globals, callee_v, args, n_args, loc, ok);
         }
     }
@@ -4973,6 +5023,13 @@ SxlValue sxl_rt_call_value(SxlScope *globals, SxlValue fn,
             return sxl_conc_coro_from_call(fn, make_none(), false, args, n_args,
                                            NULL, 0, NULL, globals, loc, ok);
         }
+        /* v1.31.0: enforce declared generic annotations on this fallback
+         * path too (env = NULL; enum-tag annotations degrade to unchecked) */
+        if (fn.u.obj->func_node && fn.u.obj->func_node->u.func.type_param_count > 0) {
+            bool gok;
+            sxl_generics_check(fn.u.obj->func_node, args, n_args, NULL, loc, &gok);
+            if (!gok) { *ok = false; return make_none(); }
+        }
         /* v1.14.0: closure with hidden capture params - MAKE_FUNC objects
          * carry func_node == NULL, so this must run before any func_node
          * dereference. Cells come from the object's closure scope. */
@@ -5134,6 +5191,154 @@ SxlScope *sxl_rt_globals_init(void) {
     register_builtins(globals);
     g_rt_globals = globals;
     return globals;
+}
+
+/* ---------- v1.31.0: filesystem module imports (SXP foundation) ----------
+ *
+ * After the builtin module table misses, `import X` resolves from the
+ * filesystem, walking up from the cwd like node_modules:
+ *   ./sxl_modules/X.sx
+ *   ./sxl_modules/X/__init__.sx
+ * Imported modules evaluate in their own globals (builtins registered,
+ * __name__ = module name) and are cached per process run. */
+
+typedef struct FsModuleCache {
+    char *name;
+    SxlValue module;        /* owned */
+    SxlParseResult pr;      /* owns the AST arena the module's functions
+                             * point into - must outlive them */
+    struct FsModuleCache *next;
+} FsModuleCache;
+static FsModuleCache *g_fs_modules = NULL;
+
+static char *fs_read_file(const char *path, size_t *len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0) { fclose(f); return NULL; }
+    char *buf = malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return NULL; }
+    size_t rd = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    buf[rd] = 0;
+    if (len) *len = rd;
+    return buf;
+}
+
+static bool fs_module_exists(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    fclose(f);
+    return true;
+}
+
+static SxlValue fs_import_module(const char *name, SxlEnv *env, bool *ok) {
+    *ok = true;
+    /* cached? */
+    for (FsModuleCache *c = g_fs_modules; c; c = c->next)
+        if (strcmp(c->name, name) == 0) return value_retain(c->module);
+
+    /* resolve the file by walking up from the cwd */
+    char path[1024];
+    char cwd[900];
+    if (!getcwd(cwd, sizeof(cwd))) { *ok = false; return make_none(); }
+    const char *p = cwd;
+    SxlValue out = make_none();
+    bool found = false;
+    for (int up = 0; up < 8 && !found; up++) {
+        snprintf(path, sizeof(path), "%s/sxl_modules/%s.sx", p, name);
+        if (fs_module_exists(path)) { found = true; break; }
+        snprintf(path, sizeof(path), "%s/sxl_modules/%s/__init__.sx", p, name);
+        if (fs_module_exists(path)) { found = true; break; }
+        /* walk one directory up */
+        char *slash = strrchr(p, '/');
+        if (!slash || slash == p) break;
+        *slash = 0;
+    }
+    if (!found) {
+        set_error(g_err.loc, "No module named '%s' (builtin table and sxl_modules)", name);
+        *ok = false;
+        return make_none();
+    }
+
+    size_t len = 0;
+    char *src = fs_read_file(path, &len);
+    if (!src) { set_error(g_err.loc, "cannot read module file '%s'", path); *ok = false; return make_none(); }
+
+    SxlLexResult lex = sxl_lex(src, path);
+    if (lex.error) {
+        set_error(g_err.loc, "syntax error in module '%s': %s", name, lex.error);
+        sxl_lex_free(&lex);
+        *ok = false;
+        return make_none();
+    }
+    SxlParseResult pr = sxl_parse(lex.tokens.items, lex.tokens.count, path);
+    sxl_lex_free(&lex);
+    free(src);   /* safe now: the parser copied identifier text into its arena */
+    if (pr.error.message) {
+        set_error(g_err.loc, "parse error in module '%s': %s", name, pr.error.message);
+        sxl_parse_free(&pr);
+        *ok = false;
+        return make_none();
+    }
+
+    /* module globals: fresh scope + builtins + __name__ */
+    SxlScope *mglobals = scope_new(NULL);
+    register_builtins(mglobals);
+    scope_set(mglobals, "__name__", make_string_c(name));
+    SxlEnv *menv = env_new(mglobals);
+    menv->locals = mglobals;
+
+    bool mok = true;
+    /* fs-imported modules evaluate purely on the tree-walker: their
+     * IrFuncs are built outside the VM's registry lifetime, which the
+     * __top__ VM's dynamic calls cannot reach reliably */
+    int vm_saved = sxl_vm_enabled;
+    sxl_vm_enabled = 0;
+    Flow fl = eval_block(pr.program, menv, &mok);
+    sxl_vm_enabled = vm_saved;
+    (void)fl;
+    if (!mok) {
+        char *msg = NULL;
+        SxlLoc eloc;
+        if (sxl_error_take(&eloc, &msg)) {
+            set_error(g_err.loc, "error loading module '%s': %s", name, msg ? msg : "?");
+            free(msg);
+        } else {
+            set_error(g_err.loc, "error loading module '%s'", name);
+        }
+        sxl_parse_free(&pr);
+        env_free(menv);
+        scope_release(mglobals);
+        *ok = false;
+        return make_none();
+    }
+    /* keep BOTH the globals scope and the AST arena alive: the module's
+     * function values point into the arena and share the scope chain */
+    scope_retain(mglobals);
+    env_free(menv);   /* releases its reference; ours keeps the scope alive */
+    /* wrap as VAL_MODULE whose module_env owns the globals scope */
+    SxlValue v = {0};
+    v.kind = VAL_MODULE;
+    SxlObject *o = obj_new(VAL_MODULE);
+    o->module_env = env_new(NULL);
+    o->module_env->locals = mglobals;
+    o->module_env->globals = mglobals;
+    v.u.obj = o;
+    scope_retain(mglobals);   /* module_env owns it now */
+
+    /* cache: the module value AND its parse result (the AST arena the
+     * module's function values point into lives as long as they do) */
+    FsModuleCache *c = malloc(sizeof(FsModuleCache));
+    c->name = strdup(name);
+    c->module = value_retain(v);
+    c->pr = pr;
+    c->next = g_fs_modules;
+    g_fs_modules = c;
+
+    return v;
 }
 
 bool sxl_error_take(SxlLoc *loc, char **msg) {
@@ -6053,4 +6258,217 @@ static SxlValue sxl_conc_core_method(SxlValue obj, const char *m, SxlValue *args
     set_error(loc, "unsupported method '%s'", m);
     *ok = false;
     return make_none();
+}
+
+/* ---------- v1.31.0: generic annotation enforcement ----------
+ *
+ * Functions declaring type parameters - `def first[T](xs: List[T]) -> T` -
+ * get their annotations ENFORCED at call boundaries on the evaluator:
+ *  - `T` binds to the type-name of the first checked value and every
+ *    later use must conform to that binding;
+ *  - `List[T]` / `Set[T]` / `Tuple[T, ...]` check every element;
+ *  - `Dict[K, V]` checks keys and values separately;
+ *  - `any` accepts anything; concrete names (int, float, string, bool)
+ *    check the value kind; enum constructor names check the tag;
+ *  - unknown annotation names are accepted unchecked (documented).
+ * Functions with type parameters bail IR so enforcement is consistent. */
+
+static const char *sxl_val_kind_name(SxlValue v) {
+    /* same vocabulary as type() minus the class/table lookups: bindings
+     * compare plain kind names */
+    switch (v.kind) {
+        case VAL_NONE:    return "None";
+        case VAL_BOOL:    return "bool";
+        case VAL_INT:     return "int";
+        case VAL_FLOAT:   return "float";
+        case VAL_STRING:  return "string";
+        case VAL_LIST:    return "list";
+        case VAL_TUPLE:   return "tuple";
+        case VAL_DICT:    return "dict";
+        case VAL_SET:     return "set";
+        case VAL_RANGE:   return "range";
+        case VAL_INSTANCE: {
+            if (v.u.obj->cls) {
+                SxlValue tag;
+                if (scope_get(v.u.obj->cls->u.obj->class_env->locals, "__enum_tag__", &tag))
+                    return tag.u.obj->str;
+            }
+            return "instance";
+        }
+        default: return "instance";
+    }
+}
+
+/* find a type-param binding index, or -1 */
+static int sxl_tp_index(char **tpnames, int ntp, const char *name) {
+    for (int i = 0; i < ntp; i++)
+        if (strcmp(tpnames[i], name) == 0) return i;
+    return -1;
+}
+
+static bool sxl_anno_matches(AstNode *anno, SxlValue v, SxlEnv *env,
+                             AstNode *fnode, char **tpnames, int ntp,
+                             char **tpbound, SxlLoc loc, bool *ok) {
+    *ok = true;
+    if (!anno) return true;
+    if (anno->kind == AST_NAME) {
+        const char *nm = anno->u.name.name;
+        if (strcmp(nm, "any") == 0 || strcmp(nm, "object") == 0) return true;
+        if (strcmp(nm, "int") == 0)  return v.kind == VAL_INT || v.kind == VAL_BOOL;
+        if (strcmp(nm, "float") == 0) return v.kind == VAL_FLOAT || v.kind == VAL_INT;
+        if (strcmp(nm, "string") == 0 || strcmp(nm, "str") == 0) return v.kind == VAL_STRING;
+        if (strcmp(nm, "bool") == 0) return v.kind == VAL_BOOL;
+        if (strcmp(nm, "list") == 0) return v.kind == VAL_LIST || v.kind == VAL_TUPLE;
+        if (strcmp(nm, "dict") == 0) return v.kind == VAL_DICT;
+        if (strcmp(nm, "set") == 0)  return v.kind == VAL_SET;
+        int ti = sxl_tp_index(tpnames, ntp, nm);
+        if (ti >= 0) {
+            const char *kn = sxl_val_kind_name(v);
+            if (!tpbound[ti]) {
+                tpbound[ti] = strdup(kn);
+                return true;
+            }
+            return strcmp(tpbound[ti], kn) == 0;
+        }
+        /* enum constructor name in scope: tag check (env may be NULL on
+         * the dynamic-call fallback path) */
+        SxlValue cv;
+        if (env && env_get(env, nm, &cv) && cv.kind == VAL_CLASS) {
+            SxlValue tag;
+            if (scope_get(cv.u.obj->class_env->locals, "__enum_tag__", &tag)) {
+                return value_is_enum_tagged(v) && v.u.obj->cls->u.obj == cv.u.obj;
+            }
+        }
+        return true;   /* unknown annotation names are accepted unchecked */
+    }
+    if (anno->kind == AST_INDEX && anno->u.index.obj->kind == AST_NAME) {
+        const char *ctr = anno->u.index.obj->u.name.name;
+        AstNode *el = anno->u.index.index;
+        if (strcmp(ctr, "List") == 0 || strcmp(ctr, "list") == 0) {
+            if (v.kind != VAL_LIST && v.kind != VAL_TUPLE) return false;
+            for (size_t i = 0; i < v.u.obj->list_count; i++) {
+                bool eok;
+                if (!sxl_anno_matches(el, v.u.obj->list[i], env, fnode, tpnames, ntp,
+                                      tpbound, loc, &eok)) {
+                    set_error(loc, "generic check: element %zu violates the %s element annotation",
+                              i + 1, ctr);
+                    *ok = false;
+                    return false;
+                }
+                if (!eok) {
+                    set_error(loc, "generic check: element %zu violates the %s element annotation",
+                              i + 1, ctr);
+                    *ok = false;
+                    return false;
+                }
+                if (!eok) return false;
+            }
+            return true;
+        }
+        if (strcmp(ctr, "Set") == 0 || strcmp(ctr, "set") == 0) {
+            if (v.kind != VAL_SET) return false;
+            for (size_t i = 0; i < v.u.obj->list_count; i++) {
+                bool eok;
+                if (!sxl_anno_matches(el, v.u.obj->list[i], env, fnode, tpnames, ntp,
+                                      tpbound, loc, &eok)) return false;
+                if (!eok) return false;
+            }
+            return true;
+        }
+        if (strcmp(ctr, "Dict") == 0 || strcmp(ctr, "dict") == 0) {
+            if (v.kind != VAL_DICT) return false;
+            /* Dict[K, V] parses the bracket as AST_TUPLE (parser.c), or a
+             * single AST_NAME for Dict[T] (same T for keys and values) */
+            if (el->kind != AST_TUPLE && el->kind != AST_LIST) {
+                for (size_t i = 0; i < v.u.obj->key_count; i++) {
+                    bool eok;
+                    if (!sxl_anno_matches(el, v.u.obj->keys[i], env, fnode,
+                                          tpnames, ntp, tpbound, loc, &eok)) return false;
+                    if (!eok) return false;
+                    if (!sxl_anno_matches(el, v.u.obj->vals[i], env, fnode,
+                                          tpnames, ntp, tpbound, loc, &eok)) return false;
+                    if (!eok) return false;
+                }
+                return true;
+            }
+            for (size_t i = 0; i < v.u.obj->key_count; i++) {
+                bool eok;
+                if (!sxl_anno_matches(el->u.list.items[0], v.u.obj->keys[i], env,
+                                      fnode, tpnames, ntp, tpbound, loc, &eok)) return false;
+                if (!eok) return false;
+                if (el->u.list.count > 1 &&
+                    !sxl_anno_matches(el->u.list.items[1], v.u.obj->vals[i], env,
+                                      fnode, tpnames, ntp, tpbound, loc, &eok)) return false;
+                if (!eok) return false;
+            }
+            return true;
+        }
+        if (strcmp(ctr, "Tuple") == 0 || strcmp(ctr, "tuple") == 0) {
+            if (v.kind != VAL_LIST && v.kind != VAL_TUPLE) return false;
+            if ((el->kind == AST_TUPLE || el->kind == AST_LIST)) {
+                if (el->u.list.count != v.u.obj->list_count) return false;
+                for (size_t i = 0; i < el->u.list.count; i++) {
+                    bool eok;
+                    if (!sxl_anno_matches(el->u.list.items[i], v.u.obj->list[i], env,
+                                          fnode, tpnames, ntp, tpbound, loc, &eok)) return false;
+                    if (!eok) return false;
+                }
+                return true;
+            }
+            return true;
+        }
+        return true;
+    }
+    return true;   /* unmodelled annotation shapes: accepted */
+}
+
+static bool sxl_generics_check(AstNode *fnode, SxlValue *argvals, int n_args,
+                               SxlEnv *env, SxlLoc loc, bool *ok) {
+    *ok = true;
+    if (!fnode || fnode->u.func.type_param_count == 0) return true;
+    int ntp = (int)fnode->u.func.type_param_count;
+    char **tpbound = calloc((size_t)ntp, sizeof(char *));
+    if (!tpbound) { set_error(loc, "out of memory"); *ok = false; return false; }
+    bool all = true;
+    for (size_t i = 0; i < fnode->u.func.param_count && all; i++) {
+        int idx = (int)i;
+        if (idx >= n_args) break;
+        AstNode *anno = fnode->u.func.param_types ? fnode->u.func.param_types[i] : NULL;
+        if (!anno) continue;
+        bool aok;
+        if (!sxl_anno_matches(anno, argvals[idx], env, fnode,
+                              fnode->u.func.type_params, ntp, tpbound, loc, &aok) || !aok) {
+            const char *pn = fnode->u.func.params[i];
+            set_error(loc, "generic check failed for parameter '%s' (annotation violated)",
+                      pn);
+            *ok = false;
+            all = false;
+        }
+    }
+    /* stash bindings for the return check: encode into a static slot? no -
+     * keep it simple: the return check re-binds from the result itself */
+    for (int i = 0; i < ntp; i++) free(tpbound[i]);
+    free(tpbound);
+    return all;
+}
+
+static bool sxl_generics_ret(AstNode *fnode, SxlValue result, SxlEnv *env,
+                             SxlLoc loc, bool *ok) {
+    *ok = true;
+    if (!fnode || fnode->u.func.type_param_count == 0) return true;
+    if (!fnode->u.func.return_type) return true;
+    int ntp = (int)fnode->u.func.type_param_count;
+    char **tpbound = calloc((size_t)ntp, sizeof(char *));
+    if (!tpbound) return true;
+    bool aok;
+    sxl_anno_matches(fnode->u.func.return_type, result, env, fnode,
+                     fnode->u.func.type_params, ntp, tpbound, loc, &aok);
+    for (int i = 0; i < ntp; i++) free(tpbound[i]);
+    free(tpbound);
+    if (!aok) {
+        set_error(loc, "generic check failed for return value (annotation violated)");
+        *ok = false;
+        return false;
+    }
+    return true;
 }

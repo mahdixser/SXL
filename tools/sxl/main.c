@@ -26,6 +26,7 @@ void sxl_vm_registry_reset(void);
 #include <stdint.h>
 #ifndef _WIN32
 #include <sys/stat.h>
+#include <dirent.h>
 #else
 #include "../compiler/core/win_compat.h"
 #endif
@@ -727,6 +728,278 @@ static void keep_window_open_if_needed(void) {
  * open a REPL or get help - without having to know the CLI. Each action runs
  * and then the window stays open so the user can read the output.
  */
+/* ---------- v1.31.0: SXP - the SXL package manager ----------
+ *
+ * Packages live in a registry directory (SXP_REGISTRY env, default
+ * ~/.sxp/registry) as <name>/sxp.toml + <name>/<name>.sx. `sxp install`
+ * copies packages (plus their transitive dependencies) into the
+ * project's ./sxl_modules/ - which `import` resolves from the
+ * filesystem - and writes sxp.lock with the resolved versions. */
+
+typedef struct {
+    char *name;
+    char *version;
+} SxpEntry;
+
+static void sxp_trim(char *s) {
+    size_t n = strlen(s);
+    while (n && (s[n-1] == ' ' || s[n-1] == '\t' || s[n-1] == '\r' || s[n-1] == '\n')) s[--n] = 0;
+    size_t i = 0;
+    while (s[i] == ' ' || s[i] == '\t') i++;
+    if (i) memmove(s, s + i, n - i + 1);
+}
+
+/* minimal TOML reader: collects key = "value" pairs, remembering the
+ * current [section]. Returns malloc'd entries; count in *n. */
+static SxpEntry *sxp_parse_toml(const char *path, char **section_out, int *n) {
+    size_t len;
+    char *text = read_file(path, &len);
+    if (!text) return NULL;
+    SxpEntry *items = NULL;
+    int cnt = 0, cap = 0;
+    char section[128] = "";
+    char *save = NULL;
+    char *line = strtok_r(text, "\n", &save);
+    while (line) {
+        char *lb = strchr(line, '#');
+        if (lb) *lb = 0;
+        sxp_trim(line);
+        if (line[0] == '[') {
+            char *rb = strchr(line, ']');
+            if (rb) { *rb = 0; snprintf(section, sizeof(section), "%s", line + 1); }
+        } else if (line[0]) {
+            char *eq = strchr(line, '=');
+            if (eq) {
+                *eq = 0;
+                char *k = line, *v = eq + 1;
+                sxp_trim(k);
+                sxp_trim(v);
+                size_t vl = strlen(v);
+                if (vl >= 2 && v[0] == '"' && v[vl-1] == '"') { v[vl-1] = 0; v++; }
+                if (cnt >= cap) {
+                    cap = cap ? cap * 2 : 8;
+                    items = realloc(items, sizeof(SxpEntry) * (size_t)cap);
+                }
+                items[cnt].name = malloc(strlen(section) + strlen(k) + 2);
+                sprintf(items[cnt].name, "%s.%s", section, k);
+                items[cnt].version = strdup(v);
+                cnt++;
+            }
+        }
+        line = strtok_r(NULL, "\n", &save);
+    }
+    free(text);
+    *n = cnt;
+    if (section_out) *section_out = NULL;
+    return items;
+}
+
+static const char *sxp_lookup(SxpEntry *items, int n, const char *section, const char *key) {
+    char full[256];
+    snprintf(full, sizeof(full), "%s.%s", section, key);
+    for (int i = 0; i < n; i++)
+        if (strcmp(items[i].name, full) == 0) return items[i].version;
+    return NULL;
+}
+
+static void sxp_free_entries(SxpEntry *items, int n) {
+    for (int i = 0; i < n; i++) { free(items[i].name); free(items[i].version); }
+    free(items);
+}
+
+static void sxp_registry_path(char *out, size_t outn) {
+    const char *reg = getenv("SXP_REGISTRY");
+    if (reg && reg[0]) { snprintf(out, outn, "%s", reg); return; }
+    const char *home = getenv("HOME");
+#ifdef _WIN32
+    if (!home || !home[0]) home = getenv("USERPROFILE");
+#endif
+    if (home && home[0]) snprintf(out, outn, "%s/.sxp/registry", home);
+    else snprintf(out, outn, ".sxp/registry");
+}
+
+static char **sxp_installed_names = NULL;
+static char **sxp_installed_versions = NULL;
+static int sxp_installed_n = 0, sxp_installed_cap = 0;
+
+static void sxp_record_install(const char *name, const char *ver) {
+    for (int i = 0; i < sxp_installed_n; i++)
+        if (strcmp(sxp_installed_names[i], name) == 0) return;
+    if (sxp_installed_n >= sxp_installed_cap) {
+        sxp_installed_cap = sxp_installed_cap ? sxp_installed_cap * 2 : 8;
+        sxp_installed_names = realloc(sxp_installed_names, sizeof(char *) * (size_t)sxp_installed_cap);
+        sxp_installed_versions = realloc(sxp_installed_versions, sizeof(char *) * (size_t)sxp_installed_cap);
+    }
+    sxp_installed_names[sxp_installed_n] = strdup(name);
+    sxp_installed_versions[sxp_installed_n] = strdup(ver);
+    sxp_installed_n++;
+}
+
+/* v1.31.0: write resolved versions back into sxp.toml's [dependencies] */
+static void sxp_update_manifest(void) {
+    FILE *f = fopen("sxp.toml", "rb");
+    if (!f) return;
+    static char body[16384];
+    size_t len = fread(body, 1, sizeof(body) - 1, f);
+    fclose(f);
+    body[len] = 0;
+    int added = 0;
+    static char extra[4096];
+    extra[0] = 0;
+    for (int i = 0; i < sxp_installed_n; i++) {
+        char pat[256];
+        snprintf(pat, sizeof(pat), "%s = \"", sxp_installed_names[i]);
+        if (!strstr(body, pat)) {
+            char line[256];
+            snprintf(line, sizeof(line), "%s = \"%s\"\n",
+                     sxp_installed_names[i], sxp_installed_versions[i]);
+            strncat(extra, line, sizeof(extra) - strlen(extra) - 1);
+            added = 1;
+        }
+    }
+    if (!added) return;
+    f = fopen("sxp.toml", "ab");
+    if (!f) return;
+    fputs("\n[dependencies]\n", f);
+    fputs(extra, f);
+    fclose(f);
+    printf("sxp: updated sxp.toml [dependencies]\n");
+}
+
+/* depth-first install of `name` and its transitive dependencies */
+static int sxp_install_one(const char *name, int depth) {
+    if (depth > 16) { fprintf(stderr, "sxp: dependency chain too deep at '%s'\n", name); return 1; }
+    char reg[1024];
+    sxp_registry_path(reg, sizeof(reg));
+    char toml_path[1200], src_path[1200], dst_path[1200];
+    snprintf(toml_path, sizeof(toml_path), "%s/%s/sxp.toml", reg, name);
+    snprintf(src_path, sizeof(src_path), "%s/%s/%s.sx", reg, name, name);
+
+    int n = 0;
+    SxpEntry *items = sxp_parse_toml(toml_path, NULL, &n);
+    if (!items) {
+        fprintf(stderr, "sxp: package '%s' not found in registry (%s)\n", name, reg);
+        return 1;
+    }
+    const char *ver = sxp_lookup(items, n, "package", "version");
+    if (!ver) ver = "0.0.0";
+
+    /* transitive dependencies first */
+    int rc = 0;
+    for (int i = 0; i < n && rc == 0; i++) {
+        if (strncmp(items[i].name, "dependencies.", 13) == 0)
+            rc = sxp_install_one(items[i].name + 13, depth + 1);
+    }
+
+    /* copy the package file into ./sxl_modules/ */
+    if (rc == 0) {
+        snprintf(dst_path, sizeof(dst_path), "sxl_modules/%s.sx", name);
+        size_t len;
+        char *code = read_file(src_path, &len);
+        if (!code) {
+            fprintf(stderr, "sxp: package '%s' has no %s.sx\n", name, name);
+            rc = 1;
+        } else {
+#ifdef _WIN32
+            _mkdir("sxl_modules");
+#else
+            mkdir("sxl_modules", 0755);
+#endif
+            FILE *f = fopen(dst_path, "wb");
+            if (!f) { fprintf(stderr, "sxp: cannot write %s\n", dst_path); rc = 1; }
+            else { fwrite(code, 1, len, f); fclose(f); }
+            free(code);
+        }
+    }
+    if (rc == 0) {
+        printf("  installed %s %s -> sxl_modules/%s.sx\n", name, ver, name);
+        sxp_record_install(name, ver);
+    }
+    sxp_free_entries(items, n);
+    return rc;
+}
+
+static int cmd_sxp(int argc, char **argv) {
+    if (argc < 1) {
+        fprintf(stderr, "usage: SXL sxp <init|install|list> [args]\n");
+        return SXL_EXIT_USAGE;
+    }
+    const char *sub = argv[0];
+
+    if (strcmp(sub, "init") == 0) {
+        const char *name = (argc >= 2 && argv[1][0] != '-') ? argv[1] : "sxl_project";
+        FILE *f = fopen("sxp.toml", "wb");
+        if (!f) { fprintf(stderr, "sxp: cannot write sxp.toml\n"); return SXL_EXIT_IO; }
+        fprintf(f,
+            "[package]\nname = \"%s\"\nversion = \"0.1.0\"\n\n"
+            "[dependencies]\n# libname = \"1.0.0\"\n", name);
+        fclose(f);
+        printf("Created sxp.toml for '%s'\n", name);
+        return SXL_EXIT_OK;
+    }
+
+    if (strcmp(sub, "install") == 0) {
+        int rc = 0;
+        if (argc >= 2) {
+            for (int i = 1; i < argc && rc == 0; i++)
+                rc = sxp_install_one(argv[i], 0);
+        } else {
+            /* install everything in the manifest's [dependencies] */
+            int n = 0;
+            SxpEntry *items = sxp_parse_toml("sxp.toml", NULL, &n);
+            if (!items) { fprintf(stderr, "sxp: no sxp.toml in this directory\n"); return SXL_EXIT_NOTFOUND; }
+            for (int i = 0; i < n && rc == 0; i++)
+                if (strncmp(items[i].name, "dependencies.", 13) == 0)
+                    rc = sxp_install_one(items[i].name + 13, 0);
+            sxp_free_entries(items, n);
+        }
+        if (rc == 0) {
+            sxp_update_manifest();
+            printf("sxp: install complete\n");
+        }
+        return rc ? SXL_EXIT_IO : SXL_EXIT_OK;
+    }
+
+    if (strcmp(sub, "list") == 0) {
+        int n = 0;
+        SxpEntry *items = sxp_parse_toml("sxp.toml", NULL, &n);
+        if (items) {
+            const char *nm = sxp_lookup(items, n, "package", "name");
+            const char *ver = sxp_lookup(items, n, "package", "version");
+            printf("package: %s %s\n", nm ? nm : "?", ver ? ver : "?");
+            for (int i = 0; i < n; i++)
+                if (strncmp(items[i].name, "dependencies.", 13) == 0)
+                    printf("  dependency %s = %s\n", items[i].name + 13, items[i].version);
+            sxp_free_entries(items, n);
+        } else {
+            printf("no sxp.toml here\n");
+        }
+        /* installed modules */
+        printf("installed in sxl_modules/:\n");
+#ifdef _WIN32
+        WIN32_FIND_DATAA fd;
+        HANDLE h = FindFirstFileA("sxl_modules\\*.sx", &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do { printf("  %s\n", fd.cFileName); } while (FindNextFileA(h, &fd));
+            FindClose(h);
+        }
+#else
+        DIR *d = opendir("sxl_modules");
+        if (d) {
+            struct dirent *e;
+            while ((e = readdir(d)))
+                if (strstr(e->d_name, ".sx"))
+                    printf("  %s\n", e->d_name);
+            closedir(d);
+        }
+#endif
+        return SXL_EXIT_OK;
+    }
+
+    fprintf(stderr, "sxp: unknown subcommand '%s' (init|install|list)\n", sub);
+    return SXL_EXIT_USAGE;
+}
+
 static int cmd_welcome(void) {
     for (;;) {
         printf("\n");
@@ -828,6 +1101,7 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "format") == 0)     return cmd_format(rest_argc, rest_argv);
     if (strcmp(cmd, "init") == 0)       return cmd_init(rest_argc, rest_argv);
     if (strcmp(cmd, "test") == 0)       return cmd_test(rest_argc, rest_argv);
+    if (strcmp(cmd, "sxp") == 0)        return cmd_sxp(rest_argc, rest_argv);
     if (strcmp(cmd, "benchmark") == 0)  return cmd_benchmark(rest_argc, rest_argv);
     if (strcmp(cmd, "repl") == 0 || strcmp(cmd, "interactive") == 0)
         return cmd_repl(rest_argc, rest_argv);

@@ -1,0 +1,89 @@
+# v1.31.0 - generics: declared type parameters with enforced annotations
+passed = 0
+failed = 0
+
+def expect(name, actual, expected):
+    global passed, failed
+    if actual == expected:
+        passed = passed + 1
+    else:
+        failed = failed + 1
+        print("FAIL " + name + ": got " + str(actual) + " want " + str(expected))
+
+def expect_true(name, cond):
+    global passed, failed
+    if cond:
+        passed = passed + 1
+    else:
+        failed = failed + 1
+        print("FAIL " + name)
+
+# ---- 1. concrete annotations on generic functions are enforced ----
+def clamp[T](x: int, lo: int, hi: int) -> int:
+    if x < lo:
+        return lo
+    if x > hi:
+        return hi
+    return x
+
+expect("valid call", clamp(7, 0, 10), 7)
+expect("clamps low", clamp(-3, 0, 10), 0)
+expect("clamps high", clamp(99, 0, 10), 10)
+
+# ---- 2. List[T] binds T and enforces element consistency ----
+def first[T](xs: List[T]) -> T:
+    return xs[0]
+
+expect("ints", first([1, 2, 3]), 1)
+expect("strings", first(["a", "b"]), "a")
+expect("nested lists", first([[1], [2]]), [1])
+
+# ---- 3. generic violation is a runtime error, catchable ----
+def safe_first(xs):
+    try:
+        return first(xs)
+    except:
+        return "rejected"
+
+expect("mixed types rejected", safe_first([1, "x", 2]), "rejected")
+expect("non-list rejected", safe_first(42), "rejected")
+expect("empty list raises (index error caught)", safe_first([]), "rejected")
+
+# ---- 4. Dict[K, V] checks keys and values ----
+def lookup[K, V](d: Dict[K, V], k: K) -> V:
+    return d[k]
+
+expect("dict lookup", lookup({"a": 1, "b": 2}, "b"), 2)
+
+# ---- 5. multiple type parameters stay independent ----
+def pair_types[A, B](a: A, b: B) -> string:
+    return type(a) + "/" + type(b)
+
+expect("two params", pair_types(1, "x"), "int/string")
+
+# ---- 6. any accepts everything ----
+def show_any[T](x: any) -> string:
+    return str(x)
+
+expect("any int", show_any(5), "5")
+expect("any list", show_any([1]), "[1]")
+
+# ---- 7. Set[T] element checks ----
+def set_ok[S](s: Set[S]) -> S:
+    for item in s:
+        return item
+    return None
+
+expect("set element", set_ok({10, 20}), 10)
+
+# ---- 8. non-generic functions are unaffected ----
+def plain(x):
+    return x * 2
+
+expect("plain fn", plain("ab"), "abab")
+
+print("GENERICS TESTS: " + str(passed) + " passed, " + str(failed) + " failed")
+if failed > 0:
+    print("TEST SUITE FAILED")
+else:
+    print("ALL TESTS PASSED")

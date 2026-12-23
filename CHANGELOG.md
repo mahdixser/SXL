@@ -4,6 +4,47 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.31.0] - 2026-12-23
+
+### generics (declared type parameters, enforced annotations) + SXP package manager
+
+**Generics**
+- `def first[T](xs: List[T]) -> T:` - declared type parameters with
+  annotations ENFORCED at call boundaries: `T` binds to the first checked
+  value's type name and every later use must conform (mixed
+  `[1, "x", 2]` fails loudly and catchably), `List[T]`/`Set[T]` check
+  every element, `Dict[K, V]` checks keys and values separately,
+  `Tuple[A, B]` checks arity and slots, `any` accepts anything, concrete
+  names (int/float/string/bool) check kinds, and enum constructor names
+  check the tag. Multiple parameters stay independent.
+- Enforcement happens on BOTH call paths (the evaluator and the VM's
+  dynamic-call fallback) and functions declaring type parameters bail IR
+  lowering so no native path can skip the checks.
+- 15 assertions in tests/test_v131_gen.sx with backend agreement across
+  evaluator/VM x3/JIT.
+
+**SXP - the package manager**
+- `sxl sxp init|install|list`: packages live in a registry directory
+  (SXP_REGISTRY env or ~/.sxp/registry) as <name>/sxp.toml +
+  <name>/<name>.sx; install copies packages AND their transitive
+  dependencies into ./sxl_modules/ and records resolved versions back
+  into the manifest's [dependencies].
+- The foundation `import` needed: filesystem module resolution - after
+  the builtin table misses, `import X` walks up from the cwd to
+  sxl_modules/X.sx or sxl_modules/X/__init__.sx, evaluates the file in
+  its own globals (builtins registered, __name__ set), caches it per
+  process, and errors loudly when nothing matches.
+- Module lifecycle fixes uncovered by real e2e runs: the lexer's tokens
+  point into the source (kept alive through parse), the module's AST
+  arena must outlive its function values (parse result now lives in the
+  module cache), the globals scope is retained past env_free, fs-imported
+  modules stay on the tree-walker (their IrFuncs are built outside the
+  VM registry lifetime), and the VM's module-method dispatch accepts ANY
+  callable member, not just C builtins. fs.write now creates missing
+  parent directories.
+- Makefile e2e: init/install/transitive-dep/list against a throwaway
+  registry. Matrix 67 PASS / 0 FAIL.
+
 ## [1.30.0] - 2026-12-23
 
 ### compression module: hand-rolled DEFLATE + gzip (zero dependencies)

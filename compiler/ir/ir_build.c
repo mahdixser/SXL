@@ -2963,6 +2963,9 @@ IrFunc *sxl_ir_build_func_caps(AstNode *func_node, char **caps_names, s32 n_caps
     if (!func_node || func_node->kind != AST_FUNC) return NULL;
     if (!sxl_vm_enabled) return NULL;
     if (func_node->u.func.is_async) return NULL;
+    /* v1.31.0: generic functions keep their call-boundary checks on the
+     * evaluator - lowering would skip enforcement */
+    if (func_node->u.func.type_param_count > 0) return NULL;
     /* v1.14.0: literal default parameters are supported end to end
      * (sxl_vm_call fills missing trailing args at call time, the exact
      * evaluator semantics); non-literal defaults keep bailing honestly. */

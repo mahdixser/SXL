@@ -256,6 +256,20 @@ static AstNode *parse_func(Parser *p, bool is_async) {
     const SxlToken *t = expect(p, T_NAME, "function name");
     AstNode *n = ast_func(p->arena, t->name, t->name_len, loc);
     n->u.func.is_async = is_async;
+    /* v1.31.0: declared type parameters - `def f[T, U](...)` */
+    if (match(p, T_LBRACKET)) {
+        while (!check(p, T_RBRACKET) && !p->had_error) {
+            const SxlToken *tp = expect(p, T_NAME, "type parameter name");
+            if (n->u.func.type_param_count >= n->u.func.type_param_cap) {
+                n->u.func.type_param_cap = n->u.func.type_param_cap ? n->u.func.type_param_cap * 2 : 4;
+                n->u.func.type_params = realloc(n->u.func.type_params,
+                    n->u.func.type_param_cap * sizeof(char *));
+            }
+            n->u.func.type_params[n->u.func.type_param_count++] = ast_strdup(p->arena, tp->name, tp->name_len);
+            if (!match(p, T_COMMA)) break;
+        }
+        expect(p, T_RBRACKET, "']'");
+    }
     parse_params(p, n);
     /* v1.29.0: `def name(self)` with no colon/body is an ABSTRACT method -
      * only meaningful inside a trait, where it becomes a requirement */

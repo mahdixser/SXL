@@ -213,6 +213,35 @@ are soft keywords: code that uses them as identifiers (like `re.match`)
 keeps working. These constructs run on the evaluator; sync code keeps its
 full VM/JIT speed and `sxl build` rejects them loudly for now.
 
+### generic functions (v1.31)
+
+```python
+def first[T](xs: List[T]) -> T:
+    return xs[0]
+
+first([1, 2, 3])    # 1 - T binds to int
+first([1, "x"])     # runtime error: element 2 violates the List element annotation
+```
+
+Functions may declare type parameters in `[...]` after the name. When
+they do, their annotations are enforced at every call: `T` binds to the
+first checked value and must stay consistent, `List[T]`/`Set[T]`/
+`Dict[K, V]`/`Tuple[A, B]` recurse into their elements, `any` accepts
+everything, and concrete names check kinds. Checks run on the evaluator
+and the VM's dynamic-call fallback; native lowering skips them
+consistently (generic functions never lower to IR).
+
+### filesystem imports (v1.31)
+
+```python
+import mymod   # resolved from ./sxl_modules/mymod.sx (walking up like node_modules)
+```
+
+After the builtin module table, imports resolve from `sxl_modules/` -
+that is where `sxl sxp install` puts packages. Imported modules evaluate
+in their own globals with `__name__` set, are cached per process, and
+work exactly like builtin module namespaces.
+
 ### `import`
 
 ```python

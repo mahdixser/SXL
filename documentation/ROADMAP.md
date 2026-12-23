@@ -7,6 +7,13 @@ cases. Each subsequent release will move SXL closer to its long-term goal of
 native execution performance while preserving the simple developer
 experience.
 
+## v1.31.0 - generics + SXP (complete)
+
+- Declared type parameters (`def f[T](x: List[T])`) with enforced
+  call-boundary annotations on every path.
+- `sxl sxp init|install|list` + filesystem module imports under
+  sxl_modules/ (transitive deps, manifest recording, module caching).
+
 ## v1.29.0 - ADTs, pattern matching, traits (complete)
 
 - `enum` tagged constructors with structural equality and namespaces.

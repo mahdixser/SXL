@@ -161,6 +161,11 @@ struct AstNode {
              * evaluator ignores them. */
             AstNode **param_types; /* parallel to params; NULL when unannotated */
             AstNode  *return_type; /* NULL when absent */
+            /* v1.31.0: declared type parameters - `def f[T, U](...)`.
+             * When present, the evaluator enforces the generic annotations
+             * at call boundaries; IR lowering bails so enforcement is
+             * consistent on every path. */
+            char **type_params; size_t type_param_count, type_param_cap;
         } func;
 
         struct {

@@ -5,7 +5,7 @@
 # only third-party API used at runtime is the platform socket API for the
 # `network` module, which is part of libc on Linux and ws2_32 on Windows.
 
-VERSION := 1.30.0
+VERSION := 1.31.0
 
 CC      ?= gcc
 CFLAGS  ?= -std=c17 -D_GNU_SOURCE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-but-set-variable -Wno-unused-result -Wno-unused-function -Icompiler -Icompiler/lexer -Icompiler/ast -Icompiler/parser -Icompiler/semantic -Icompiler/codegen -Icompiler/ir -Icompiler/jit -Icompiler/core -Itools/sxl
@@ -91,6 +91,9 @@ sxl.exe: $(SRC)
 # compiler appends program payloads to. Contains evaluator, VM, JIT
 # helpers, arena and boot loader; NO compiler, NO generated code.
 SXLRT_SRC = \
+    compiler/lexer/lexer.c \
+    compiler/ast/ast.c \
+    compiler/parser/parser.c \
     compiler/semantic/eval.c \
     compiler/semantic/sxl_conc_rt.c \
     compiler/semantic/sxl_deflate.c \
@@ -190,6 +193,7 @@ test: $(BIN) $(BINRT)
 	# v1.13.0: disassembly-level encoding tests (C7/0 imm32 form, frame
 	# SIB+disp32 loads, mov_rr elimination) - exact byte assertions
 	$(CC) $(CFLAGS) -w -o /tmp/sxl_enc_test tests/encoding_test.c \
+	    compiler/lexer/lexer.c compiler/ast/ast.c compiler/parser/parser.c \
 	    compiler/semantic/eval.c compiler/semantic/sxl_conc_rt.c \
 	    compiler/semantic/sxl_deflate.c \
 	    compiler/ir/vm.c compiler/ir/ir_build.c \
@@ -296,6 +300,31 @@ test: $(BIN) $(BINRT)
 	    { echo "[FAIL] comp output diverges (mode '$$m')"; exit 1; }; \
 	done; \
 	echo "[PASS] backend agreement (evaluator/VM x3/JIT) on tests/test_v130_comp.sx"
+	# v1.31.0: generics + SXP. The generics file is deterministic; the SXP
+	# file writes its sxl_modules into a temp dir. The sxp CLI itself gets
+	# an end-to-end block against a throwaway registry.
+	./$(BIN) test tests/test_v131_gen.sx
+	@for m in "" "--no-vm" "--opt=0" "--opt=2" "--jit"; do \
+	  ./$(BIN) run tests/test_v131_gen.sx $$m > /tmp/sxl_v131_ref.out || \
+	    { echo "[FAIL] gen under mode '$$m'"; exit 1; }; \
+	  ./$(BIN) run tests/test_v131_gen.sx > /tmp/sxl_v131_base.out; \
+	  diff -q /tmp/sxl_v131_ref.out /tmp/sxl_v131_base.out >/dev/null || \
+	    { echo "[FAIL] gen output diverges (mode '$$m')"; exit 1; }; \
+	done; \
+	echo "[PASS] backend agreement (evaluator/VM x3/JIT) on tests/test_v131_gen.sx"
+	rm -rf /tmp/sxl_v131 && mkdir -p /tmp/sxl_v131 && cd /tmp/sxl_v131 && \
+	  $(CURDIR)/$(BIN) test $(CURDIR)/tests/test_v131_sxp.sx
+	mkdir -p /tmp/sxl_v131/reg/mathlib /tmp/sxl_v131/reg/strkit && \
+	  printf '[package]\nname = "mathlib"\nversion = "1.2.0"\n\n[dependencies]\n' > /tmp/sxl_v131/reg/mathlib/sxp.toml && \
+	  printf 'def add(a, b):\n    return a + b\n' > /tmp/sxl_v131/reg/mathlib/mathlib.sx && \
+	  printf '[package]\nname = "strkit"\nversion = "0.3.1"\n\n[dependencies]\nmathlib = "1.2.0"\n' > /tmp/sxl_v131/reg/strkit/sxp.toml && \
+	  printf 'import mathlib\ndef shout(s):\n    return mathlib.add(len(s), 1)\n' > /tmp/sxl_v131/reg/strkit/strkit.sx && \
+	  cd /tmp/sxl_v131 && $(CURDIR)/$(BIN) sxp init demo && \
+	  SXP_REGISTRY=/tmp/sxl_v131/reg $(CURDIR)/$(BIN) sxp install strkit && \
+	  printf 'import strkit\nimport mathlib\nr = mathlib.add(2, 3) + strkit.shout("ab")\nif r != 8:\n    raise "sxp e2e failed"\nprint("sxp e2e ok")\n' > /tmp/sxl_v131/main.sx && \
+	  cd /tmp/sxl_v131 && $(CURDIR)/$(BIN) main.sx | grep -q "sxp e2e ok" && \
+	  cd /tmp/sxl_v131 && $(CURDIR)/$(BIN) sxp list | grep -q "mathlib.sx" && \
+	  echo "[PASS] sxp init/install/transitive-dep/list e2e"
 
 clean:
 	rm -f $(BIN) $(OBJ)

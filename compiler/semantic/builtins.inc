@@ -555,9 +555,28 @@ static SxlValue fs_read(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nk
     free(buf);
     return v;
 }
+/* v1.31.0: create every missing parent directory of `path` (both sides) */
+static void fs_mkdir_parents(const char *path) {
+    char tmp[1024];
+    size_t n = strlen(path);
+    if (n >= sizeof(tmp)) return;
+    memcpy(tmp, path, n + 1);
+    for (size_t i = 1; i < n; i++) {
+        if (tmp[i] != '/' && tmp[i] != '\\') continue;
+        tmp[i] = 0;
+#ifdef _WIN32
+        _mkdir(tmp);
+#else
+        mkdir(tmp, 0755);
+#endif
+        tmp[i] = '/';
+    }
+}
+
 static SxlValue fs_write(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
     (void)env; (void)kw; (void)nkw;
     if (n < 2 || args[0].kind != VAL_STRING || args[1].kind != VAL_STRING) { *ok = false; return make_none(); }
+    fs_mkdir_parents(args[0].u.obj->str);
     FILE *f = fopen(args[0].u.obj->str, "wb");
     if (!f) { set_error(g_err.loc, "Cannot write file: %s", args[0].u.obj->str); *ok = false; return make_none(); }
     fwrite(args[1].u.obj->str, 1, args[1].u.obj->str_len, f);
@@ -3187,6 +3206,10 @@ static SxlScope *make_compression_module(void) {
     return m;
 }
 
+/* v1.31.0: filesystem module resolver (defined in eval.c, after this
+ * include point) - the fallback behind SXP installs */
+static SxlValue fs_import_module(const char *name, SxlEnv *env, bool *ok);
+
 static SxlValue import_module(const char *name, SxlEnv *env, bool *ok) {
     (void)env;
     *ok = true;
@@ -3215,7 +3238,12 @@ static SxlValue import_module(const char *name, SxlEnv *env, bool *ok) {
     else if (strcmp(name, "asyncio") == 0)    m = make_asyncio_module();
     else if (strcmp(name, "compression") == 0) m = make_compression_module();
     else {
-        set_error(g_err.loc, "No module named '%s'", name);
+        /* v1.31.0: not a builtin module - resolve from the filesystem
+         * (sxl_modules/), which is where SXP installs packages */
+        bool fok;
+        SxlValue fv = fs_import_module(name, env, &fok);
+        if (fok) return fv;
+        set_error(g_err.loc, "No module named '%s' (builtin table and sxl_modules/)", name);
         *ok = false;
         return make_none();
     }
