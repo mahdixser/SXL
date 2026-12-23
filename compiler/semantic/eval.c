@@ -223,11 +223,10 @@ static void *sxl_memmem(const void *haystack, size_t haystack_len,
 }
 #define memmem sxl_memmem
 
-/* vasprintf is a glibc extension. MinGW-w64 (ucrt) declares it under
- * _GNU_SOURCE but llvm-mingw does not; a matching prototype plus a plain
- * (non-static) definition works under both. */
-int vasprintf(char **strp, const char *fmt, va_list ap);
-int vasprintf(char **strp, const char *fmt, va_list ap) {
+/* vasprintf is a glibc extension. llvm-mingw's ucrt headers may already
+ * declare it, so we define our own under a distinct name and alias -
+ * never redefining whatever the toolchain declares. */
+static int sxl_vasprintf(char **strp, const char *fmt, va_list ap) {
     va_list ap2;
     va_copy(ap2, ap);
     int n = vsnprintf(NULL, 0, fmt, ap2);
@@ -239,6 +238,7 @@ int vasprintf(char **strp, const char *fmt, va_list ap) {
     *strp = buf;
     return n;
 }
+#define vasprintf sxl_vasprintf
 #endif
 
 static void set_error(SxlLoc loc, const char *fmt, ...) {
