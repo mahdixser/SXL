@@ -5,7 +5,7 @@
 # only third-party API used at runtime is the platform socket API for the
 # `network` module, which is part of libc on Linux and ws2_32 on Windows.
 
-VERSION := 1.29.0
+VERSION := 1.30.0
 
 CC      ?= gcc
 CFLAGS  ?= -std=c17 -D_GNU_SOURCE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-but-set-variable -Wno-unused-result -Wno-unused-function -Icompiler -Icompiler/lexer -Icompiler/ast -Icompiler/parser -Icompiler/semantic -Icompiler/codegen -Icompiler/ir -Icompiler/jit -Icompiler/core -Itools/sxl
@@ -46,6 +46,7 @@ SRC = \
     compiler/semantic/typecheck.c \
     compiler/semantic/borrow.c \
     compiler/semantic/sxl_conc_rt.c \
+    compiler/semantic/sxl_deflate.c \
     compiler/codegen/c_emit.c \
     compiler/core/aot_boot.c \
     compiler/semantic/eval.c \
@@ -92,6 +93,7 @@ sxl.exe: $(SRC)
 SXLRT_SRC = \
     compiler/semantic/eval.c \
     compiler/semantic/sxl_conc_rt.c \
+    compiler/semantic/sxl_deflate.c \
     compiler/ir/vm.c \
     compiler/jit/jit.c \
     compiler/ir/ir_build.c \
@@ -189,6 +191,7 @@ test: $(BIN) $(BINRT)
 	# SIB+disp32 loads, mov_rr elimination) - exact byte assertions
 	$(CC) $(CFLAGS) -w -o /tmp/sxl_enc_test tests/encoding_test.c \
 	    compiler/semantic/eval.c compiler/semantic/sxl_conc_rt.c \
+	    compiler/semantic/sxl_deflate.c \
 	    compiler/ir/vm.c compiler/ir/ir_build.c \
 	    compiler/ir/opt.c compiler/semantic/type.c compiler/core/sxl_arena.c $(LDLIBS)
 	/tmp/sxl_enc_test | tail -1
@@ -281,6 +284,18 @@ test: $(BIN) $(BINRT)
 	./$(BIN) run tests/test_v129_adt_err.sx >/dev/null 2>&1 && \
 	  { echo "[FAIL] trait non-conformance accepted"; exit 1; }; \
 	echo "[PASS] tests/test_v129_adt_err.sx raises (interp)"
+	# v1.30.0: compression - hand-rolled DEFLATE/gzip (round trips,
+	# container magic, binary safety, CRC32, corrupt-input contract).
+	# Deterministic: must agree across evaluator/VM x3/JIT.
+	./$(BIN) test tests/test_v130_comp.sx
+	@for m in "" "--no-vm" "--opt=0" "--opt=2" "--jit"; do \
+	  ./$(BIN) run tests/test_v130_comp.sx $$m > /tmp/sxl_v130_ref.out || \
+	    { echo "[FAIL] comp under mode '$$m'"; exit 1; }; \
+	  ./$(BIN) run tests/test_v130_comp.sx > /tmp/sxl_v130_base.out; \
+	  diff -q /tmp/sxl_v130_ref.out /tmp/sxl_v130_base.out >/dev/null || \
+	    { echo "[FAIL] comp output diverges (mode '$$m')"; exit 1; }; \
+	done; \
+	echo "[PASS] backend agreement (evaluator/VM x3/JIT) on tests/test_v130_comp.sx"
 
 clean:
 	rm -f $(BIN) $(OBJ)

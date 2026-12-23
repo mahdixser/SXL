@@ -4,6 +4,32 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.30.0] - 2026-12-23
+
+### compression module: hand-rolled DEFLATE + gzip (zero dependencies)
+
+- **`import compression`** with `gzip(data)` / `gunzip(bytes)` /
+  `deflate(data)` / `inflate(bytes)` / `crc32(bytes)` - byte buffers are
+  SXL strings (binary-safe: NUL bytes round-trip).
+- The compressor is a greedy LZ77 (32 KiB window, hash chains over
+  3-byte prefixes) emitting fixed-Huffman blocks; the decompressor is a
+  FULL inflate (stored / fixed / dynamic blocks), so real gzip files
+  decode correctly.
+- **Cross-validated both ways against the system zlib**: `gunzip` decodes
+  files produced by the gzip CLI, and zlib.decompress accepts SXL's
+  deflate output byte-for-byte. Two spec bugs were caught by exactly
+  this cross-check and fixed: Huffman codes (literal/length AND the
+  5-bit distance code) must be written bit-reversed (MSB-first per
+  code, LSB-first per stream), which hand-rolled encoders get wrong
+  silently.
+- gzip container: RFC 1952 header with MTIME=0 (deterministic output),
+  CRC32 + ISIZE trailer validated on decode - corrupt input raises a
+  catchable runtime error.
+- Matrix: 65 PASS / 0 FAIL incl. tests/test_v130_comp.sx (17 assertions)
+  with backend agreement across evaluator/VM x3/JIT; the codec ships in
+  sxlrt, so AOT binaries have it too.
+- Recorded follow-up: zip archive support (store + deflate entries).
+
 ## [1.29.0] - 2026-12-23
 
 ### ADTs: user-defined enums + match/case + traits (the second language gap, closed)

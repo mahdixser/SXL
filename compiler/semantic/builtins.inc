@@ -3067,6 +3067,126 @@ static void register_builtins(SxlScope *globals) {
 
 /* ---------- module loader ---------- */
 
+/* ---------- compression module (v1.30.0) ----------
+ *
+ * Hand-rolled DEFLATE (RFC 1951) + gzip container (RFC 1952) - zero
+ * dependencies, identical behavior on Windows and Linux. Byte buffers
+ * are SXL strings. The compressor uses fixed-Huffman LZ77; the
+ * decompressor implements full inflate (stored/fixed/dynamic), so real
+ * gzip files decode correctly. */
+
+#include "sxl_deflate.h"
+
+static SxlValue bi_comp_gzip(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    SxlLoc loc = g_err.loc;
+    if (n != 1 || args[0].kind != VAL_STRING) {
+        set_error(loc, "compression.gzip() expects a string (bytes)");
+        *ok = false;
+        return make_none();
+    }
+    const uint8_t *in = (const uint8_t *)args[0].u.obj->str;
+    size_t nn = args[0].u.obj->str_len;
+    uint8_t *out = NULL;
+    size_t out_n = 0;
+    if (sxl_gzip_compress(in, nn, &out, &out_n)) {
+        set_error(loc, "compression.gzip(): compression failed");
+        *ok = false;
+        return make_none();
+    }
+    SxlValue v = make_string((const char *)out, out_n);
+    free(out);
+    return v;
+}
+
+static SxlValue bi_comp_gunzip(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    SxlLoc loc = g_err.loc;
+    if (n != 1 || args[0].kind != VAL_STRING) {
+        set_error(loc, "compression.gunzip() expects a string (gzip bytes)");
+        *ok = false;
+        return make_none();
+    }
+    const uint8_t *in = (const uint8_t *)args[0].u.obj->str;
+    size_t nn = args[0].u.obj->str_len;
+    uint8_t *out = NULL;
+    size_t out_n = 0;
+    if (sxl_gzip_decompress(in, nn, &out, &out_n)) {
+        set_error(loc, "compression.gunzip(): invalid or corrupt gzip data");
+        *ok = false;
+        return make_none();
+    }
+    SxlValue v = make_string((const char *)out, out_n);
+    free(out);
+    return v;
+}
+
+static SxlValue bi_comp_deflate(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    SxlLoc loc = g_err.loc;
+    if (n != 1 || args[0].kind != VAL_STRING) {
+        set_error(loc, "compression.deflate() expects a string (bytes)");
+        *ok = false;
+        return make_none();
+    }
+    const uint8_t *in = (const uint8_t *)args[0].u.obj->str;
+    size_t nn = args[0].u.obj->str_len;
+    uint8_t *out = NULL;
+    size_t out_n = 0;
+    if (sxl_deflate(in, nn, &out, &out_n)) {
+        set_error(loc, "compression.deflate(): compression failed");
+        *ok = false;
+        return make_none();
+    }
+    SxlValue v = make_string((const char *)out, out_n);
+    free(out);
+    return v;
+}
+
+static SxlValue bi_comp_inflate(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    SxlLoc loc = g_err.loc;
+    if (n != 1 || args[0].kind != VAL_STRING) {
+        set_error(loc, "compression.inflate() expects a string (deflate bytes)");
+        *ok = false;
+        return make_none();
+    }
+    const uint8_t *in = (const uint8_t *)args[0].u.obj->str;
+    size_t nn = args[0].u.obj->str_len;
+    uint8_t *out = NULL;
+    size_t out_n = 0;
+    if (sxl_inflate(in, nn, &out, &out_n)) {
+        set_error(loc, "compression.inflate(): invalid deflate data");
+        *ok = false;
+        return make_none();
+    }
+    SxlValue v = make_string((const char *)out, out_n);
+    free(out);
+    return v;
+}
+
+static SxlValue bi_comp_crc32(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    SxlLoc loc = g_err.loc;
+    if (n != 1 || args[0].kind != VAL_STRING) {
+        set_error(loc, "compression.crc32() expects a string (bytes)");
+        *ok = false;
+        return make_none();
+    }
+    uint32_t c = sxl_crc32((const uint8_t *)args[0].u.obj->str, args[0].u.obj->str_len);
+    return make_int((sxl_i64)c);
+}
+
+static SxlScope *make_compression_module(void) {
+    SxlScope *m = scope_new(NULL);
+    reg_builtin(m, "gzip", bi_comp_gzip);          /* gzip(data) -> bytes */
+    reg_builtin(m, "gunzip", bi_comp_gunzip);      /* gunzip(bytes) -> data */
+    reg_builtin(m, "deflate", bi_comp_deflate);    /* raw RFC1951 stream */
+    reg_builtin(m, "inflate", bi_comp_inflate);
+    reg_builtin(m, "crc32", bi_comp_crc32);
+    return m;
+}
+
 static SxlValue import_module(const char *name, SxlEnv *env, bool *ok) {
     (void)env;
     *ok = true;
@@ -3093,6 +3213,7 @@ static SxlValue import_module(const char *name, SxlEnv *env, bool *ok) {
     else if (strcmp(name, "statistics") == 0) m = make_statistics_module();
     else if (strcmp(name, "threading") == 0)  m = make_threading_module();
     else if (strcmp(name, "asyncio") == 0)    m = make_asyncio_module();
+    else if (strcmp(name, "compression") == 0) m = make_compression_module();
     else {
         set_error(g_err.loc, "No module named '%s'", name);
         *ok = false;

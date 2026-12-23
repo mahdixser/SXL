@@ -382,3 +382,17 @@ Coroutines that are created but never awaited produce a warning and fail
 their awaiter with `coroutine was never awaited`; a genuine await cycle
 fails the loop with `event loop stalled`. `async for` / `async with` are
 not part of this release.
+
+## `compression` (v1.30)
+
+Hand-rolled DEFLATE (RFC 1951) + gzip container (RFC 1952), zero
+dependencies, byte buffers are strings (binary-safe). Cross-validated
+against the system zlib in both directions.
+
+| Function                       | Description                                      |
+|--------------------------------|--------------------------------------------------|
+| `compression.gzip(data)`       | Compress to a gzip stream (deterministic, MTIME=0) |
+| `compression.gunzip(bytes)`    | Decompress gzip; validates CRC32 + ISIZE, raises on corrupt input |
+| `compression.deflate(data)`    | Raw DEFLATE stream (fixed-Huffman LZ77, 32 KiB window) |
+| `compression.inflate(bytes)`   | Full inflate: stored, fixed and dynamic blocks |
+| `compression.crc32(bytes)`     | CRC-32 (polynomial 0xEDB88320)                   |

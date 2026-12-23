@@ -1,0 +1,69 @@
+# v1.30.0 - compression module: hand-rolled DEFLATE + gzip, zero deps
+import compression
+
+passed = 0
+failed = 0
+
+def expect(name, actual, expected):
+    global passed, failed
+    if actual == expected:
+        passed = passed + 1
+    else:
+        failed = failed + 1
+        print("FAIL " + name + ": got " + str(actual) + " want " + str(expected))
+
+def expect_true(name, cond):
+    global passed, failed
+    if cond:
+        passed = passed + 1
+    else:
+        failed = failed + 1
+        print("FAIL " + name)
+
+# ---- 1. round trips across size classes ----
+cases = [
+    ["empty", ""],
+    ["tiny", "a"],
+    ["short", "hello SXL compression"],
+    ["repetitive", "hello hello hello world " * 200],
+    ["text-ish", "the quick brown fox jumps over the lazy dog " * 100],
+]
+
+for case in cases:
+    name = case[0]
+    data = case[1]
+    z = compression.gzip(data)
+    expect(name + " roundtrip", compression.gunzip(z), data)
+    expect(name + " deflate", compression.inflate(compression.deflate(data)), data)
+
+# ---- 2. gzip actually compresses repetitive data ----
+data = "SXL " * 1000
+z = compression.gzip(data)
+expect_true("compresses repetitive", len(z) < len(data) / 4)
+
+# ---- 3. gzip container: magic + method ----
+expect_true("gzip magic", z[0:3] == chr(0x1F) + chr(0x8B) + chr(0x08))
+
+# ---- 4. binary safety (NUL bytes survive) ----
+raw = "a" + chr(0) + "b" + chr(0) + "cd"
+expect("binary roundtrip", compression.gunzip(compression.gzip(raw)), raw)
+
+# ---- 5. known CRC32 values ----
+expect("crc32 hello", compression.crc32("hello"), 907060870)
+expect("crc32 empty", compression.crc32(""), 0)
+
+# ---- 6. corrupt input raises (catchable) ----
+try:
+    compression.gunzip("not gzip at all")
+    expect_true("corrupt raises", False)
+except:
+    expect_true("corrupt raises", True)
+
+# ---- 7. compressed size is deterministic for the same input ----
+expect("deterministic", len(compression.gzip(data)), len(compression.gzip(data)))
+
+print("COMPRESSION TESTS: " + str(passed) + " passed, " + str(failed) + " failed")
+if failed > 0:
+    print("TEST SUITE FAILED")
+else:
+    print("ALL TESTS PASSED")
