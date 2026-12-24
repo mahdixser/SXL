@@ -26,3 +26,6 @@ sxl_project/
 benchmarks/bin/
 bin/
 __pycache__/
+
+# Scratch/repro working files (tests live in tests/)
+/tmp/

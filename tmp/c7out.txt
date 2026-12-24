@@ -1,3 +1,0 @@
-[getattr] value
-[getattr] count
-v: None

@@ -2402,6 +2402,17 @@ static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
              * runtime error. Check the divisor, escape to the step helper
              * on zero (which raises exactly like the VM), otherwise
              * cvtsi2sd both operands and divsd. */
+            /* v1.34.0 bug-2 root fix: flush dirty cached registers BEFORE
+             * the divisor test. The sync inside emit_fallback runs only on
+             * the cold (divisor==0) path, but it clears the compile-time
+             * dirty flags for BOTH paths - the fast path kept executing
+             * with stale memory while the model believed memory was
+             * authoritative, so the next reload of a dirty vreg read the
+             * pre-loop value (`total += m % 10; m = m // 10` froze the
+             * accumulator). Flushing here makes memory authoritative on
+             * both paths and also makes the raw ld_i64_l operand reads
+             * below safe for dirty-cached operands. */
+            ra_sync_at_fork(c);
             ld_i64_l(c, RAX, in->b);
             ld_i64_l(c, RCX, in->c);
             rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x85);
@@ -2430,6 +2441,10 @@ static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
         }
         case OP_FLOORDIV_I: {
             /* The interpreter uses C's `/` (truncating) - idiv matches. */
+            /* v1.34.0 bug-2 root fix: flush dirty registers before the
+             * fork (see OP_DIV_I) - the cold-path-only sync desynced the
+             * fast path's memory from the compile-time model. */
+            ra_sync_at_fork(c);
             ld_i64_l(c, RAX, in->b);
             ld_i64_l(c, RCX, in->c);
             rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x85);
@@ -2455,6 +2470,10 @@ static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
         case OP_MOD_I: {
             /* Python-style modulo: r = b % y; if r != 0 and sign(r) !=
              * sign(y), r += y. idiv gives the C remainder in rdx. */
+            /* v1.34.0 bug-2 root fix: flush dirty registers before the
+             * fork (see OP_DIV_I) - the cold-path-only sync desynced the
+             * fast path's memory from the compile-time model. */
+            ra_sync_at_fork(c);
             ld_i64_l(c, RAX, in->b);
             ld_i64_l(c, RCX, in->c);
             rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x85);

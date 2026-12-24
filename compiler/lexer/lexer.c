@@ -485,9 +485,13 @@ SxlLexResult sxl_lex(const char *source, const char *file_name) {
                 if (nx == '>') TT2(T_ARROW);
                 advance(&lx); TT(T_MINUS); continue;
             case '*':
+                /* peek() is the CURRENT char, peek2() the NEXT one: after
+                 * consuming the first '*', the '=' check must use peek2()
+                 * (v1.34.0 fix - '**=' never lexed before, the '=' came
+                 * out as a separate T_ASSIGN and broke the parser). */
                 if (nx == '*') {
                     advance(&lx);
-                    if (peek(&lx) == '=') { advance(&lx); TT(T_DSTAREQ); }
+                    if (peek2(&lx) == '=') { advance(&lx); advance(&lx); TT(T_DSTAREQ); }
                     else { advance(&lx); TT(T_DSTAR); }
                     continue;
                 }
@@ -496,7 +500,7 @@ SxlLexResult sxl_lex(const char *source, const char *file_name) {
             case '/':
                 if (nx == '/') {
                     advance(&lx);
-                    if (peek(&lx) == '=') { advance(&lx); TT(T_DSLASHEQ); }
+                    if (peek2(&lx) == '=') { advance(&lx); advance(&lx); TT(T_DSLASHEQ); }
                     else { advance(&lx); TT(T_DSLASH); }
                     continue;
                 }

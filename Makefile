@@ -5,7 +5,7 @@
 # only third-party API used at runtime is the platform socket API for the
 # `network` module, which is part of libc on Linux and ws2_32 on Windows.
 
-VERSION := 1.32.0
+VERSION := 1.34.0
 
 CC      ?= gcc
 CFLAGS  ?= -std=c17 -D_GNU_SOURCE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-but-set-variable -Wno-unused-result -Wno-unused-function -Icompiler -Icompiler/lexer -Icompiler/ast -Icompiler/parser -Icompiler/semantic -Icompiler/codegen -Icompiler/ir -Icompiler/jit -Icompiler/core -Itools/sxl
@@ -129,6 +129,24 @@ test: $(BIN) $(BINRT)
 	./$(BIN) run tests/test_v180.sx --jit
 	./$(BIN) test examples/v1.9_jit.sx
 	./$(BIN) test tests/test_v190.sx
+	# v1.34.0: bugs 5/1/2/3 regression - lexer //=/**=, typed-slot int->f64
+	# coercion, and the JIT div-fork dirty-register sync. Five backends
+	# (evaluator, no-vm, VM opt0/opt2, JIT) must agree byte-for-byte, and
+	# the standalone AOT binary too.
+	./$(BIN) test tests/test_v134_bugs.sx
+	./$(BIN) run tests/test_v134_bugs.sx > /tmp/sxl_v134_eval.out
+	./$(BIN) run tests/test_v134_bugs.sx --no-vm > /tmp/sxl_v134_novm.out
+	./$(BIN) run tests/test_v134_bugs.sx --opt=0 > /tmp/sxl_v134_opt0.out
+	./$(BIN) run tests/test_v134_bugs.sx --opt=2 > /tmp/sxl_v134_opt2.out
+	./$(BIN) run tests/test_v134_bugs.sx --jit > /tmp/sxl_v134_jit.out
+	diff -q /tmp/sxl_v134_eval.out /tmp/sxl_v134_novm.out
+	diff -q /tmp/sxl_v134_eval.out /tmp/sxl_v134_opt0.out
+	diff -q /tmp/sxl_v134_eval.out /tmp/sxl_v134_opt2.out
+	diff -q /tmp/sxl_v134_eval.out /tmp/sxl_v134_jit.out
+	./$(BIN) build tests/test_v134_bugs.sx --no-cache -o /tmp/sxl_v134_bin >/dev/null
+	/tmp/sxl_v134_bin > /tmp/sxl_v134_aot.out
+	diff -q /tmp/sxl_v134_eval.out /tmp/sxl_v134_aot.out
+	@echo "[PASS] backend agreement (evaluator/VM x3/JIT/AOT) on tests/test_v134_bugs.sx"
 	# v1.18.0: module-scope typed locals - the observer-free shape (typed
 	# top-level loop, unannotated globals, del) and the def-observer shape.
 	./$(BIN) test tests/test_v118.sx

@@ -4,6 +4,77 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.34.0] - 2026-12-24
+
+### root fixes for suite bugs 5/1/2/3 - zero workarounds left in the language
+
+Four real compiler bugs the speedtest suite exposed are now fixed at the
+root, and the suite sources no longer need their workarounds. Every fix is
+covered by `tests/test_v134_bugs.sx`, which `make test` runs on the
+evaluator, `--no-vm`, VM opt=0, VM opt=2, JIT **and** a standalone AOT
+binary - all six must agree byte for byte (75 PASS / 0 FAIL).
+
+### bug 5 (new, found while reproducing bug 2): `//=` and `**=` never lexed
+
+- Writing `m //= 10` or `p **= 10` was a hard parse error ("Unexpected
+  token '=' in expression"). The parser supported both operators since
+  they were added, but the lexer's `*` and `/` branches peeked the
+  CURRENT character after consuming the first operator character instead
+  of the NEXT one, so `//=` came out as `//` + `=` and `**=` as `**` +
+  `=`. The `=` then hit the expression parser as a stray token. Fixed by
+  checking `peek2()` (the character after the second operator char);
+  `+=` `-=` `*=` `/=` `%=` `//=` `**=` all lex and evaluate correctly now.
+
+### bug 1: integer init into a typed f64 slot crashed or aliased
+
+- `acc: f64 = 0` lowered to `UNBOX k=F64 b=<raw i64 register>` - UNBOX's
+  b operand is an OBJ register, so the runtime read `ro[b]` out of bounds:
+  "type error: expected number", or worse, a silent alias of a neighbouring
+  slot. `emit_copy` now emits a real `I2F` for the int->f64 direction and
+  `F2I` for the mirror (f64->i64 truncation), so the lowering is total and
+  UNBOX never sees a raw register from this path.
+- Typed-list stores (`xs[0] = v` with `xs: List[T]`) had the same family
+  bug: a raw i64 value was boxed with k=F64, storing garbage floats. A
+  value whose kind differs from the declared element kind now keeps its
+  runtime identity through the generic boxed store (lists keep runtime
+  identities everywhere - top-level lists already routed through
+  SET_INDEX_DYN), and only matching-kind stores take the SET_LIST_I/F
+  fast path. A boxed value still unboxes with the runtime kind check.
+- Semantic contract (now uniform in every backend): a scalar annotation
+  widens an int at the BIND (`acc: f64 = 0` binds 0.0), float-annotated
+  parameters widen int arguments, float-annotated returns widen int
+  results - the tree-walking evaluator got the same three coercions
+  (annotated-bind widen in AST_ASSIGN, param-kind widen at the call
+  boundary, return-kind widen at the return boundary). Plain re-stores
+  and list content keep runtime identities everywhere.
+
+### bug 2: `%` mixed with `//` froze the accumulator (JIT/AOT dirty-register sync)
+
+- The JIT's div/mod fast paths (`%`, `//`, int `/`) checked the divisor
+  and forked to the interpreter on zero. The fork's register sync ran ONLY
+  on the cold path while clearing the compile-time dirty flags for BOTH
+  paths - the hot path kept executing with stale memory while the model
+  believed memory was authoritative. The first reload of a dirty cached
+  register then read the pre-loop value: `total += m % 10; m = m // 10`
+  froze `total` at 0 from the second call on (after tier-up), and the AOT
+  froze it from the first call. The flush now runs before the divisor
+  test, on both paths, which also makes the raw operand loads below it
+  safe for dirty-cached operands.
+- This was the root of bug 3 as well: list-append growth and boxed
+  big-int arithmetic in the same loop as scalar updates hit the same
+  stale-memory reload. The masked-LCG shapes now agree with the evaluator
+  on every call, and the suite sources' `nxt()` workarounds can be lifted
+  later.
+
+### verification
+
+- `tests/test_v134_bugs.sx`: lexer ops, typed-slot binds, typed-list
+  stores, annotated param/return boundaries, the digit-extraction loop
+  across repeated calls, and both allocation-heavy loop shapes.
+- `make test`: 75 PASS / 0 FAIL (was 73 + the new block).
+- The four-way byte-diff matrix (evaluator / no-vm / opt0 / opt2 / JIT)
+  plus a standalone `sxl build` binary all agree on the new file.
+
 ## [1.33.0] - 2026-12-24
 
 ### speedtest suite + stdlib/network fix
@@ -30,7 +101,7 @@ adheres to [Semantic Versioning](https://semver.org/).
   non-80 URL failed with "DNS resolution failed". The port is now parsed
   out of the host component and honored in `connect()`.
 
-### compiler bugs found BY the suite (documented; workarounds in the SXL sources; **root-fixed in 1.34.0-wip: bug 4 (range-var float division freezing at 0) - LICM hoisted the obj-kind BOX/MOV copy chain of the range var, invisible to the i64/f64 writer census; BOX, LDC_OBJ and obj-kind MOV are no longer hoistable + region-writer guard + I2F excluded. 67 PASS / 0 FAIL. Bugs 1-3 next.**)
+### compiler bugs found BY the suite (documented; workarounds in the SXL sources; **ALL ROOT-FIXED in 1.34.0 - see the 1.34.0 section below. 75 PASS / 0 FAIL, five-backend byte agreement (evaluator/no-vm/VM opt0/opt2/JIT) plus the standalone AOT binary.**)
 
 1. **Integer init into a typed f64 slot** (`acc: f64 = 0`): either a
    "type error: expected number" or, worse, a silently aliased slot value.

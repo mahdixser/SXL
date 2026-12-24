@@ -1,5 +1,0 @@
-class Admin:
-    def can(self, action, perms):
-        return action in perms
-a = Admin()
-print(a.can("x", ["x", "y"]))

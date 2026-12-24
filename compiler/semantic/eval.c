@@ -1473,6 +1473,38 @@ static void iter_free(IterState *st) {
 
 static void assign_target(AstNode *target, SxlValue v, SxlEnv *env, SxlLoc loc, bool *ok);
 
+static void assign_target(AstNode *target, SxlValue v, SxlEnv *env, SxlLoc loc, bool *ok);
+
+/* v1.34.0: declared numeric kind of a scalar annotation AST - a tiny local
+ * resolver so the tree-walking evaluator handles annotations exactly like
+ * the IR lowering does. 0 = untyped/dynamic, 1 = float (f32/f64/float),
+ * 2 = int (i8..u64/int). */
+static int8_t eval_annot_kind(const AstNode *ann) {
+    if (!ann) return 0;
+    if (ann->kind == AST_NAME) {
+        const char *nm = ann->u.name.name;
+        if (!nm) return 0;
+        if (strcmp(nm, "f64") == 0 || strcmp(nm, "f32") == 0 || strcmp(nm, "float") == 0) return 1;
+        if (strcmp(nm, "i64") == 0 || strcmp(nm, "i32") == 0 || strcmp(nm, "i16") == 0 ||
+            strcmp(nm, "i8") == 0 || strcmp(nm, "u64") == 0 || strcmp(nm, "u32") == 0 ||
+            strcmp(nm, "u16") == 0 || strcmp(nm, "u8") == 0 || strcmp(nm, "int") == 0) return 2;
+        return 0;
+    }
+    return 0;
+}
+
+/* Coerce an int to float when a float-annotated boundary receives it -
+ * the same widening the typechecker's int_literal_fits contract, the IR's
+ * physical f64 slot (emit_copy I2F), the param-kind unbox and the ret-kind
+ * unbox apply. Scalar RE-assigments and list content keep runtime
+ * identities everywhere (the IR slot unpins to OBJ on a disagreeing
+ * store), so coercion happens only at the annotated bind, the annotated
+ * parameter and the annotated return. */
+static SxlValue eval_coerce_kind(SxlValue v, int8_t kind) {
+    if (kind == 1 && v.kind == VAL_INT) return make_float((sxl_f64)v.u.i);
+    return v;
+}
+
 static void assign_target(AstNode *target, SxlValue v, SxlEnv *env, SxlLoc loc, bool *ok) {
     *ok = true;
     if (target->kind == AST_NAME) {
@@ -2076,6 +2108,12 @@ static SxlValue eval_node(AstNode *n, SxlEnv *env, bool *ok) {
         case AST_ASSIGN: {
             SxlValue v = eval_node(n->u.assign.value, env, ok);
             if (!*ok) return make_none();
+            /* v1.34.0: a scalar annotation widens an int initializer to
+             * float at the bind (`acc: f64 = 0` binds 0.0), matching the
+             * IR's physical f64 slot + emit_copy I2F. Later plain stores
+             * keep runtime identities on both sides. */
+            int8_t dk = eval_annot_kind(n->u.assign.annotation);
+            if (dk) v = eval_coerce_kind(v, dk);
             assign_target(n->u.assign.target, v, env, n->loc, ok);
             return v;
         }
@@ -3002,13 +3040,18 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
         for (size_t i = param_start; i < fnode->u.func.param_count; i++) {
             const char *pname = fnode->u.func.params[i];
             int idx = (int)i - (int)param_start;
+            /* v1.34.0: numeric parameter annotations coerce int args to
+             * float exactly like the IR's param-kind unbox at the call
+             * boundary (def f(x: f64) called with 2 -> x is 2.0). */
+            int8_t pk = (fnode->u.func.param_types && fnode->u.func.param_types[i])
+                        ? eval_annot_kind(fnode->u.func.param_types[i]) : 0;
             if (idx >= 0 && idx < n_args) {
-                scope_set(callenv->locals, pname, argvals[idx]);
+                scope_set(callenv->locals, pname, eval_coerce_kind(argvals[idx], pk));
             } else if (fnode->u.func.defaults[i]) {
                 bool defok;
                 SxlValue dv = eval_node(fnode->u.func.defaults[i], fn.u.obj->closure ? fn.u.obj->closure : env, &defok);
                 if (!defok) { *ok = false; }
-                scope_set(callenv->locals, pname, dv);
+                scope_set(callenv->locals, pname, eval_coerce_kind(dv, pk));
                 value_release(dv);
             } else {
                 /* check kwargs */
@@ -3017,7 +3060,7 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
                     if (strcmp(kwargs[k]->u.kwarg.key, pname) == 0) {
                         SxlValue kv = eval_node(kwargs[k]->u.kwarg.value, env, ok);
                         if (!*ok) { /* handle */ }
-                        scope_set(callenv->locals, pname, kv);
+                        scope_set(callenv->locals, pname, eval_coerce_kind(kv, pk));
                         value_release(kv);
                         found_kw = true;
                         break;
@@ -3037,6 +3080,15 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
             if (!bkok) *ok = false;
             if (fl.kind == FLOW_RETURN) {
                 result = fl.value;  /* already retained by scope */
+                /* v1.34.0: a numeric return annotation widens an int
+                 * result to float, matching the IR ret-kind unbox at the
+                 * call boundary (def p() -> f64 returning 0 yields 0.0). */
+                int8_t rk = eval_annot_kind(fnode->u.func.return_type);
+                if (rk == 1 && result.kind == VAL_INT) {
+                    SxlValue fv = make_float((sxl_f64)result.u.i);
+                    value_release(result);
+                    result = fv;
+                }
                 value_retain(result);
             } else {
                 result = make_none();

@@ -1,0 +1,117 @@
+# v1.34.0 regression test: bug 5 (lexer //=/\*\*=), bug 1 (typed-slot
+# int->f64 coercion), bug 2 (JIT/AOT dirty-register sync across the
+# division fork) and bug 3 (same desync family, list growth + big-int
+# boxed arithmetic in a loop). `make test` runs this on the evaluator,
+# the VM (opt=0/opt=2) and the JIT and diffs the outputs: every path
+# must agree byte-for-byte. `sxl build` binaries must match too.
+
+# --- bug 5: '//=' and '**=' compound assignment never lexed (the '='
+# came out as a separate token and the parser raised "Unexpected token
+# '=' in expression"). The parser supported both since they were added;
+# the lexer's '*'/'/' branches peeked the CURRENT char after consuming
+# the first operator character instead of the NEXT one.
+m = 100
+m //= 7
+print(m)                    # 14
+p = 2
+p **= 10
+print(p)                    # 1024
+q = 5
+q *= 3
+q += 1
+q -= 2
+q %= 5
+print(q)                    # 15+1-2=14 % 5 = 4
+
+# --- bug 1: an integer initializer into a typed f64 slot is numeric
+# widening (the typechecker's int_literal_fits accepts `acc: f64 = 0`),
+# but the IR lowered it as UNBOX from a RAW i64 register - UNBOX's b
+# operand is an OBJ register, so the runtime read ro[b] out of bounds
+# ("type error: expected number") or silently aliased a neighbouring
+# slot. emit_copy now emits I2F (and F2I for the mirror direction); the
+# typed-list store path got the same coercion.
+def bug1() -> f64:
+    acc: f64 = 0
+    acc = acc + 0.5
+    return acc
+print(bug1())               # 0.5
+
+def bug1b(v: f64) -> f64:
+    acc: f64 = 0
+    i = 0
+    while i < 5:
+        acc += v * i
+        i += 1
+    return acc
+print(bug1b(2.5))           # 25.0
+
+def bug1c() -> f64:
+    xs: List[f64] = []
+    xs.append(7)
+    xs[0] = 3
+    return xs[0]
+print(bug1c())              # 3 - list content keeps runtime identities on
+                            # every backend (only matching-kind stores take
+                            # the SET_LIST_I/F fast path)
+
+# annotated boundaries coerce in every backend: a float-annotated parameter
+# widens an int argument, a float-annotated return widens an int result -
+# the IR param-kind/ret-kind unbox and the tree-walker do the same thing.
+def twice(x: f64) -> f64:
+    return x * 2
+print(twice(3))             # 6.0
+
+def ret_f() -> f64:
+    r: f64 = 0
+    return r
+print(ret_f())              # 0.0
+
+# --- bug 2: `%` mixed with `//` on one variable inside a while loop.
+# The JIT's div fast paths synced dirty cached registers only on the
+# cold (divisor==0) path while clearing the compile-time dirty flags for
+# both paths - the hot path kept executing with stale memory, so from
+# the call after tier-up the accumulator froze (`total` stayed 0 and the
+# result degenerated to `iters`). The flush now runs before the divisor
+# test, on both paths.
+def bug2():
+    total = 0
+    m = 987654
+    iters = 0
+    while m > 0:
+        total += m % 10
+        m = m // 10
+        iters += 1
+    return total * 1000 + iters
+print(bug2())               # 39006 (39 digitsum, 6 iterations)
+print(bug2())               # 39006 again - second+ calls used the tiered code
+print(bug2())               # 39006
+
+# --- bug 3: live scalars clobbered at allocation points - the same
+# cold-path desync family. A loop whose body both updates scalar locals
+# and allocates (list growth, boxed big-int arithmetic) froze those
+# scalars from the first tiered call. Both shapes now agree with the
+# evaluator on every call.
+def bug3():
+    state = 987654321
+    mask = 4294967296
+    xs = []
+    i = 0
+    while i < 2000:
+        state = (state * 1103515245 + 12345) % mask
+        xs.append(state % 100)
+        i += 1
+    return state + len(xs) * 1000
+print(bug3())
+print(bug3())               # identical - tiered/native path agrees
+
+def bug3b():
+    state = 12345678901234567890
+    xs = []
+    i = 0
+    while i < 50:
+        state = state * 99 + 7
+        xs.append(state)
+        i += 1
+    return state % 1000000007 * 100 + len(xs)
+print(bug3b())
+print(bug3b())

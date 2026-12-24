@@ -1968,6 +1968,19 @@ static void emit_copy(Builder *b, V out, V r, int line) {
         emit(b, OP_MOV, RK_OBJ, out.r, r.r, 0, 0, 0, line);
     } else if (out.k == RK_OBJ) {
         emit(b, OP_BOX, (u8)r.k, out.r, r.r, 0, 0, 0, line);
+    } else if (out.k == RK_F64 && r.k == RK_I64) {
+        /* v1.34.0 bug-1 root fix: an int value stored into a typed f64
+         * slot is numeric widening (the typechecker's int_literal_fits
+         * fast path accepts `acc: f64 = 0`), not an obj unbox. UNBOX's
+         * b operand is an OBJ register - feeding it a raw I64 register
+         * made the runtime read ro[b] out of bounds ("type error:
+         * expected number") or silently alias a neighbouring slot. */
+        emit(b, OP_I2F, RK_F64, out.r, r.r, 0, 0, 0, line);
+    } else if (out.k == RK_I64 && r.k == RK_F64) {
+        /* mirror direction: f64 into a typed i64 slot truncates (the
+         * same F2I the arithmetic coercions use), so the lowering is
+         * total and never reaches UNBOX with a raw register. */
+        emit(b, OP_F2I, RK_I64, out.r, r.r, 0, 0, 0, line);
     } else {
         emit(b, OP_UNBOX, (u8)out.k, out.r, r.r, 0, 0, 0, line);
     }
@@ -2244,10 +2257,25 @@ static void emit_assign_to(Builder *b, AstNode *target, V val, const AstNode *va
                 IrOp code = s->elem == RK_I64 ? OP_SET_LIST_I : s->elem == RK_F64 ? OP_SET_LIST_F : OP_SET_LIST_O;
                 if (val.k == (IrRegKind)s->elem || s->elem == RK_OBJ) {
                     emit(b, code, (u8)s->elem, obj.r, ir, val.r, 0, 0, line);
-                } else {
+                } else if (val.k == RK_OBJ) {
+                    /* boxed value into a typed-elem list: unbox to the
+                     * element kind (runtime-checked, like everywhere else) */
                     s32 t = tempv(b, (IrRegKind)s->elem).r;
-                    emit(b, val.k == RK_OBJ ? OP_UNBOX : OP_BOX, (u8)s->elem, t, val.r, 0, 0, 0, line);
+                    emit(b, OP_UNBOX, (u8)s->elem, t, val.r, 0, 0, 0, line);
                     emit(b, code, (u8)s->elem, obj.r, ir, t, 0, 0, line);
+                } else {
+                    /* v1.34.0 bug-1 root fix (typed-list shape): a raw
+                     * scalar of a DIFFERENT kind keeps its runtime identity
+                     * - box it as its OWN kind and take the generic boxed
+                     * store. Boxing a raw i64 register with k=F64 (the old
+                     * shape) stored garbage floats. Lists keep runtime
+                     * identities everywhere (top-level lists already route
+                     * through the generic SET_INDEX_DYN), matching the
+                     * tree-walker byte for byte; only matching-kind stores
+                     * take the SET_LIST_I/F fast path. */
+                    s32 t = tempv(b, RK_OBJ).r;
+                    emit(b, OP_BOX, (u8)val.k, t, val.r, 0, 0, 0, line);
+                    emit(b, OP_SET_LIST_O, RK_OBJ, obj.r, ir, t, 0, 0, line);
                 }
                 return;
             }
