@@ -238,11 +238,17 @@ static void ir_uses(IrFunc *fn, IrInstr *in, s32 use[SXL_IR_MAX_USE]) {
             use[0] = gid_o(fn, in->b);
             break;
         case OP_SLICE: {
-            /* obj in b (OBJ); I64 bound window at [c, c+popcount(imm)) */
+            /* obj in b (OBJ); I64 bound window at [c, c+popcount(imm)).
+             * v1.35.0: the window uses start at use[1] - they used to
+             * overwrite use[0], erasing the OBJ operand read, so DCE saw
+             * the definition of the sliced value as dead and deleted it
+             * (w[0:4] on a top-level string read an unwritten register:
+             * "Cannot slice this value" wherever the string was not also
+             * kept alive by another use). */
             use[0] = gid_o(fn, in->b);
             int nbound = ((in->imm & 1) ? 1 : 0) + ((in->imm & 2) ? 1 : 0) + ((in->imm & 4) ? 1 : 0);
             for (s32 r = in->c; r < in->c + nbound && r - in->c < 3; r++)
-                use[r - in->c] = gid_i(fn, r);
+                use[1 + (r - in->c)] = gid_i(fn, r);
             break; }
         case OP_CELL_SET:
             /* writes THROUGH the cell in a, reads the value from b */

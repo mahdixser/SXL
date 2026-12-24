@@ -4,6 +4,46 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.36.0-wip] - 2026-12-24
+
+### second audit round: formatter stack overflow, DCE vs OP_SLICE, parity, fail-closed security
+
+- **`sxl fmt` no longer crashes on any source** (the audit's segfaults on
+  gzip/httpparse/kvparse/test_v131_sxp and the original report). Three
+  layered fixes: (1) the parser's `peek()` past the token stream now
+  returns EOF, never the last real token - a malformed stream (a failed
+  lex leaves no EOF sentinel) used to make the unary-prefix branches
+  re-consume one token until the stack overflowed; (2) the formatter's
+  self-check refuses to parse a failed lex and surfaces the error; (3)
+  string re-quoting escapes the DECODED token content (a source "\n"
+  carries a real 0x0A byte - quoting it raw produced a broken literal
+  with a newline inside quotes, which then failed the relex). The
+  punctuation table also gained `& ^ << >> @ ! ? ::`, so fft/kmeans
+  format cleanly instead of erroring on `[T_DGT]` placeholders. `make
+  test` now sweeps `fmt` over every `.sx` source.
+- **DCE no longer erases definitions read by OP_SLICE** - a wrong-answer
+  family beyond the audit list: the use-model's slice window wrote the
+  I64 bound reads over `use[0]`, erasing the OBJ operand read, so any
+  top-level (or loop) slice whose only keeper was the slice itself read
+  an unwritten register ("Cannot slice this value" / silent wrong data).
+  The window uses now start at use[1].
+- **evaluator/IR parity for slices and indexing**: the evaluator's inline
+  AST_SLICE/AST_INDEX copies (byte-based) are gone - both delegate to the
+  shared `sxl_rt_slice`/`sxl_rt_index` (char-based, UTF-8). This fixes
+  `test_v130_comp` "output diverges (--no-vm)" and makes non-ASCII
+  slicing identical on every backend. `w[::-1]` now reverses Persian
+  characters, not bytes.
+- **display-string recursion guard**: printing a self-referential list
+  (`x.append(x)`) segfaulted; containers render `[...]` / `{...}` at
+  depth 24 (Python-style elision) instead.
+- **`except <Exc> as e` works**: the handler binds the error message as a
+  string (`except ZeroDivisionError as e` gives e = "Division by zero").
+- **`security.inspect_tls` is fail-closed**: the stub returned
+  `valid=True` unconditionally; it now returns `valid=False`,
+  `checked=False` and an explanatory error - this build has no TLS stack,
+  and claiming validity without checking was a security lie.
+- Suite: 79 PASS / 0 FAIL (test_v136_bugs.sx + the fmt sweep wired in).
+
 ## [1.35.0-wip] - 2026-12-24
 
 ### root fixes from the external audit: OSR wrong answers, f-string corruption, UTF-8 strings, honest overflow

@@ -231,6 +231,9 @@ struct AstNode {
         struct {
             char *key; size_t key_len;
             AstNode *value;
+            /* try handler reuse: `except <exc> as <name>` binds the error
+             * message to <name> for the handler body (v1.35.0) */
+            char *as_name; size_t as_len;
         } kwarg;
 
         /* `move x` expression - marks an explicit ownership transfer.

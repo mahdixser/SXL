@@ -266,7 +266,17 @@ static int cmd_check(int argc, char **argv) {
 
 /* v1.32.0: lex+parse a source string in one step (formatter self-check) */
 static SxlParseResult sxl_parse_from_source(const char *src, const char *file) {
+    if (getenv("SXL_DBG_FMT_PARSE")) fprintf(stderr, "FMT-OUT<<<%s>>>END\n", src);
     SxlLexResult lr = sxl_lex(src, file);
+    /* v1.35.0: a failed lex leaves a token array that may lack the EOF
+     * sentinel - parsing it re-served the last token forever (stack
+     * overflow). Surface the lex error instead of parsing. */
+    if (lr.error) {
+        SxlParseResult pr = { 0 };
+        pr.error.message = lr.error;   /* adopts the malloc'd message */
+        sxl_lex_free(&lr);
+        return pr;
+    }
     SxlParseResult pr = sxl_parse(lr.tokens.items, lr.tokens.count, file);
     sxl_lex_free(&lr);
     return pr;
@@ -319,6 +329,8 @@ static char *sxl_fmt_source(const char *src, const char *file) {
         { T_PLUSEQ, "+=" }, { T_MINUSEQ, "-=" }, { T_STAREQ, "*=" }, { T_SLASHEQ, "/=" },
         { T_DSLASHEQ, "//=" }, { T_PERCENTEQ, "%=" }, { T_DSTAREQ, "**=" },
         { T_ARROW, "->" },
+        { T_AMP, "&" }, { T_CARET, "^" }, { T_DLT, "<<" }, { T_DGT, ">>" },
+        { T_AT, "@" }, { T_BANG, "!" }, { T_QUESTION, "?" }, { T_DCOLON, "::" },
     };
 
     for (size_t i = 0; i < lr.tokens.count; i++) {
@@ -372,12 +384,35 @@ static char *sxl_fmt_source(const char *src, const char *file) {
          * re-add the quotes (escaping inner double quotes); explicit
          * lengths: identifier text is not NUL-terminated in the source */
         if (!text && (t->kind == T_STRING || t->kind == T_FSTRING)) {
+            /* v1.35.0: the token stores the DECODED content - a "\n" source
+             * string carries a real 0x0A byte, so re-quoting it raw produced
+             * a broken literal (newline inside quotes) whose re-lex failed
+             * and crashed the self-check. Escape for real: backslash, quote
+             * and control bytes; printable bytes pass through. Long content
+             * still truncates at the 64-byte staging buffer. */
             size_t cl = 0;
             if (t->kind == T_FSTRING) buf[cl++] = 'f';
             buf[cl++] = '"';
-            for (size_t k = 0; k < t->len && cl < sizeof(buf) - 4; k++) {
-                if (t->str[k] == '"' || t->str[k] == '\\') buf[cl++] = '\\';
-                buf[cl++] = t->str[k];
+            for (size_t k = 0; k < t->len && cl < sizeof(buf) - 8; k++) {
+                unsigned char c = (unsigned char)t->str[k];
+                const char *esc = NULL;
+                switch (c) {
+                    case '\\': esc = "\\\\"; break;
+                    case '"':  esc = "\\\""; break;
+                    case '\n': esc = "\\n"; break;
+                    case '\t': esc = "\\t"; break;
+                    case '\r': esc = "\\r"; break;
+                    case 0:    esc = "\\0"; break;
+                    default: break;
+                }
+                if (esc) {
+                    size_t el = strlen(esc);
+                    if (cl + el >= sizeof(buf) - 2) break;
+                    memcpy(buf + cl, esc, el);
+                    cl += el;
+                } else {
+                    buf[cl++] = (char)c;
+                }
             }
             buf[cl++] = '"';
             text = buf;

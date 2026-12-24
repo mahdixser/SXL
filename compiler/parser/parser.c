@@ -27,8 +27,15 @@ typedef struct {
 
 /* ---------- token helpers ---------- */
 
+/* v1.35.0: past the end of the token stream peek() must return EOF, never
+ * the last real token. Re-serving the last token made any malformed stream
+ * (e.g. the formatter self-checking output of an unterminated string, whose
+ * lex error left a token array without the EOF sentinel) loop forever in
+ * the unary-prefix branches - advance() stopped at the end and parse_unary
+ * re-consumed the same T_MINUS/T_PLUS token until the stack overflowed. */
+static const SxlToken sxl_parser_eof_token = { .kind = T_EOF, .len = 0, .str = "", .name = "" };
 static const SxlToken *peek(Parser *p) {
-    return p->pos < p->count ? &p->toks[p->pos] : &p->toks[p->count - 1];
+    return p->pos < p->count ? &p->toks[p->pos] : &sxl_parser_eof_token;
 }
 static const SxlToken *peek_at(Parser *p, size_t off) {
     size_t i = p->pos + off;
@@ -621,7 +628,8 @@ static AstNode *parse_statement(Parser *p) {
                     elen = nt->name_len;
                     if (match(p, T_AS)) {
                         const SxlToken *at = expect(p, T_NAME, "name");
-                        (void)at;
+                        h->u.kwarg.as_name = ast_strdup(p->arena, at->name, at->name_len);
+                        h->u.kwarg.as_len = at->name_len;
                     }
                 }
                 AstBlock *hb = parse_block(p);

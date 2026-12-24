@@ -1,0 +1,42 @@
+# v1.36.0-wip regression tests - second audit round: formatter stack
+# overflow (unterminated-string relex + missing punctuation spellings),
+# DCE erasing definitions read by OP_SLICE (top-level slice read an
+# unwritten register), evaluator/IR slice-index parity, display-string
+# recursion on self-referential containers, except-as-e binding, and the
+# fail-closed inspect_tls. All backends must agree.
+def f():
+    para = []
+    block = " ".join(para) + "\n"
+    return block
+print("FSTR_ESC", f() == "\n")                # True
+
+w = "سلام دنیا"
+print("U8SLICE", w[0:4], w[::-1])             # سلام ایند مالس
+print("U8IDX", w[0], w[4], len(w))            # س (space is a char) 10
+
+a = "abc def"
+print("ASCIISLICE", a[1:3], a[::-1])          # bc fed cba
+
+s = 0
+for i in range(4):
+    r = []
+    for j in range(4):
+        r.append(i * 10 + j)
+    s += r[3]
+print("NESTED_REG", s)                        # 3+13+23+33 = 72
+
+x = []
+x.append(x)
+print("SELFPRINT_OK")                         # must not segfault
+
+try:
+    q = 1 / 0
+except ZeroDivisionError as e:
+    print("AS_E", e)                          # Division by zero
+
+r = f"{1}{2}{3}{4}{5}{6}{7}{8}{9}{10}"
+print("FSTR10", r)                            # 12345678910
+
+import security
+t = security.inspect_tls("example.com")
+print("TLS_FAILCLOSED", t["valid"], t["checked"])   # False False

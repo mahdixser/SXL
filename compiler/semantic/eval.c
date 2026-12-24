@@ -994,7 +994,28 @@ static void str_append_float(char **out, size_t *len, size_t *cap, sxl_f64 f) {
     }
 }
 
+/* v1.35.0: depth guard - a self-referential list (x.append(x)) recursed
+ * unbounded in the display string builder and segfaulted. At depth >= 24
+ * containers render as [...] / {...} like Python's cycle elision; no
+ * segfault, honest output. _Thread_local: the concurrent runtime prints
+ * from worker threads too. */
+static _Thread_local int sxl_str_depth = 0;
+static void sxl_value_str_inner(SxlValue v, char **out, size_t *out_len, size_t *out_cap, bool repr);
+
 void sxl_value_str(SxlValue v, char **out, size_t *out_len, size_t *out_cap, bool repr) {
+    if (sxl_str_depth >= 24) {
+        switch (v.kind) {
+            case VAL_LIST: case VAL_TUPLE: str_append_c(out, out_len, out_cap, "[...]"); return;
+            case VAL_DICT: case VAL_SET:   str_append_c(out, out_len, out_cap, "{...}"); return;
+            default: break;
+        }
+    }
+    sxl_str_depth++;
+    sxl_value_str_inner(v, out, out_len, out_cap, repr);
+    sxl_str_depth--;
+}
+
+static void sxl_value_str_inner(SxlValue v, char **out, size_t *out_len, size_t *out_cap, bool repr) {
     switch (v.kind) {
         case VAL_NONE:    str_append_c(out, out_len, out_cap, "None"); return;
         case VAL_BOOL:    str_append_c(out, out_len, out_cap, v.u.b ? "True" : "False"); return;
@@ -1822,80 +1843,29 @@ static SxlValue eval_node(AstNode *n, SxlEnv *env, bool *ok) {
                     if (v.kind != VAL_INT || v.u.i == 0) { set_error(n->loc, "Slice step must be non-zero int"); *ok = false; value_release(obj); value_release(v); return make_none(); }
                     step = v.u.i; value_release(v);
                 }
-                sxl_i64 len = 0;
-                if (obj.kind == VAL_LIST || obj.kind == VAL_TUPLE) len = (sxl_i64)obj.u.obj->list_count;
-                else if (obj.kind == VAL_STRING) len = (sxl_i64)obj.u.obj->str_len;
-                else { set_error(n->loc, "Cannot slice this value"); *ok = false; value_release(obj); return make_none(); }
-                if (step > 0) {
-                    if (!has_start) start = 0;
-                    else if (start < 0) start += len;
-                    if (!has_stop) stop = len;
-                    else if (stop < 0) stop += len;
-                    if (start < 0) start = 0;
-                    if (stop > len) stop = len;
-                } else {
-                    if (!has_start) start = len - 1;
-                    else if (start < 0) start += len;
-                    if (!has_stop) stop = -1;
-                    else if (stop < 0) stop += len;
-                    if (start >= len) start = len - 1;
-                }
-                SxlValue out;
-                if (obj.kind == VAL_STRING) {
-                    size_t cap = 16; char *buf = malloc(cap); size_t blen = 0;
-                    for (sxl_i64 i = start; step > 0 ? i < stop : i > stop; i += step) {
-                        if (blen + 1 >= cap) { cap *= 2; buf = realloc(buf, cap); }
-                        buf[blen++] = obj.u.obj->str[i];
-                    }
-                    out = make_string(buf, blen);
-                    free(buf);
-                } else {
-                    out = make_list();
-                    for (sxl_i64 i = start; step > 0 ? i < stop : i > stop; i += step) {
-                        list_push(out, obj.u.obj->list[i]);
-                    }
-                    if (obj.kind == VAL_TUPLE) out.kind = VAL_TUPLE;
-                }
+                /* v1.35.0: delegate to sxl_rt_slice - ONE implementation for
+                 * the evaluator, the VM and the JIT. The inline copy here
+                 * stayed byte-based after the IR path went char-based, and
+                 * the comp suite failed with "output diverges (--no-vm)". */
+                bool sok = true;
+                /* the evaluator branch has no has_step flag - an explicit
+                 * step of 1 is semantically identical to the default */
+                SxlValue out = sxl_rt_slice(obj, start, stop, step,
+                                            has_start, has_stop, step != 1, n->loc, &sok);
                 value_release(obj);
+                if (!sok) { *ok = false; return make_none(); }
                 return out;
             }
             SxlValue idx = eval_node(n->u.index.index, env, ok);
             if (!*ok) { value_release(obj); return make_none(); }
-            SxlValue out = make_none();
-            if (obj.kind == VAL_LIST || obj.kind == VAL_TUPLE) {
-                if (idx.kind != VAL_INT) { set_error(n->loc, "List index must be int"); *ok = false; }
-                else {
-                    sxl_i64 i = idx.u.i;
-                    if (i < 0) i += (sxl_i64)obj.u.obj->list_count;
-                    if (i < 0 || (size_t)i >= obj.u.obj->list_count) {
-                        set_error(n->loc, "List index out of range: %lld", (long long)idx.u.i);
-                        *ok = false;
-                    } else out = value_retain(obj.u.obj->list[i]);  /* borrowed from the list; caller owns the result */
-                }
-            } else if (obj.kind == VAL_STRING) {
-                if (idx.kind != VAL_INT) { set_error(n->loc, "String index must be int"); *ok = false; }
-                else {
-                    sxl_i64 i = idx.u.i;
-                    if (i < 0) i += (sxl_i64)obj.u.obj->str_len;
-                    if (i < 0 || (size_t)i >= obj.u.obj->str_len) {
-                        set_error(n->loc, "String index out of range"); *ok = false;
-                    } else {
-                        char buf[2] = {obj.u.obj->str[i], 0};
-                        out = make_string(buf, 1);
-                    }
-                }
-            } else if (obj.kind == VAL_DICT) {
-                if (!dict_get(obj, idx, &out)) {
-                    set_error(n->loc, "Key not found in dict");
-                    *ok = false;
-                } else {
-                    out = value_retain(out);  /* borrowed from dict; caller owns the result */
-                }
-            } else {
-                set_error(n->loc, "Cannot index this value");
-                *ok = false;
-            }
+            /* v1.35.0: delegate to sxl_rt_index - the shared char-based
+             * implementation (list/tuple/string/dict) keeps the evaluator,
+             * the VM and the JIT byte-identical; the inline string case
+             * here still indexed BYTES on the --no-vm path. */
+            bool iok = true;
+            SxlValue out = sxl_rt_index(obj, idx, n->loc, &iok);
             value_release(obj); value_release(idx);
+            if (!iok) { *ok = false; return make_none(); }
             return out;
         }
 
@@ -3864,6 +3834,12 @@ static Flow eval_block(AstBlock *b, SxlEnv *env, bool *ok) {
                             Flow ff = eval_block(s->u.try_stmt.finally_branch, env, &bkok);
                             (void)ff;
                         }
+                        /* v1.35.0: `except ... as e` binds the error message
+                         * as a string for the handler body */
+                        if (h->u.kwarg.as_name && g_err.msg) {
+                            SxlValue ev = make_string(g_err.msg, (sxl_u32)strlen(g_err.msg));
+                            scope_set(env->locals, h->u.kwarg.as_name, ev);
+                        }
                         /* clear error and run handler body */
                         free(g_err.msg); g_err.msg = NULL; g_err.set = false;
                         Flow hf = eval_block((AstBlock *)h->u.kwarg.value, env, &bkok);
@@ -4348,7 +4324,14 @@ SxlValue sxl_rt_slice(SxlValue obj, sxl_i64 start, sxl_i64 stop, sxl_i64 step,
     if (!has_step) step = 1;
     sxl_i64 len = 0;
     if (obj.kind == VAL_LIST || obj.kind == VAL_TUPLE) len = (sxl_i64)obj.u.obj->list_count;
-    else if (obj.kind == VAL_STRING) len = (sxl_i64)obj.u.obj->str_len;
+    else if (obj.kind == VAL_STRING) {
+        /* v1.35.0: slices index Unicode CODE POINTS like Python - len("سلام")
+         * is 4 and w[::-1] reverses characters, not bytes. */
+        len = 0;
+        const char *cs = obj.u.obj->str;
+        for (size_t q = 0; q < obj.u.obj->str_len; q++)
+            if (((unsigned char)cs[q] & 0xC0) != 0x80) len++;
+    }
     else {
         set_error(loc, "Cannot slice this value");
         *ok = false;
@@ -4370,14 +4353,41 @@ SxlValue sxl_rt_slice(SxlValue obj, sxl_i64 start, sxl_i64 stop, sxl_i64 step,
     }
     SxlValue out;
     if (obj.kind == VAL_STRING) {
-        size_t cap = 16; char *buf = malloc(cap); size_t blen = 0;
-        for (sxl_i64 i = start; step > 0 ? i < stop : i > stop; i += step) {
-            if (i < 0 || i >= len) break;
-            if (blen + 1 >= cap) { cap *= 2; buf = realloc(buf, cap); }
-            buf[blen++] = obj.u.obj->str[i];
+        const char *s = obj.u.obj->str;
+        size_t n = obj.u.obj->str_len;
+        bool ascii = true;
+        for (size_t q = 0; q < n; q++) if ((unsigned char)s[q] & 0x80) { ascii = false; break; }
+        if (ascii) {
+            /* pure-ASCII: byte offsets == code point indexes, byte fast path */
+            size_t cap = 16; char *buf = malloc(cap); size_t blen = 0;
+            for (sxl_i64 i = start; step > 0 ? i < stop : i > stop; i += step) {
+                if (i < 0 || i >= len) break;
+                if (blen + 1 >= cap) { cap *= 2; buf = realloc(buf, cap); }
+                buf[blen++] = s[i];
+            }
+            out = make_string(buf, blen);
+            free(buf);
+        } else {
+            /* collect byte offsets of the code points once, then emit the
+             * selected characters (multi-byte UTF-8 stays intact) */
+            size_t *offs = malloc((size_t)len * sizeof(size_t));
+            size_t cc = 0;
+            for (size_t q = 0; q < n; q++)
+                if (((unsigned char)s[q] & 0xC0) != 0x80) offs[cc++] = q;
+            size_t cap = 16; char *buf = malloc(cap); size_t blen = 0;
+            for (sxl_i64 i = start; step > 0 ? i < stop : i > stop; i += step) {
+                if (i < 0 || i >= len) break;
+                size_t off = offs[i];
+                size_t cl = 1;
+                while (off + cl < n && (((unsigned char)s[off + cl] & 0xC0) == 0x80)) cl++;
+                while (blen + cl > cap) { cap *= 2; buf = realloc(buf, cap); }
+                memcpy(buf + blen, s + off, cl);
+                blen += cl;
+            }
+            out = make_string(buf, blen);
+            free(buf);
+            free(offs);
         }
-        out = make_string(buf, blen);
-        free(buf);
     } else {
         out = make_list();
         for (sxl_i64 i = start; step > 0 ? i < stop : i > stop; i += step) {

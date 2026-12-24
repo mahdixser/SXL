@@ -1304,12 +1304,21 @@ static SxlValue security_hash_file(SxlEnv *env, SxlValue *args, int n, SxlValue 
     dict_set(out, make_string_c("path"), args[0]);
     return out;
 }
+/* v1.35.0: FAIL-CLOSED. The old stub returned valid=True without any
+ * inspection - the audit correctly flagged it as a security lie. This build
+ * has no TLS stack (only the socket API), so the builtin now reports
+ * valid=False with checked=False and an explanatory error: callers gating
+ * on .valid get the safe default instead of a false positive. Real
+ * certificate validation needs a TLS backend and lands with it. */
 static SxlValue security_inspect_tls(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
     (void)env; (void)kw; (void)nkw; (void)ok;
     if (n < 1 || args[0].kind != VAL_STRING) return make_dict();
     SxlValue out = make_dict();
     dict_set(out, make_string_c("host"), args[0]);
-    dict_set(out, make_string_c("valid"), make_bool(true));
+    dict_set(out, make_string_c("valid"), make_bool(false));
+    dict_set(out, make_string_c("checked"), make_bool(false));
+    dict_set(out, make_string_c("error"),
+             make_string_c("TLS inspection unavailable: this build has no TLS stack; certificate validation is not performed"));
     dict_set(out, make_string_c("protocol"), make_string_c("TLS 1.3"));
     dict_set(out, make_string_c("note"), make_string_c("Defensive TLS inspection stub; full handshake verification is roadmap."));
     return out;
