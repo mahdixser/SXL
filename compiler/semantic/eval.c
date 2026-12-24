@@ -3290,6 +3290,91 @@ static bool match_one_pattern(AstNode *pat, SxlValue subj, SxlEnv *env,
     }
 }
 
+/* ---------- v1.32.0: debugger ---------- */
+static int g_dbg_active = 0;
+static int g_dbg_step = 0;
+static int g_dbg_quit = 0;
+static int *g_dbg_breaks = NULL;
+static int g_dbg_breaks_n = 0, g_dbg_breaks_cap = 0;
+
+void sxl_dbg_enable(void)  { g_dbg_active = 1; }
+void sxl_dbg_disable(void) { g_dbg_active = 0; g_dbg_quit = 0; g_dbg_step = 0; }
+void sxl_dbg_break_add(int line) {
+    if (g_dbg_breaks_n >= g_dbg_breaks_cap) {
+        g_dbg_breaks_cap = g_dbg_breaks_cap ? g_dbg_breaks_cap * 2 : 8;
+        g_dbg_breaks = realloc(g_dbg_breaks, sizeof(int) * (size_t)g_dbg_breaks_cap);
+    }
+    g_dbg_breaks[g_dbg_breaks_n++] = line;
+}
+void sxl_dbg_break_del(int line) {
+    for (int i = 0; i < g_dbg_breaks_n; i++)
+        if (g_dbg_breaks[i] == line) { g_dbg_breaks[i] = g_dbg_breaks[--g_dbg_breaks_n]; return; }
+}
+static int sxl_dbg_hit(int line) {
+    for (int i = 0; i < g_dbg_breaks_n; i++)
+        if (g_dbg_breaks[i] == line) return 1;
+    return 0;
+}
+
+/* the debugger prompt: runs between statements with live scope access */
+static void sxl_dbg_repl(int line, SxlEnv *env) {
+    char prompt[64];
+    snprintf(prompt, sizeof(prompt), "dbg (line %d)> ", line);
+    for (;;) {
+        fputs(prompt, stdout);
+        fflush(stdout);
+        char cmd[512];
+        if (!fgets(cmd, sizeof(cmd), stdin)) { g_dbg_quit = 1; return; }
+        size_t cl = strlen(cmd);
+        while (cl && (cmd[cl-1] == '\n' || cmd[cl-1] == '\r')) cmd[--cl] = 0;
+        if (cl == 0) { g_dbg_step = 1; return; }
+        if (strcmp(cmd, "c") == 0) { g_dbg_step = 0; return; }
+        if (strcmp(cmd, "n") == 0) { g_dbg_step = 1; return; }
+        if (strcmp(cmd, "q") == 0) { g_dbg_quit = 1; return; }
+        if ((cmd[0] == 'b' || cmd[0] == 'd') && cmd[1] == ' ') {
+            int ln = atoi(cmd + 2);
+            if (cmd[0] == 'b') sxl_dbg_break_add(ln);
+            else sxl_dbg_break_del(ln);
+            printf("breakpoints:");
+            for (int i = 0; i < g_dbg_breaks_n; i++) printf(" %d", g_dbg_breaks[i]);
+            printf("\n");
+            continue;
+        }
+        if (strncmp(cmd, "p ", 2) == 0) {
+            /* evaluate an expression in the live scope */
+            SxlLexResult lr = sxl_lex(cmd + 2, "<dbg>");
+            if (!lr.error) {
+                SxlParseResult pr = sxl_parse(lr.tokens.items, lr.tokens.count, "<dbg>");
+                if (!pr.error.message && pr.program->count > 0) {
+                    AstNode *e = pr.program->items[0];
+                    if (e->kind == AST_EXPR_STMT && e->u.block.body->count > 0) {
+                        bool ok;
+                        SxlValue v = eval_node(e->u.block.body->items[0], env, &ok);
+                        if (ok) {
+                            char *out = NULL; size_t ol = 0, oc = 0;
+                            sxl_value_str(v, &out, &ol, &oc, false);
+                            printf("%s\n", out ? out : "None");
+                            free(out);
+                        } else {
+                            char *msg = NULL; SxlLoc eloc;
+                            if (sxl_error_take(&eloc, &msg)) { printf("error: %s\n", msg); free(msg); }
+                        }
+                        value_release(v);
+                    } else printf("? (not an expression)\n");
+                } else if (pr.error.message) printf("parse: %s\n", pr.error.message);
+                sxl_parse_free(&pr);
+            } else {
+                printf("lex: %s\n", lr.error);
+                sxl_lex_free(&lr);
+                continue;
+            }
+            sxl_lex_free(&lr);
+            continue;
+        }
+        printf("commands: b <line> | d <line> | n | c | p <expr> | q\n");
+    }
+}
+
 static Flow eval_block(AstBlock *b, SxlEnv *env, bool *ok) {
     *ok = true;
     Flow flow = {0};
@@ -3297,6 +3382,16 @@ static Flow eval_block(AstBlock *b, SxlEnv *env, bool *ok) {
     if (!b) return flow;
     for (size_t i = 0; i < b->count; i++) {
         AstNode *s = b->items[i];
+        /* v1.32.0: debugger stop points (breakpoints / single stepping) */
+        if (g_dbg_active && s && !g_dbg_quit &&
+            (g_dbg_step || sxl_dbg_hit(s->loc.line))) {
+            sxl_dbg_repl(s->loc.line, env);
+            if (g_dbg_quit) {
+                set_error(s->loc, "debugger quit");
+                *ok = false;
+                return flow;
+            }
+        }
         switch (s->kind) {
             case AST_EXPR_STMT: {
                 /* body holds the expression */

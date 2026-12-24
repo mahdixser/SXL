@@ -7,6 +7,12 @@ cases. Each subsequent release will move SXL closer to its long-term goal of
 native execution performance while preserving the simple developer
 experience.
 
+## v1.32.0 - developer tools (complete)
+
+- `sxl fmt` - real token-based formatter with parse-verified output.
+- `sxl doc` - markdown API reference from the AST.
+- `sxl dbg` - breakpoints, stepping and live-scope expression printing.
+
 ## v1.31.0 - generics + SXP (complete)
 
 - Declared type parameters (`def f[T](x: List[T])`) with enforced

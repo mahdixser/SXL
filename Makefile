@@ -5,7 +5,7 @@
 # only third-party API used at runtime is the platform socket API for the
 # `network` module, which is part of libc on Linux and ws2_32 on Windows.
 
-VERSION := 1.31.0
+VERSION := 1.32.0
 
 CC      ?= gcc
 CFLAGS  ?= -std=c17 -D_GNU_SOURCE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-but-set-variable -Wno-unused-result -Wno-unused-function -Icompiler -Icompiler/lexer -Icompiler/ast -Icompiler/parser -Icompiler/semantic -Icompiler/codegen -Icompiler/ir -Icompiler/jit -Icompiler/core -Itools/sxl
@@ -325,6 +325,16 @@ test: $(BIN) $(BINRT)
 	  cd /tmp/sxl_v131 && $(CURDIR)/$(BIN) main.sx | grep -q "sxp e2e ok" && \
 	  cd /tmp/sxl_v131 && $(CURDIR)/$(BIN) sxp list | grep -q "mathlib.sx" && \
 	  echo "[PASS] sxp init/install/transitive-dep/list e2e"
+	# v1.32.0: fmt/doc/dbg developer tools
+	cp tests/test_v132_fmt.sx /tmp/sxl_fmt_in.sx && \
+	  ./$(BIN) fmt -w /tmp/sxl_fmt_in.sx && \
+	  ./$(BIN) run /tmp/sxl_fmt_in.sx | grep -q "fmt ok" && \
+	  ./$(BIN) fmt /tmp/sxl_fmt_in.sx | grep -q "shape_area" && \
+	  echo "[PASS] sxl fmt round-trip (valid output, normalized layout)"
+	./$(BIN) doc tests/test_v132_fmt.sx | grep -q "def shape_area" && \
+	  echo "[PASS] sxl doc emits API reference"
+	printf 'b 3\nn\np y\nc\n' | ./$(BIN) dbg tests/test_v132_dbg.sx | grep -q "y:" && \
+	  echo "[PASS] sxl dbg breakpoints + expression print"
 
 clean:
 	rm -f $(BIN) $(OBJ)

@@ -2,7 +2,7 @@
 
 > Python-inspired syntax. Native execution. Built for systems, performance and security.
 
-**Current release: v1.31.0** (2026-12-23) - changes in [CHANGELOG.md](CHANGELOG.md); each release's exact tree ships as its `src/vX.Y.Z` branch and the `SXLSRC-x.y.z.zip` asset on its GitHub release.
+**Current release: v1.32.0** (2026-12-24) - changes in [CHANGELOG.md](CHANGELOG.md); each release's exact tree ships as its `src/vX.Y.Z` branch and the `SXLSRC-x.y.z.zip` asset on its GitHub release.
 
 SX Lang is a general-purpose programming language with a Python-like surface
 syntax, a tree-walking interpreter implemented in portable C, and a built-in

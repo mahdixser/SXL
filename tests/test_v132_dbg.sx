@@ -1,0 +1,4 @@
+y = 10
+z = y * 2
+print("y:", y)
+print("done")

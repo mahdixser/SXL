@@ -76,6 +76,12 @@ SxlValue sxl_rt_slice(SxlValue obj, sxl_i64 start, sxl_i64 stop, sxl_i64 step,
                       SxlLoc loc, bool *ok);                          /* v1.14.0 */
 void     sxl_rt_error(SxlLoc loc, const char *fmt, ...);
 
+/* ---- v1.32.0: debugger hooks (implemented in eval.c) ---- */
+void sxl_dbg_enable(void);
+void sxl_dbg_disable(void);
+void sxl_dbg_break_add(int line);
+void sxl_dbg_break_del(int line);
+
 #endif /* SXL_RT_BRIDGE_H */
 
 /* v1.11.0 JIT: free an object whose refcount was already decremented to

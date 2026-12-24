@@ -1,0 +1,4 @@
+def shape_area(r, h):
+    x = r + h
+    return x
+print("fmt ok")

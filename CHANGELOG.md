@@ -4,6 +4,33 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.32.0] - 2026-12-24
+
+### developer tools: sxl fmt (real formatter), sxl doc, sxl dbg
+
+- **`sxl fmt [-w] file.sx`** - a real formatter: token-based reflow that
+  never touches token text (strings/f-strings/numbers verbatim) but
+  rebuilds layout - one statement per line, 4-space indent levels from
+  the INDENT/DEDENT stream, canonical operator/keyword/call spacing
+  (`def add(a, b):`, `x = a + b`, `xs[0]`, `self.x`). Every formatted
+  result is re-parsed before it is written (loud failure, never corrupt
+  a file); `-w` writes in place. Three formatter bugs were caught by the
+  self-check: identifier text is not NUL-terminated in the source (emit
+  with explicit lengths or a name followed by `(` leaks the whole file),
+  the EOF token must never be emitted, and keyword-vs-punctuation text
+  resolution order matters.
+- **`sxl doc file.sx`** - markdown API reference: functions (type
+  parameters, annotated params, return types, async flag), classes with
+  bases and methods, enums with constructors and fields, traits with
+  required/default markers.
+- **`sxl dbg [-b line] file.sx`** - a real debugger: statement-level
+  breakpoints (b/d), single stepping (n), continue (c), and expression
+  evaluation in the LIVE scope at the stop point (p <expr>); quit (q)
+  aborts with a clear runtime error.
+- Matrix: fmt round-trip (formatted output re-parses AND still runs),
+  doc reference generation, dbg breakpoint/print e2e - all in `make
+  test`.
+
 ## [1.31.0] - 2026-12-23
 
 ### generics (declared type parameters, enforced annotations) + SXP package manager

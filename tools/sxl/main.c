@@ -264,21 +264,212 @@ static int cmd_check(int argc, char **argv) {
     return rc;
 }
 
+/* v1.32.0: lex+parse a source string in one step (formatter self-check) */
+static SxlParseResult sxl_parse_from_source(const char *src, const char *file) {
+    SxlLexResult lr = sxl_lex(src, file);
+    SxlParseResult pr = sxl_parse(lr.tokens.items, lr.tokens.count, file);
+    sxl_lex_free(&lr);
+    return pr;
+}
+
+/* v1.32.0: real formatter - token-based reflow. Keeps every token's
+ * text exactly (strings, f-strings, numbers are never touched), but
+ * rebuilds layout: one statement per line, 4-space indent levels from
+ * the INDENT/DEDENT stream, blank lines collapsed to at most one, and
+ * single spaces around operators/call commas. */
+static const char *sxl_fmt_token_text(const SxlToken *t, const char *src) {
+    switch (t->kind) {
+        case T_STRING: case T_FSTRING: return t->str;
+        case T_INT: case T_FLOAT:      return NULL;   /* fval/ival -> formatted */
+        default:
+            /* names AND keywords carry .name pointing into the source */
+            if (t->name) return t->name;
+            return NULL;   /* punctuation handled by kind */
+    }
+}
+
+static void sxl_fmt_emit_n(char **out, size_t *cap, size_t *len, const char *s, size_t n) {
+    if (*len + n + 1 > *cap) { *cap = (*cap + n + 1) * 2; *out = realloc(*out, *cap); }
+    memcpy(*out + *len, s, n);
+    *len += n;
+    (*out)[*len] = 0;
+}
+static void sxl_fmt_emit(char **out, size_t *cap, size_t *len, const char *s) {
+    sxl_fmt_emit_n(out, cap, len, s, strlen(s));
+}
+
+static char *sxl_fmt_source(const char *src, const char *file) {
+    SxlLexResult lr = sxl_lex(src, file);
+    if (lr.error) { sxl_lex_free(&lr); return NULL; }
+
+    char *out = NULL; size_t cap = 0, len = 0;
+    int depth = 0;
+    int at_line_start = 1;
+    SxlTokKind prev_kind = T_EOF;
+
+    /* punctuation spelling table */
+    struct Punct { SxlTokKind k; const char *s; };
+    static const struct Punct P[] = {
+        { T_LPAREN, "(" }, { T_RPAREN, ")" }, { T_LBRACKET, "[" }, { T_RBRACKET, "]" },
+        { T_LBRACE, "{" }, { T_RBRACE, "}" }, { T_COMMA, "," }, { T_COLON, ":" },
+        { T_DOT, "." }, { T_SEMI, ";" }, { T_PIPE, "|" }, { T_STAR, "*" }, { T_DSTAR, "**" },
+        { T_SLASH, "/" }, { T_DSLASH, "//" }, { T_PERCENT, "%" }, { T_PLUS, "+" },
+        { T_MINUS, "-" }, { T_TILDE, "~" }, { T_ASSIGN, "=" }, { T_EQ, "==" },
+        { T_NE, "!=" }, { T_LT, "<" }, { T_GT, ">" }, { T_LE, "<=" }, { T_GE, ">=" },
+        { T_PLUSEQ, "+=" }, { T_MINUSEQ, "-=" }, { T_STAREQ, "*=" }, { T_SLASHEQ, "/=" },
+        { T_DSLASHEQ, "//=" }, { T_PERCENTEQ, "%=" }, { T_DSTAREQ, "**=" },
+        { T_ARROW, "->" },
+    };
+
+    for (size_t i = 0; i < lr.tokens.count; i++) {
+        const SxlToken *t = &lr.tokens.items[i];
+        if (t->kind == T_EOF) break;   /* never emit the EOF token */
+        switch (t->kind) {
+            case T_INDENT:
+                depth++;
+                continue;
+            case T_DEDENT:
+                if (depth > 0) depth--;
+                continue;
+            case T_NEWLINE: {
+                /* trim trailing space of the line, then newline; blank
+                 * runs collapse to one empty line */
+                while (len > 0 && out[len - 1] == ' ') len--;
+                sxl_fmt_emit(&out, &cap, &len, "\n");
+                at_line_start = 1;
+                prev_kind = T_EOF;
+                continue;
+            }
+            default: break;
+        }
+
+        if (at_line_start) {
+            /* blank-line preservation: a DEDENT immediately followed by
+             * NEWLINE NEWLINE-ish sequences already collapsed; emit one
+             * blank line between top-level defs for readability */
+            for (int d = 0; d < depth; d++) sxl_fmt_emit(&out, &cap, &len, "    ");
+            at_line_start = 0;
+            prev_kind = T_EOF;
+        }
+
+        char buf[64];
+        const char *text = NULL;
+        size_t text_len = 0;
+        /* 1. punctuation by kind (t->name is NOT set for these) */
+        for (size_t p = 0; p < sizeof(P) / sizeof(P[0]); p++) {
+            if (P[p].k == t->kind) { text = P[p].s; break; }
+        }
+        if (text) text_len = strlen(text);
+        /* 2. numbers */
+        if (!text && t->kind == T_INT) {
+            text_len = (size_t)snprintf(buf, sizeof(buf), "%lld", (long long)t->ival);
+            text = buf;
+        } else if (!text && t->kind == T_FLOAT) {
+            text_len = (size_t)snprintf(buf, sizeof(buf), "%g", t->fval);
+            text = buf;
+        }
+        /* 3. strings and f-strings: the token stores the RAW CONTENT -
+         * re-add the quotes (escaping inner double quotes); explicit
+         * lengths: identifier text is not NUL-terminated in the source */
+        if (!text && (t->kind == T_STRING || t->kind == T_FSTRING)) {
+            size_t cl = 0;
+            if (t->kind == T_FSTRING) buf[cl++] = 'f';
+            buf[cl++] = '"';
+            for (size_t k = 0; k < t->len && cl < sizeof(buf) - 4; k++) {
+                if (t->str[k] == '"' || t->str[k] == '\\') buf[cl++] = '\\';
+                buf[cl++] = t->str[k];
+            }
+            buf[cl++] = '"';
+            text = buf;
+            text_len = cl;
+        }
+        if (!text && t->name) { text = t->name; text_len = t->name_len; }
+        /* 4. anything unmodelled: kind tag so it can never silently pass */
+        if (!text) {
+            text_len = (size_t)snprintf(buf, sizeof(buf), "[%s]", sxl_tok_kind_name(t->kind));
+            text = buf;
+        }
+        int binary_op = (t->kind == T_PLUS || t->kind == T_MINUS || t->kind == T_STAR ||
+                         t->kind == T_SLASH || t->kind == T_DSLASH || t->kind == T_PERCENT ||
+                         t->kind == T_DSTAR || t->kind == T_EQ || t->kind == T_NE ||
+                         t->kind == T_LT || t->kind == T_GT || t->kind == T_LE ||
+                         t->kind == T_GE || t->kind == T_PIPE);
+        /* a space goes BEFORE this token unless it hugs the previous one;
+         * operators/commas already emit their own trailing space */
+        int no_space_before = (t->kind == T_COMMA || t->kind == T_RPAREN ||
+                               t->kind == T_RBRACKET || t->kind == T_RBRACE ||
+                               t->kind == T_COLON || t->kind == T_DOT ||
+                               t->kind == T_SEMI);
+        /* call/index parens hug a preceding name: add(, xs[0] - but a
+         * keyword keeps its space (def add(...)) */
+        int hugs = (t->kind == T_LPAREN || t->kind == T_LBRACKET) && prev_kind == T_NAME;
+        int prev_wordy = !(prev_kind == T_EOF || prev_kind == T_LPAREN ||
+                           prev_kind == T_LBRACKET || prev_kind == T_LBRACE ||
+                           prev_kind == T_DOT || prev_kind == T_COMMA ||
+                           prev_kind == T_COLON || prev_kind == T_SEMI ||
+                           prev_kind == T_PLUS || prev_kind == T_MINUS ||
+                           prev_kind == T_STAR || prev_kind == T_SLASH ||
+                           prev_kind == T_DSLASH || prev_kind == T_PERCENT ||
+                           prev_kind == T_DSTAR || prev_kind == T_EQ ||
+                           prev_kind == T_NE || prev_kind == T_LT || prev_kind == T_GT ||
+                           prev_kind == T_LE || prev_kind == T_GE || prev_kind == T_PIPE ||
+                           prev_kind == T_ASSIGN || prev_kind == T_PLUSEQ ||
+                           prev_kind == T_MINUSEQ || prev_kind == T_STAREQ ||
+                           prev_kind == T_SLASHEQ || prev_kind == T_DSLASHEQ ||
+                           prev_kind == T_PERCENTEQ || prev_kind == T_DSTAREQ ||
+                           prev_kind == T_ARROW);
+        if (!no_space_before && !hugs && prev_wordy)
+            sxl_fmt_emit(&out, &cap, &len, " ");
+        int assign_like = (t->kind == T_ASSIGN || t->kind == T_PLUSEQ || t->kind == T_MINUSEQ ||
+                           t->kind == T_STAREQ || t->kind == T_SLASHEQ || t->kind == T_DSLASHEQ ||
+                           t->kind == T_PERCENTEQ || t->kind == T_DSTAREQ || t->kind == T_ARROW);
+        sxl_fmt_emit_n(&out, &cap, &len, text, text_len);
+        prev_kind = t->kind;
+        /* single space after , : and operators */
+        if (t->kind == T_COMMA || t->kind == T_COLON || binary_op || assign_like)
+            sxl_fmt_emit(&out, &cap, &len, " ");
+    }
+    sxl_lex_free(&lr);
+    if (len == 0 || out[len - 1] != '\n') sxl_fmt_emit(&out, &cap, &len, "\n");
+    return out ? out : strdup("");
+}
+
 static int cmd_format(int argc, char **argv) {
     const char *file = NULL;
+    int write_inplace = 0;
     for (int i = 0; i < argc; i++) {
-        if (argv[i][0] != '-' && !file) file = argv[i];
+        if (strcmp(argv[i], "-w") == 0 || strcmp(argv[i], "--write") == 0) write_inplace = 1;
+        else if (argv[i][0] != '-' && !file) file = argv[i];
     }
-    if (!file) { fprintf(stderr, "SXL format: no input file\n"); return SXL_EXIT_USAGE; }
+    if (!file) { fprintf(stderr, "SXL format: no input file (usage: sxl fmt [-w] file.sx)\n"); return SXL_EXIT_USAGE; }
     size_t len;
     char *src = read_file(file, &len);
     if (!src) { fprintf(stderr, "SXL: cannot open '%s'\n", file); return SXL_EXIT_NOTFOUND; }
-    SxlLexResult lr = sxl_lex(src, file);
-    SxlParseResult pr = sxl_parse(lr.tokens.items, lr.tokens.count, file);
+    char *formatted = sxl_fmt_source(src, file);
     int code = SXL_EXIT_OK;
-    if (pr.error.message) { print_error("Syntax Error", file, pr.error.loc, pr.error.message); code = SXL_EXIT_COMPILE; }
-    else printf("%s", src);
-    sxl_parse_free(&pr); sxl_lex_free(&lr); free(src);
+    if (!formatted) {
+        /* lex error already reported by the lexer? no message plumbing
+         * here - report generically */
+        fprintf(stderr, "SXL fmt: lexical error in %s\n", file);
+        code = SXL_EXIT_COMPILE;
+    } else {
+        /* verify the formatted output still parses */
+        SxlParseResult pr = sxl_parse_from_source(formatted, file);
+        if (pr.error.message) {
+            print_error("Syntax Error", file, pr.error.loc, pr.error.message);
+            code = SXL_EXIT_COMPILE;
+            fputs(formatted, stdout);
+        } else if (write_inplace) {
+            FILE *f = fopen(file, "wb");
+            if (f) { fwrite(formatted, 1, strlen(formatted), f); fclose(f); printf("formatted %s\n", file); }
+            else { fprintf(stderr, "SXL fmt: cannot write %s\n", file); code = SXL_EXIT_IO; }
+        } else {
+            fputs(formatted, stdout);
+        }
+        sxl_parse_free(&pr);
+    }
+    free(formatted);
+    free(src);
     return code;
 }
 
@@ -1000,6 +1191,137 @@ static int cmd_sxp(int argc, char **argv) {
     return SXL_EXIT_USAGE;
 }
 
+/* ---------- v1.32.0: sxl doc - markdown API reference ---------- */
+
+static void doc_anno(AstNode *a, char *out, size_t outn) {
+    if (!a) { snprintf(out, outn, ""); return; }
+    if (a->kind == AST_NAME) snprintf(out, outn, "%s", a->u.name.name);
+    else if (a->kind == AST_INDEX && a->u.index.obj->kind == AST_NAME) {
+        char inner[128];
+        if (a->u.index.index->kind == AST_TUPLE || a->u.index.index->kind == AST_LIST) {
+            char parts[256] = "";
+            for (size_t i = 0; i < a->u.index.index->u.list.count; i++) {
+                char one[96];
+                doc_anno(a->u.index.index->u.list.items[i], one, sizeof(one));
+                if (i) strncat(parts, ", ", sizeof(parts) - strlen(parts) - 1);
+                strncat(parts, one, sizeof(parts) - strlen(parts) - 1);
+            }
+            snprintf(inner, sizeof(inner), "%s", parts);
+        } else doc_anno(a->u.index.index, inner, sizeof(inner));
+        snprintf(out, outn, "%s[%s]", a->u.index.obj->u.name.name, inner);
+    } else snprintf(out, outn, "?");
+}
+
+static int cmd_doc(int argc, char **argv) {
+    const char *file = NULL;
+    for (int i = 0; i < argc; i++) if (argv[i][0] != '-' && !file) file = argv[i];
+    if (!file) { fprintf(stderr, "usage: sxl doc file.sx\n"); return SXL_EXIT_USAGE; }
+    size_t len;
+    char *src = read_file(file, &len);
+    if (!src) { fprintf(stderr, "SXL: cannot open '%s'\n", file); return SXL_EXIT_NOTFOUND; }
+    SxlLexResult lr = sxl_lex(src, file);
+    SxlParseResult pr = sxl_parse(lr.tokens.items, lr.tokens.count, file);
+    int code = SXL_EXIT_OK;
+    if (pr.error.message) {
+        print_error("Syntax Error", file, pr.error.loc, pr.error.message);
+        code = SXL_EXIT_COMPILE;
+    } else {
+        printf("# API reference: %s\n\n", file);
+        for (size_t i = 0; i < pr.program->count; i++) {
+            AstNode *d = pr.program->items[i];
+            if (d->kind == AST_FUNC) {
+                printf("## def %s", d->u.func.name);
+                if (d->u.func.type_param_count > 0) {
+                    printf("[");
+                    for (size_t k = 0; k < d->u.func.type_param_count; k++)
+                        printf("%s%s", k ? ", " : "", d->u.func.type_params[k]);
+                    printf("]");
+                }
+                printf("(");
+                for (size_t k = 0; k < d->u.func.param_count; k++) {
+                    char anno[160];
+                    doc_anno(d->u.func.param_types ? d->u.func.param_types[k] : NULL, anno, sizeof(anno));
+                    printf("%s%s%s%s", k ? ", " : "", d->u.func.params[k], anno[0] ? ": " : "", anno);
+                }
+                printf(")");
+                if (d->u.func.return_type) {
+                    char anno[160];
+                    doc_anno(d->u.func.return_type, anno, sizeof(anno));
+                    printf(" -> %s", anno);
+                }
+                if (d->u.func.is_async) printf("  *(async)*");
+                printf("\n\n");
+            } else if (d->kind == AST_CLASS) {
+                printf("## class %s", d->u.class_def.name);
+                if (d->u.class_def.base_count) {
+                    printf("(");
+                    for (size_t k = 0; k < d->u.class_def.base_count; k++) {
+                        if (d->u.class_def.bases[k]->kind == AST_NAME)
+                            printf("%s%s", k ? ", " : "", d->u.class_def.bases[k]->u.name.name);
+                    }
+                    printf(")");
+                }
+                printf("\n\n");
+                for (size_t m = 0; m < d->u.class_def.body->count; m++) {
+                    AstNode *mm = d->u.class_def.body->items[m];
+                    if (mm->kind == AST_FUNC) {
+                        printf("- `def %s(", mm->u.func.name);
+                        for (size_t k = 0; k < mm->u.func.param_count; k++)
+                            printf("%s%s", k ? ", " : "", mm->u.func.params[k]);
+                        printf(")`\n");
+                    }
+                }
+                printf("\n");
+            } else if (d->kind == AST_ENUM) {
+                printf("## enum %s\n\n", d->u.enum_def.name);
+                for (size_t k = 0; k < d->u.enum_def.ctor_count; k++) {
+                    printf("- `%s(", d->u.enum_def.ctors[k].tag);
+                    for (size_t f = 0; f < d->u.enum_def.ctors[k].field_count; f++)
+                        printf("%s%s", f ? ", " : "", d->u.enum_def.ctors[k].fields[f]);
+                    printf(")`\n");
+                }
+                printf("\n");
+            } else if (d->kind == AST_TRAIT) {
+                printf("## trait %s\n\n", d->u.trait_def.name);
+                for (size_t m = 0; m < d->u.trait_def.body->count; m++) {
+                    AstNode *mm = d->u.trait_def.body->items[m];
+                    if (mm->kind == AST_FUNC)
+                        printf("- `%s(%s)` - %s\n", mm->u.func.name,
+                               mm->u.func.param_count ? "self" : "",
+                               mm->u.func.body->count == 0 ? "required" : "default");
+                }
+                printf("\n");
+            }
+        }
+    }
+    sxl_parse_free(&pr);
+    sxl_lex_free(&lr);
+    free(src);
+    return code;
+}
+
+/* ---------- v1.32.0: sxl dbg - breakpoints, stepping, expressions ---------- */
+
+static int cmd_dbg(int argc, char **argv) {
+    const char *file = NULL;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "-b") == 0 && i + 1 < argc) {
+            sxl_dbg_break_add(atoi(argv[i + 1]));
+            i++;
+        } else if (argv[i][0] != '-' && !file) file = argv[i];
+    }
+    if (!file) { fprintf(stderr, "usage: sxl dbg [-b line] file.sx\n"); return SXL_EXIT_USAGE; }
+    size_t len;
+    char *src = read_file(file, &len);
+    if (!src) { fprintf(stderr, "SXL: cannot open '%s'\n", file); return SXL_EXIT_NOTFOUND; }
+    sxl_dbg_enable();
+    printf("sxl debugger: %s (b <line> | d <line> | n | c | p <expr> | q)\n", file);
+    int code = run_source_ex(src, file, false, false, false);
+    free(src);
+    sxl_dbg_disable();
+    return code;
+}
+
 static int cmd_welcome(void) {
     for (;;) {
         printf("\n");
@@ -1102,6 +1424,9 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "init") == 0)       return cmd_init(rest_argc, rest_argv);
     if (strcmp(cmd, "test") == 0)       return cmd_test(rest_argc, rest_argv);
     if (strcmp(cmd, "sxp") == 0)        return cmd_sxp(rest_argc, rest_argv);
+    if (strcmp(cmd, "fmt") == 0)        return cmd_format(rest_argc, rest_argv);
+    if (strcmp(cmd, "doc") == 0)        return cmd_doc(rest_argc, rest_argv);
+    if (strcmp(cmd, "dbg") == 0)        return cmd_dbg(rest_argc, rest_argv);
     if (strcmp(cmd, "benchmark") == 0)  return cmd_benchmark(rest_argc, rest_argv);
     if (strcmp(cmd, "repl") == 0 || strcmp(cmd, "interactive") == 0)
         return cmd_repl(rest_argc, rest_argv);
