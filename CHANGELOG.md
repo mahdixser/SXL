@@ -66,6 +66,22 @@ binary - all six must agree byte for byte (75 PASS / 0 FAIL).
   on every call, and the suite sources' `nxt()` workarounds can be lifted
   later.
 
+### lightweight build: Rust-class footprint (Rust-like lightweight)
+
+- The default build now compiles with `-ffunction-sections -fdata-sections`
+  and links with `-Wl,--gc-sections`: the linker drops every unreferenced
+  function/data section. Measured on this environment:
+  `sxl` 562,592 -> 528,096 bytes, `sxlrt` 472,624 -> 454,112, and an AOT
+  built hello-world program 473,379 -> 454,867 bytes (the program embeds
+  the runtime template, so every `sxl build` output shrinks with it).
+  Zero semantic change - the full suite passes (75 PASS / 0 FAIL) and the
+  speedtest matrix was re-run on this exact binary.
+- Measured footprint of the shipped artifacts (reference points: a
+  stripped Rust hello release binary is ~300-350 KB, C hello ~750 KB,
+  CPython interpreter startup ~10 MB RSS): interpreter startup ~2 ms and
+  ~8.6 MB RSS for the whole compiler+runtime, an AOT program ~1 ms and
+  ~5.4 MB RSS with the runtime embedded, AOT kernels from 245 code bytes.
+
 ### verification
 
 - `tests/test_v134_bugs.sx`: lexer ops, typed-slot binds, typed-list
