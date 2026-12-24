@@ -137,6 +137,7 @@ test: $(BIN) $(BINRT)
 	# (evaluator, no-vm, VM opt0/opt2, JIT) must agree byte-for-byte, and
 	# the standalone AOT binary too.
 	./$(BIN) test tests/test_v134_bugs.sx
+	./$(BIN) test tests/test_v134_hw.sx
 	./$(BIN) run tests/test_v134_bugs.sx > /tmp/sxl_v134_eval.out
 	./$(BIN) run tests/test_v134_bugs.sx --no-vm > /tmp/sxl_v134_novm.out
 	./$(BIN) run tests/test_v134_bugs.sx --opt=0 > /tmp/sxl_v134_opt0.out

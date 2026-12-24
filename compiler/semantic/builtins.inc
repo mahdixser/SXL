@@ -3057,7 +3057,222 @@ static SxlValue bi_arena_info(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, 
     return out;
 }
 
+
+/* ---------- v1.34.0: hw - bare-metal hardware access ----------
+ * Assembly-class hardware reach from SXL: CPUID leaves, the TSC cycle
+ * counter, MSRs, physical memory (/dev/mem mmap), I/O ports (ioperm) and
+ * the PCI device tree. Root-only operations fail gracefully with a
+ * runtime error naming the missing capability. Linux-only; other
+ * platforms register the same names and report "unsupported". */
+
+#include <fcntl.h>
+#include <unistd.h>
+#include <dirent.h>
+#include <sys/mman.h>
+#if defined(__x86_64__) || defined(__i386__)
+#include <cpuid.h>
+#include <sys/io.h>
+#endif
+
+static SxlValue bi_hw_cpu_name(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)args; (void)n; (void)kw; (void)nkw;
+#if defined(__x86_64__) || defined(__i386__)
+    unsigned a, b, c, d;
+    char brand[49]; brand[48] = 0;
+    __cpuid(0x80000000, a, b, c, d);
+    if (a < 0x80000004) return make_string("unknown", 7);
+    char *w = brand;
+    for (unsigned leaf = 0x80000002; leaf <= 0x80000004; leaf++) {
+        __cpuid(leaf, a, b, c, d);
+        memcpy(w, &a, 4); memcpy(w + 4, &b, 4); memcpy(w + 8, &c, 4); memcpy(w + 12, &d, 4);
+        w += 16;
+    }
+    /* trim leading spaces (CPUID brand pads with them) */
+    char *s = brand; while (*s == ' ') s++;
+    return make_string(s, strlen(s));
+#else
+    return make_string("unsupported", 11);
+#endif
+}
+
+static SxlValue bi_hw_cpuid(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+#if defined(__x86_64__) || defined(__i386__)
+    if (n < 1 || args[0].kind != VAL_INT) { set_error(g_err.loc, "hw.cpuid(leaf, subleaf=0): leaf must be an integer"); *ok = false; return make_none(); }
+    unsigned leaf = (unsigned)args[0].u.i, sub = n >= 2 && args[1].kind == VAL_INT ? (unsigned)args[1].u.i : 0;
+    unsigned a, b, c, d;
+    __cpuid_count(leaf, sub, a, b, c, d);
+    char buf[96];
+    snprintf(buf, sizeof buf, "eax=%08x ebx=%08x ecx=%08x edx=%08x", a, b, c, d);
+    return make_string(buf, strlen(buf));
+#else
+    return make_string("unsupported", 11);
+#endif
+}
+
+static SxlValue bi_hw_rdtsc(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)args; (void)n; (void)kw; (void)nkw;
+#if defined(__x86_64__) || defined(__i386__)
+    unsigned lo, hi;
+    __asm__ volatile ("rdtsc" : "=a" (lo), "=d" (hi));
+    return make_int((sxl_i64)(((unsigned long long)hi << 32) | lo));
+#else
+    return make_int(0);
+#endif
+}
+
+static SxlValue bi_hw_meminfo(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)args; (void)n; (void)kw; (void)nkw;
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) { set_error(g_err.loc, "hw.meminfo: /proc/meminfo unavailable"); *ok = false; return make_none(); }
+    char line[256], out[1024]; size_t used = 0; out[0] = 0;
+    while (fgets(line, sizeof line, f)) {
+        if (strncmp(line, "MemTotal", 8) == 0 || strncmp(line, "MemAvailable", 12) == 0 ||
+            strncmp(line, "MemFree", 7) == 0 || strncmp(line, "SwapTotal", 9) == 0 ||
+            strncmp(line, "HugePages_Total", 15) == 0) {
+            used += (size_t)snprintf(out + used, sizeof out - used, "%s", line);
+            if (used >= sizeof out - 1) break;
+        }
+    }
+    fclose(f);
+    return make_string(out, used);
+}
+
+static SxlValue bi_hw_pci_list(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)args; (void)n; (void)kw; (void)nkw;
+    const char *base = "/sys/bus/pci/devices";
+    DIR *dir = opendir(base);
+    if (!dir) { set_error(g_err.loc, "hw.pci_list: /sys/bus/pci/devices unavailable"); *ok = false; return make_none(); }
+    size_t cap = 4096, used = 0;
+    char *out = malloc(cap); out[0] = 0;
+    struct dirent *e;
+    while ((e = readdir(dir))) {
+        if (e->d_name[0] == '.') continue;
+        char pth[512]; char vend[64] = "?", dev[64] = "?", cls[64] = "?";
+        snprintf(pth, sizeof pth, "%s/%s/vendor", base, e->d_name);
+        FILE *f = fopen(pth, "r"); if (f) { if (!fgets(vend, sizeof vend, f)) vend[0] = '?'; fclose(f); }
+        snprintf(pth, sizeof pth, "%s/%s/device", base, e->d_name);
+        f = fopen(pth, "r"); if (f) { if (!fgets(dev, sizeof dev, f)) dev[0] = '?'; fclose(f); }
+        snprintf(pth, sizeof pth, "%s/%s/class", base, e->d_name);
+        f = fopen(pth, "r"); if (f) { if (!fgets(cls, sizeof cls, f)) cls[0] = '?'; fclose(f); }
+        size_t need = strlen(e->d_name) + strlen(vend) + strlen(dev) + strlen(cls) + 32;
+        if (used + need >= cap) { cap = (used + need) * 2; out = realloc(out, cap); }
+        used += (size_t)snprintf(out + used, cap - used, "%s %.*s %.*s %.*s\n",
+                                 e->d_name,
+                                 (int)strcspn(vend, "\n"), vend,
+                                 (int)strcspn(dev, "\n"), dev,
+                                 (int)strcspn(cls, "\n"), cls);
+    }
+    closedir(dir);
+    SxlValue r = make_string(out, used);
+    free(out);
+    return r;
+}
+
+static SxlValue bi_hw_msr(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    if (n < 1 || args[0].kind != VAL_INT) { set_error(g_err.loc, "hw.msr(addr): addr must be an integer"); *ok = false; return make_none(); }
+#if defined(__x86_64__) || defined(__i386__)
+    int fd = open("/dev/cpu/0/msr", O_RDONLY);
+    if (fd < 0) { set_error(g_err.loc, "hw.msr: cannot open /dev/cpu/0/msr (root + msr module required)"); *ok = false; return make_none(); }
+    unsigned addr = (unsigned)args[0].u.i;
+    unsigned long long v = 0;
+    if (pread(fd, &v, 8, (off_t)addr) != 8) { close(fd); set_error(g_err.loc, "hw.msr: pread failed for MSR 0x%x", addr); *ok = false; return make_none(); }
+    close(fd);
+    return make_int((sxl_i64)v);
+#else
+    return make_int(0);
+#endif
+}
+
+static SxlValue bi_hw_ioport_read(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    if (n < 1 || args[0].kind != VAL_INT) { set_error(g_err.loc, "hw.ioport_read(port): port must be an integer"); *ok = false; return make_none(); }
+#if defined(__x86_64__) || defined(__i386__)
+    unsigned port = (unsigned)args[0].u.i;
+    if (ioperm(port, 1, 1) != 0) { set_error(g_err.loc, "hw.ioport_read: ioperm failed (root required) for port 0x%x", port); *ok = false; return make_none(); }
+    unsigned char v;
+    __asm__ volatile ("inb %w1, %b0" : "=a" (v) : "Nd" ((unsigned short)port));
+    ioperm(port, 1, 0);
+    return make_int((sxl_i64)v);
+#else
+    return make_int(0);
+#endif
+}
+
+static SxlValue bi_hw_ioport_write(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    if (n < 2 || args[0].kind != VAL_INT || args[1].kind != VAL_INT) { set_error(g_err.loc, "hw.ioport_write(port, value): both must be integers"); *ok = false; return make_none(); }
+#if defined(__x86_64__) || defined(__i386__)
+    unsigned port = (unsigned)args[0].u.i; unsigned char v = (unsigned char)args[1].u.i;
+    if (ioperm(port, 1, 1) != 0) { set_error(g_err.loc, "hw.ioport_write: ioperm failed (root required) for port 0x%x", port); *ok = false; return make_none(); }
+    __asm__ volatile ("outb %b0, %w1" :: "a" (v), "Nd" ((unsigned short)port));
+    ioperm(port, 1, 0);
+    return make_int(0);
+#else
+    return make_int(0);
+#endif
+}
+
+static SxlValue bi_hw_phys_read(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    if (n < 2 || args[0].kind != VAL_INT || args[1].kind != VAL_INT) { set_error(g_err.loc, "hw.phys_read(addr, size): both must be integers"); *ok = false; return make_none(); }
+    unsigned long long addr = (unsigned long long)args[0].u.i;
+    size_t size = (size_t)args[1].u.i;
+    if (size > 4096) size = 4096;
+    if (size == 0) return make_string("", 0);
+    int fd = open("/dev/mem", O_RDONLY);
+    if (fd < 0) { set_error(g_err.loc, "hw.phys_read: cannot open /dev/mem (root required)"); *ok = false; return make_none(); }
+    unsigned long long page = addr & ~0xfffULL; size_t off = (size_t)(addr - page);
+    size_t maplen = ((off + size + 0xfff) & ~0xfffULL);
+    void *m = mmap(NULL, maplen, PROT_READ, MAP_PRIVATE, fd, (off_t)page);
+    close(fd);
+    if (m == MAP_FAILED) { set_error(g_err.loc, "hw.phys_read: mmap of 0x%llx failed", (unsigned long long)page); *ok = false; return make_none(); }
+    unsigned char *bytes = (unsigned char *)m + off;
+    char *out = malloc(size * 3 + 1);
+    for (size_t i = 0; i < size; i++) sprintf(out + i * 3, "%02x ", bytes[i]);
+    out[size * 3 - 1] = 0;
+    SxlValue r = make_string(out, size * 3 - 1);
+    free(out);
+    munmap(m, maplen);
+    return r;
+}
+
+static SxlValue bi_hw_info(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)args; (void)n; (void)kw; (void)nkw;
+    SxlValue name = bi_hw_cpu_name(env, args, n, kw, nkw, ok);
+    if (!*ok) return make_none();
+    SxlValue mem = bi_hw_meminfo(env, args, n, kw, nkw, ok);
+    if (!*ok) { value_release(name); return make_none(); }
+    SxlValue pci = bi_hw_pci_list(env, args, n, kw, nkw, ok);
+    if (!*ok) { value_release(name); value_release(mem); return make_none(); }
+    SxlValue tsc = bi_hw_rdtsc(env, args, n, kw, nkw, ok);
+    size_t cap = 1600, used = 0;
+    char *out = malloc(cap);
+    used += (size_t)snprintf(out + used, cap - used,
+        "cpu: %.*s\ntsc: %lld\n%s\npci devices:\n%.*s",
+        (int)name.u.obj->str_len, name.u.obj->str,
+        (long long)tsc.u.i,
+        mem.u.obj->str,
+        (int)pci.u.obj->str_len, pci.u.obj->str);
+    value_release(name); value_release(mem); value_release(pci);
+    SxlValue r = make_string(out, used);
+    free(out);
+    return r;
+}
+
 static void register_builtins(SxlScope *globals) {
+    reg_builtin(globals, "hw_cpu_name", bi_hw_cpu_name);
+    reg_builtin(globals, "hw_cpuid", bi_hw_cpuid);
+    reg_builtin(globals, "hw_rdtsc", bi_hw_rdtsc);
+    reg_builtin(globals, "hw_meminfo", bi_hw_meminfo);
+    reg_builtin(globals, "hw_pci_list", bi_hw_pci_list);
+    reg_builtin(globals, "hw_msr", bi_hw_msr);
+    reg_builtin(globals, "hw_ioport_read", bi_hw_ioport_read);
+    reg_builtin(globals, "hw_ioport_write", bi_hw_ioport_write);
+    reg_builtin(globals, "hw_phys_read", bi_hw_phys_read);
+    reg_builtin(globals, "hw_info", bi_hw_info);
+
     reg_builtin(globals, "print", bi_print);
     reg_builtin(globals, "input", bi_input);
     reg_builtin(globals, "len", bi_len);

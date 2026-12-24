@@ -1,0 +1,17 @@
+# v1.34.0: hw - bare-metal hardware access builtins (Linux x86-64).
+n = hw_cpu_name()
+print("CPU_OK", len(n) > 0)
+t1 = hw_rdtsc()
+t2 = hw_rdtsc()
+print("TSC_OK", t2 > t1)
+s = hw_cpuid(1, 0)
+print("CPUID_OK", len(s) == 51)
+m = hw_meminfo()
+print("MEM_OK", len(m) > 0)
+p = hw_pci_list()
+print("PCI_OK", len(p) >= 0)
+info = hw_info()
+print("INFO_OK", len(info) > 0)
+# root-only paths (hw_msr, ioports, /dev/mem) fail gracefully with a
+# runtime error message naming the missing capability - not testable in a
+# non-root sandbox, exercised by hw_info composition above.

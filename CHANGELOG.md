@@ -66,6 +66,25 @@ binary - all six must agree byte for byte (75 PASS / 0 FAIL).
   on every call, and the suite sources' `nxt()` workarounds can be lifted
   later.
 
+### hw: assembly-class bare-metal hardware access (Linux x86-64)
+
+- Ten new global builtins put assembly-grade hardware reach one call away,
+  each failing gracefully with a runtime error that names the missing
+  capability (root/permissions) instead of crashing:
+  `hw_cpu_name()` (CPUID brand string), `hw_cpuid(leaf, subleaf)` (raw
+  eax/ebx/ecx/edx dump), `hw_rdtsc()` (the cycle counter - precise
+  in-process timing), `hw_meminfo()`, `hw_pci_list()` (full
+  /sys/bus/pci/devices scan: slot, vendor, device, class),
+  `hw_msr(addr)` (MSR read via /dev/cpu/0/msr), `hw_ioport_read(port)` /
+  `hw_ioport_write(port, value)` (ioperm + inb/outb),
+  `hw_phys_read(addr, size)` (mmap /dev/mem, hex dump, 4 KB cap) and
+  `hw_info()` (one-call composition). Covered by
+  `tests/test_v134_hw.sx` (CPU name, TSC monotonicity, CPUID leaf 1,
+  meminfo, PCI tree, info composition).
+- This is the first slice of the UEFI/firmware roadmap: the same
+  freestanding AOT + inline-asm direction will grow `hw` UEFI-boot
+  targets next.
+
 ### lightweight build: Rust-class footprint (Rust-like lightweight)
 
 - The default build now compiles with `-ffunction-sections -fdata-sections`
