@@ -849,12 +849,16 @@ static void pass_strength(IrFunc *fn) {
  */
 static bool op_hoistable(u8 op) {
     switch (op) {
-        case OP_LDC_I: case OP_LDC_F: case OP_LDC_OBJ:
-        case OP_MOV: case OP_BOX:
+        /* v1.34.0 FIX (bug 4): OP_BOX / OP_LDC_OBJ / obj-kind OP_MOV are
+         * NOT hoistable. The writer census only tracks i64/f64 registers;
+         * OBJ-kind destinations are invisible to it, so hoisting a boxed
+         * copy of a range variable froze `i / 4.0` at the initial value
+         * (the BIN_DYN read the pre-loop box forever). */
+        case OP_LDC_I: case OP_LDC_F:
         case OP_ADD_I: case OP_SUB_I: case OP_MUL_I:
         case OP_AND_I: case OP_OR_I: case OP_XOR_I:
         case OP_ADD_F: case OP_SUB_F: case OP_MUL_F:
-        case OP_NEG_I: case OP_NEG_F: case OP_I2F:
+        case OP_NEG_I: case OP_NEG_F:
         case OP_EQ_I: case OP_NE_I: case OP_LT_I: case OP_GT_I:
         case OP_LE_I: case OP_GE_I:
         case OP_EQ_F: case OP_NE_F: case OP_LT_F: case OP_GT_F:
@@ -1388,6 +1392,17 @@ static void pass_licm(IrFunc *fn) {
             s32 d = dst_gid(fn, &fn->code[pc]);
             if (d >= 0 && d <= G) { wcount[d]++; wpos[d] = pc; }
         }
+        /* v1.34.0 FIX (bug 4): a register written ANYWHERE inside
+         * [header..back] is loop-carried - even when dst_gid's census
+         * misses the writer (the range lowering's induction write is
+         * invisible to it). The census-only rule let `t = I2F(i)` of a
+         * range variable hoist out of its own loop, freezing every
+         * `i / c` expression at the initial value. */
+        char *wloop = calloc((size_t)G + 1, 1);
+        for (s32 pc = header; pc <= back; pc++) {
+            s32 d = dst_gid(fn, &fn->code[pc]);
+            if (d >= 0 && d <= G) wloop[d] = 1;
+        }
         /* header touch set: registers the per-iteration condition reads or
          * writes - hoisted destinations must avoid all of them */
         char *hdr = calloc((size_t)G + 1, 1);
@@ -1417,6 +1432,7 @@ static void pass_licm(IrFunc *fn) {
             for (int k = 0; k < SXL_IR_MAX_USE && inv; k++) {
                 s32 g = u[k];
                 if (g < 0 || g > G) continue;
+                if (wloop[g]) { inv = false; break; }   /* loop-carried  */
                 if (wcount[g] == 0) continue;           /* param/prologue  */
                 if (wcount[g] == 1) {
                     s32 q = wpos[g];
@@ -1433,6 +1449,7 @@ static void pass_licm(IrFunc *fn) {
         free(hdr);
         free(wcount);
         free(wpos);
+        free(wloop);
         free(target);
 
         if (n_skip < 64) skip_pair[n_skip++] = cur_key;
@@ -1618,6 +1635,7 @@ void sxl_ir_opt(IrFunc *fn) {
             if (!changes) break;
         }
         if (!skip || strcmp(skip, "licm") != 0) pass_licm(fn);
+        opt_trace(fn, "after_licm");
         if (!skip || strcmp(skip, "listhoist") != 0) pass_list_hoist(fn);
         if (!skip || strcmp(skip, "listreduce") != 0) pass_list_reduce(fn);
         if (!skip || strcmp(skip, "cse") != 0) pass_cse(fn);

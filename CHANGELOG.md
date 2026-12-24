@@ -30,7 +30,7 @@ adheres to [Semantic Versioning](https://semver.org/).
   non-80 URL failed with "DNS resolution failed". The port is now parsed
   out of the host component and honored in `connect()`.
 
-### compiler bugs found BY the suite (documented; workarounds in the SXL sources; fixes tracked for the next release)
+### compiler bugs found BY the suite (documented; workarounds in the SXL sources; **root-fixed in 1.34.0-wip: bug 4 (range-var float division freezing at 0) - LICM hoisted the obj-kind BOX/MOV copy chain of the range var, invisible to the i64/f64 writer census; BOX, LDC_OBJ and obj-kind MOV are no longer hoistable + region-writer guard + I2F excluded. 67 PASS / 0 FAIL. Bugs 1-3 next.**)
 
 1. **Integer init into a typed f64 slot** (`acc: f64 = 0`): either a
    "type error: expected number" or, worse, a silently aliased slot value.
