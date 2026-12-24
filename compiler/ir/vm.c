@@ -216,6 +216,22 @@ static bool unbox_f(SxlValue v, f64 *out) {
     return false;
 }
 
+
+/* v1.34.0: UTF-8 string helpers - len()/indexing count CODE POINTS like
+ * Python, not bytes (fast path: pure-ASCII strings keep O(1)/byte math). */
+static size_t sxl_u8char_count(const char *s, size_t n) {
+    size_t cnt = 0;
+    for (size_t i = 0; i < n; i++) if (((unsigned char)s[i] & 0xC0) != 0x80) cnt++;
+    return cnt;
+}
+static size_t sxl_u8char_off(const char *s, size_t n, size_t idx) {
+    size_t cnt = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (((unsigned char)s[i] & 0xC0) != 0x80) { if (cnt == idx) return i; cnt++; }
+    }
+    return n;
+}
+
 /* ---- builtin env for direct builtin calls ---- */
 static SxlEnv *g_benv;
 static SxlEnv *builtin_env(SxlScope *globals) {
@@ -292,6 +308,7 @@ static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
         f->rf[in->a] = (f64)f->ri[in->b] / (f64)f->ri[in->c]; return pc + 1;
     case OP_FLOORDIV_I:
         if (f->ri[in->c] == 0) { sxl_rt_error(loc, "Integer division by zero, line %d", in->line); *ok = false; return -1; }
+        if (f->ri[in->c] == -1 && f->ri[in->b] == INT64_MIN) { sxl_rt_error(loc, "Integer division overflow (i64 min / -1), line %d", in->line); *ok = false; return -1; }
         IOP(f->ri[in->b] / f->ri[in->c]);
     case OP_MOD_I: {
         s64 y = f->ri[in->c];
@@ -299,7 +316,23 @@ static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
         s64 r = f->ri[in->b] % y;
         if (r != 0 && ((r < 0) != (y < 0))) r += y;
         IOP(r); }
-    case OP_POW_I: IOP((s64)pow((double)f->ri[in->b], (double)f->ri[in->c]));
+    case OP_POW_I: {
+        /* v1.34.0: exact integer pow with overflow detection - double pow()
+         * rounded 2**100 silently. Mirrors the evaluator's BIN_POW. */
+        s64 base = f->ri[in->b], ey = f->ri[in->c];
+        if (ey < 0) { f->rf[in->a] = pow((double)base, (double)ey); return pc + 1; }
+        if (ey > 64) { sxl_rt_error(loc, "Integer ** overflow (exponent %lld), line %d", (long long)ey, in->line); *ok = false; return -1; }
+        unsigned long long acc = 1, b = (unsigned long long)(base < 0 ? -(unsigned long long)base : (unsigned long long)base);
+        bool neg = (base < 0) && (ey % 2 == 1);
+        for (s64 k = 0; k < ey; k++) {
+            unsigned long long ov = 0;
+            if (__builtin_mul_overflow(acc, b, &ov)) { sxl_rt_error(loc, "Integer ** overflow (i64 range), line %d", in->line); *ok = false; return -1; }
+            acc = ov;
+        }
+        if (acc > 0x7fffffffffffffffULL && !(neg && acc == 0x8000000000000000ULL)) { sxl_rt_error(loc, "Integer ** overflow (i64 range), line %d", in->line); *ok = false; return -1; }
+        f->ri[in->a] = neg ? -(s64)acc : (s64)acc;
+        return pc + 1;
+    }
     case OP_AND_I: IOP(f->ri[in->b] & f->ri[in->c]);
     case OP_OR_I:  IOP(f->ri[in->b] | f->ri[in->c]);
     case OP_XOR_I: IOP(f->ri[in->b] ^ f->ri[in->c]);
@@ -684,18 +717,23 @@ static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
     case OP_GET_STRCHAR: {
         SxlObject *o = f->ro[in->b].u.obj;
         s64 idx = f->ri[in->c];
-        if (idx < 0) idx += (s64)o->str_len;
-        if (idx < 0 || (size_t)idx >= o->str_len) {
+        s64 nchars = (s64)sxl_u8char_count(o->str, o->str_len);
+        if (idx < 0) idx += nchars;
+        if (idx < 0 || idx >= nchars) {
             sxl_rt_error(loc, "String index out of range, line %d", in->line);
             *ok = false; return -1;
         }
-        char buf[2] = {o->str[idx], 0};
-        frame_set_obj(f, in->a, sxl_rt_make_string(buf, 1));
+        size_t off = sxl_u8char_off(o->str, o->str_len, (size_t)idx);
+        size_t clen = 1;
+        while (off + clen < o->str_len && (((unsigned char)o->str[off + clen] & 0xC0) == 0x80)) clen++;
+        char buf[8] = {0};
+        memcpy(buf, o->str + off, clen < 8 ? clen : 8);
+        frame_set_obj(f, in->a, sxl_rt_make_string(buf, (sxl_u32)clen));
         return pc + 1; }
     case OP_LEN: {
         SxlValue v = f->ro[in->b];
         s64 n = 0;
-        if (v.kind == VAL_STRING) n = (s64)v.u.obj->str_len;
+        if (v.kind == VAL_STRING) n = (s64)sxl_u8char_count(v.u.obj->str, v.u.obj->str_len);
         else if (v.kind == VAL_LIST || v.kind == VAL_TUPLE || v.kind == VAL_SET) n = (s64)v.u.obj->list_count;
         else if (v.kind == VAL_DICT) n = (s64)v.u.obj->key_count;
         else { sxl_rt_error(loc, "len() of unsupported value, line %d", in->line); *ok = false; return -1; }
@@ -918,8 +956,17 @@ SxlValue sxl_vm_call(IrFunc *fn, SxlValue *args, int n_args,
          * interpreter's live register files, so the current state carries
          * over untouched. try/except functions never compile, so they
          * keep interpreting (their handler stack is interpreter-owned). */
+        /* v1.34.0: OSR is now OPT-IN (SXL_OSR=1). The mid-loop native handoff
+         * desynced the compiled code's register model from the interpreter's
+         * live frame on several shapes - nested loops that append to a fresh
+         * inner list froze the outer loop after two iterations (the
+         * range-bound register went stale at the OSR entry), silently
+         * returning short lists (matmul, b1). Call-count promotion (whole
+         * function native at SXL_JIT_HOT_CALLS) stays on - that path uses
+         * the normal entry and is verified by the suite and the matrix.
+         * OSR re-enters only after the entry-state discipline is rebuilt. */
         if (pc < prev_pc && pc >= 0 && sxl_jit_enabled &&
-            !getenv("SXL_NO_OSR") && fn->hot_calls >= SXL_JIT_HOT_CALLS) {
+            getenv("SXL_OSR") && fn->hot_calls >= SXL_JIT_HOT_CALLS) {
             if (!fn->jit_entry) {
                 if (!g_jit_ctx) g_jit_ctx = sxl_jit_ctx_new();
                 sxl_jit_compile(g_jit_ctx, fn);

@@ -1353,14 +1353,31 @@ static SxlValue arith(BinOpKind op, SxlValue a, SxlValue b, SxlLoc loc, bool *ok
             case BIN_MUL: return make_int(x * y);
             case BIN_FLOORDIV:
                 if (y == 0) { set_error(loc, "Integer division by zero"); *ok = false; return make_none(); }
+                if (y == -1 && x == INT64_MIN) { set_error(loc, "Integer division overflow (i64 min / -1)"); *ok = false; return make_none(); }
                 return make_int(x / y);
             case BIN_MOD: {
                 if (y == 0) { set_error(loc, "Modulo by zero"); *ok = false; return make_none(); }
+                if (y == -1 && x == INT64_MIN) return make_int(0);   /* C idiv would SIGFPE */
                 sxl_i64 r = x % y;
                 if ((r != 0) && ((r < 0) != (y < 0))) r += y;
                 return make_int(r);
             }
-            case BIN_POW: return make_int((sxl_i64)pow((double)x, (double)y));
+            case BIN_POW: {
+                /* v1.34.0: exact integer pow - double pow() rounded 2**100
+                 * silently; now multiplies in u64 with overflow detection */
+                if (y < 0) return make_float(pow((double)x, (double)y));
+                if (y > 64) { set_error(loc, "Integer ** overflow (exponent %lld)", (long long)y); *ok = false; return make_none(); }
+                unsigned long long acc = 1, base = (unsigned long long)(x < 0 ? -(unsigned long long)x : (unsigned long long)x);
+                bool neg = (x < 0) && (y % 2 == 1);
+                for (sxl_i64 k = 0; k < y; k++) {
+                    unsigned long long ov = 0;
+                    if (__builtin_mul_overflow(acc, base, &ov)) { set_error(loc, "Integer ** overflow (i64 range)"); *ok = false; return make_none(); }
+                    acc = ov;
+                }
+                if (acc > 0x7fffffffffffffffULL && !(neg && acc == 0x8000000000000000ULL)) { set_error(loc, "Integer ** overflow (i64 range)"); *ok = false; return make_none(); }
+                sxl_i64 r = neg ? -(sxl_i64)acc : (sxl_i64)acc;
+                return make_int(r);
+            }
             case BIN_AND: return make_int(x & y);
             case BIN_OR:  return make_int(x | y);
             case BIN_XOR: return make_int(x ^ y);
@@ -4141,15 +4158,32 @@ SxlValue sxl_rt_index(SxlValue obj, SxlValue idx, SxlLoc loc, bool *ok) {
         return value_retain(obj.u.obj->list[i]);
     }
     if (obj.kind == VAL_STRING && idx.kind == VAL_INT) {
+        /* v1.34.0: string indexing counts Unicode CODE POINTS like Python
+         * (len("سلام") == 4 and w[0] is "س") - the shared sxl_rt_index is
+         * used by the evaluator, the VM's INDEX_DYN and the JIT. */
+        const char *s = obj.u.obj->str;
+        size_t n = obj.u.obj->str_len;
+        size_t nchars = 0;
+        for (size_t q = 0; q < n; q++) if (((unsigned char)s[q] & 0xC0) != 0x80) nchars++;
         sxl_i64 i = idx.u.i;
-        if (i < 0) i += (sxl_i64)obj.u.obj->str_len;
-        if (i < 0 || (size_t)i >= obj.u.obj->str_len) {
+        if (i < 0) i += (sxl_i64)nchars;
+        if (i < 0 || (size_t)i >= nchars) {
             sxl_rt_error(loc, "String index out of range");
             *ok = false;
             return make_none();
         }
-        char buf[2] = {obj.u.obj->str[i], 0};
-        return make_string(buf, 1);
+        size_t off = 0, cnt = 0;
+        for (size_t q = 0; q < n; q++) {
+            if (((unsigned char)s[q] & 0xC0) != 0x80) {
+                if (cnt == (size_t)i) { off = q; break; }
+                cnt++;
+            }
+        }
+        size_t clen = 1;
+        while (off + clen < n && (((unsigned char)s[off + clen] & 0xC0) == 0x80)) clen++;
+        char buf[8] = {0};
+        memcpy(buf, s + off, clen < 8 ? clen : 8);
+        return make_string(buf, clen);
     }
     if (obj.kind == VAL_DICT) {
         SxlValue out;

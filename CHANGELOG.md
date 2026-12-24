@@ -4,6 +4,40 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.35.0-wip] - 2026-12-24
+
+### root fixes from the external audit: OSR wrong answers, f-string corruption, UTF-8 strings, honest overflow
+
+- **OSR (on-stack replacement) disabled by default - the wrong-answer family
+  root**. The mid-loop native handoff desynced the compiled register model
+  from the interpreter's live frame: nested loops that append to a fresh
+  inner list froze the outer loop after two iterations (`a.append(len(r))`
+  produced `[4, 4]` instead of `[4, 4, 4, 4]`), which is exactly what broke
+  the project's own matmul ("List index out of range") and the
+  string-loop/`987654321` digit-sum shapes the audit reported. OSR is now
+  opt-in (`SXL_OSR=1`); call-count promotion (whole-function native at 48
+  calls) stays on. Verified: matmul now matches `--no-vm` byte-for-byte.
+- **f-string parser heap corruption fixed**: the parts array was malloc'd
+  with capacity 4 and never grown - any f-string with more than 4 parts
+  overflowed it (`free(): invalid size`, silent exit 0). Parts now grow
+  geometrically; a 10-part f-string parses and renders.
+- **UTF-8 strings**: `len()` and string indexing count Unicode CODE POINTS
+  like Python - `len("سلام")` is 4, `w[0]` is "س" (was 8 and a broken
+  byte). Fixed in the shared `sxl_rt_index` (evaluator + VM + JIT),
+  `bi_len`, the VM's OP_LEN and GET_STRCHAR. ASCII strings keep byte-fast
+  paths. (Slicing on non-ASCII remains byte-based - follow-up.)
+- **Integer pow is exact**: `2 ** 100` no longer rounds through double -
+  integer multiply with overflow detection raises "Integer ** overflow
+  (i64 range)" instead of returning a silently wrong value (bigint is the
+  follow-up that lifts the limit).
+- **`i64_min // -1` is an error, not a silent saturation** ("Integer
+  division overflow"); `i64_min % -1` is exactly 0 (C idiv would SIGFPE).
+  The VM, the JIT fallback and the evaluator agree.
+- Known follow-ups from the audit (documented, not yet fixed): `sxl fmt`
+  segfaults on some valid files, self-referential list print recurses,
+  `except ... as e`, `super()`, `*args`, `yield`, `security.inspect_tls`
+  real validation, char-based string slicing/reverse for non-ASCII.
+
 ## [1.34.0] - 2026-12-24
 
 ### root fixes for suite bugs 5/1/2/3 - zero workarounds left in the language

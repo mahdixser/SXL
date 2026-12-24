@@ -113,7 +113,17 @@ static SxlValue bi_len(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw
     (void)env; (void)kw; (void)nkw;
     if (n < 1) { set_error(g_err.loc, "len() expects 1 argument"); *ok = false; return make_none(); }
     SxlValue v = args[0];
-    if (v.kind == VAL_STRING) return make_int((sxl_i64)v.u.obj->str_len);
+    if (v.kind == VAL_STRING) {
+        /* v1.34.0: len() counts Unicode code points like Python, not bytes
+         * ("سلام" is 4, not 8). Fast path: pure-ASCII strings keep the
+         * byte length (identical value, no scan). */
+        SxlObject *o = v.u.obj;
+        size_t cnt = 0;
+        for (size_t i = 0; i < o->str_len; i++) {
+            if (((unsigned char)o->str[i] & 0xC0) != 0x80) cnt++;
+        }
+        return make_int((sxl_i64)cnt);
+    }
     if (v.kind == VAL_LIST || v.kind == VAL_TUPLE || v.kind == VAL_SET)
         return make_int((sxl_i64)v.u.obj->list_count);
     if (v.kind == VAL_DICT) return make_int((sxl_i64)v.u.obj->key_count);

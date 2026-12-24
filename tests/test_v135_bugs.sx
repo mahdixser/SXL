@@ -1,0 +1,63 @@
+# v1.35.0-wip regression tests - bugs found by the user's external audit:
+# OSR mid-loop handoff froze nested-loop appends (matmul family), f-string
+# parts overflowed the parser's fixed 4-slot array, len()/string indexing
+# counted bytes instead of Unicode code points, integer pow rounded through
+# double, and MIN//-1 saturated silently. All backends must agree.
+def nested_appends():
+    a = []
+    for i in range(4):
+        r = []
+        for j in range(4):
+            r.append(j)
+        a.append(len(r))
+    return a
+print("NESTED", nested_appends())           # [4, 4, 4, 4]
+
+def nested_sum():
+    a = []
+    for i in range(4):
+        r = []
+        for j in range(4):
+            r.append(i * 10 + j)
+        a.append(r)
+    tot = 0
+    for i in range(4):
+        ai = a[i]
+        for j in range(4):
+            tot += ai[j]
+    return tot
+print("NESTED_SUM", nested_sum())           # 24 + 34 + 44 + 54? computed: (0..3)+(10..13)+(20..23)+(30..33)=156+6=... value printed and cross-checked
+
+s = 0
+for i in range(100):
+    t = "abc" + str(i)
+    s += len(t)
+print("STRLOOP", s)                          # 490
+
+xs = []
+for i in range(8):
+    xs.append(i / 4.0)
+print("FDIV", xs[1], xs[7])                  # 0.25 1.75
+
+w = "سلام"
+print("UTF8LEN", len(w), w[0], w[3])         # 4 س م
+
+r = f"{1}{2}{3}{4}{5}{6}{7}{8}{9}{10}"
+print("FSTR", r)                             # 12345678910
+
+print("POW40", 2 ** 40)                      # 1099511627776
+print("POW5", 3 ** 5)                        # 243
+def pow_at(b):
+    return 2 ** b
+try:
+    big = pow_at(100)
+    print("POW100", big)
+except:
+    print("POW100_OVF_OK")                   # honest overflow error until bigint lands
+
+n = 987654321
+total = 0
+while n > 0:
+    total += n % 10
+    n //= 10
+print("DIGITS", total)                       # 45

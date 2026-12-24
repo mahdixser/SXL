@@ -812,6 +812,14 @@ static AstNode *parse_fstring(Parser *p, const SxlToken *t) {
     node->u.list.capacity = 4;
     node->u.list.count = 0;
     node->u.list.items = malloc(4 * sizeof(AstNode *));
+#define FSTRING_PUSH(nd, part) do { \
+        if ((nd)->u.list.count >= (nd)->u.list.capacity) { \
+            (nd)->u.list.capacity *= 2; \
+            (nd)->u.list.items = realloc((nd)->u.list.items, \
+                                         (nd)->u.list.capacity * sizeof(AstNode *)); \
+        } \
+        (nd)->u.list.items[(nd)->u.list.count++] = (part); \
+    } while (0)
     size_t i = 0, lit_start = 0;
     while (i < n) {
         char c = s[i];
@@ -823,10 +831,10 @@ static AstNode *parse_fstring(Parser *p, const SxlToken *t) {
                     fstring_append_unescaped(&buf, &blen, &bcap, s + lit_start, i - lit_start);
                     AstNode *part = ast_string(p->arena, buf, blen, t->loc);
                     free(buf);
-                    node->u.list.items[node->u.list.count++] = part;
+                    FSTRING_PUSH(node, part);
                 }
                 AstNode *brace = ast_string(p->arena, "{", 1, t->loc);
-                node->u.list.items[node->u.list.count++] = brace;
+                FSTRING_PUSH(node, brace);
                 i += 2;
                 lit_start = i;
                 continue;
@@ -837,7 +845,7 @@ static AstNode *parse_fstring(Parser *p, const SxlToken *t) {
                 fstring_append_unescaped(&buf, &blen, &bcap, s + lit_start, i - lit_start);
                 AstNode *part = ast_string(p->arena, buf, blen, t->loc);
                 free(buf);
-                node->u.list.items[node->u.list.count++] = part;
+                FSTRING_PUSH(node, part);
             }
             /* find the closing brace of the expression */
             size_t j = i + 1;
@@ -856,7 +864,7 @@ static AstNode *parse_fstring(Parser *p, const SxlToken *t) {
                 return node;
             }
             AstNode *expr = parse_fstring_expr(p, etext, elen, t->loc);
-            node->u.list.items[node->u.list.count++] = expr;
+            FSTRING_PUSH(node, expr);
             i = j + 1;
             lit_start = i;
             continue;
@@ -868,10 +876,10 @@ static AstNode *parse_fstring(Parser *p, const SxlToken *t) {
                 fstring_append_unescaped(&buf, &blen, &bcap, s + lit_start, i - lit_start);
                 AstNode *part = ast_string(p->arena, buf, blen, t->loc);
                 free(buf);
-                node->u.list.items[node->u.list.count++] = part;
+                FSTRING_PUSH(node, part);
             }
             AstNode *brace = ast_string(p->arena, "}", 1, t->loc);
-            node->u.list.items[node->u.list.count++] = brace;
+            FSTRING_PUSH(node, brace);
             i += 2;
             lit_start = i;
             continue;
@@ -883,11 +891,12 @@ static AstNode *parse_fstring(Parser *p, const SxlToken *t) {
         fstring_append_unescaped(&buf, &blen, &bcap, s + lit_start, n - lit_start);
         AstNode *part = ast_string(p->arena, buf, blen, t->loc);
         free(buf);
-        node->u.list.items[node->u.list.count++] = part;
+        FSTRING_PUSH(node, part);
     }
     return node;
 }
 
+#undef FSTRING_PUSH
 static AstNode *parse_postfix(Parser *p);
 
 static AstNode *parse_atom(Parser *p) {
