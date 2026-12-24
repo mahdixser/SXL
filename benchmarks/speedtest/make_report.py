@@ -187,7 +187,8 @@ def main():
     overall = {}
     for l in LANGS:
         vals = [data[b][l]["ratio"] for b in BENCHES
-                if b in data and l in data[b] and not data[b][l]["mismatch"]]
+                if b in data and l in data[b] and not data[b][l]["mismatch"]
+                and "ratio" in data[b][l]]
         overall[l] = geomean(vals)
     overall_n = {l: sum(1 for b in BENCHES if b in data and l in data[b]
                         and not data[b][l]["mismatch"]) for l in LANGS}
@@ -196,7 +197,7 @@ def main():
         for d in DOMAIN_ORDER:
             vals = [data[b][l]["ratio"] for b in BENCHES
                     if b in data and l in data[b] and not data[b][l]["mismatch"]
-                    and DOMAIN_FA_KEY[b] == d]
+                    and "ratio" in data[b][l] and DOMAIN_FA_KEY[b] == d]
             per_domain[d][l] = geomean(vals)
 
     # gather environment
@@ -259,7 +260,10 @@ def main():
     if s and overall["python"]:
         bullets.append("SXL نسبت به CPython **%s سریع‌تر** است (میانگین هندسی)." % fmt_ratio(overall["python"] / s))
     if s and overall["rust"]:
-        bullets.append("SXL نسبت به Rust **%s سریع‌تر** است." % fmt_ratio(overall["rust"] / s))
+        if overall["rust"] >= s:
+            bullets.append("SXL نسبت به Rust **%s سریع‌تر** است." % fmt_ratio(overall["rust"] / s))
+        else:
+            bullets.append("Rust فعلاً **%s سریع‌تر** از SXL است — هدف نسخه‌های بعدی." % fmt_ratio(s / overall["rust"]))
     if s:
         bullets.append("فاصلهٔ SXL با C: **%s** (یعنی C به‌طور میانگین %s سریع‌تر از SXL است)." % (fmt_ratio(s), fmt_ratio(s)))
     if s and overall["asm"]:
@@ -290,6 +294,8 @@ def main():
         for l in LANGS:
             d = data[b].get(l)
             if d is None:
+                cells.append("—")
+            elif "ratio" not in d:
                 cells.append("—")
             elif d["mismatch"]:
                 cells.append("%s †" % fmt_ratio(d["ratio"]))
