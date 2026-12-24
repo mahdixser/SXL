@@ -4,7 +4,9 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased] - speedtest suite + stdlib/network fix
+## [1.33.0] - 2026-12-24
+
+### speedtest suite + stdlib/network fix
 
 ### speedtest: a 34-benchmark cross-language speed suite (the new perf contract)
 
@@ -28,7 +30,7 @@ adheres to [Semantic Versioning](https://semver.org/).
   non-80 URL failed with "DNS resolution failed". The port is now parsed
   out of the host component and honored in `connect()`.
 
-### compiler bugs found BY the suite (documented; workarounds in the SXL sources; fixes land in 1.33.0)
+### compiler bugs found BY the suite (documented; workarounds in the SXL sources; fixes tracked for the next release)
 
 1. **Integer init into a typed f64 slot** (`acc: f64 = 0`): either a
    "type error: expected number" or, worse, a silently aliased slot value.
