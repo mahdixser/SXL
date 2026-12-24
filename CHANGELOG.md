@@ -4,6 +4,49 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased] - speedtest suite + stdlib/network fix
+
+### speedtest: a 34-benchmark cross-language speed suite (the new perf contract)
+
+- **`benchmarks/speedtest/`** - 34 real workloads (compute, counting,
+  analysis, memory/data structures, text/codecs, networking) each
+  implemented byte-for-byte identically in SXL, C, C++, Rust (std-only),
+  CPython and - for the 14 hottest kernels - hand-written x86-64 System V
+  assembly. Every program prints a deterministic `CHECKSUM`; the runner
+  (`run.py`) verifies cross-language agreement before trusting any timing.
+  `make_report.py` regenerates `speedtest.md` at the repo root from
+  `results.csv`. Policy: **every future compiler/runtime change re-runs
+  the matrix and commits a fresh `speedtest.md`** - the report is
+  generated, never hand-edited.
+- Timing is external wall-clock (best of 3), no `-ffast-math`, no
+  `-march=native`, so float checksums are bit-identical across languages.
+
+### network.get: honor an explicit :port in the URL
+
+- `network.get("http://127.0.0.1:8975/bench")` used to resolve the string
+  `"127.0.0.1:8975"` as a hostname with the port hardcoded to 80, so any
+  non-80 URL failed with "DNS resolution failed". The port is now parsed
+  out of the host component and honored in `connect()`.
+
+### compiler bugs found BY the suite (documented; workarounds in the SXL sources; fixes land in 1.33.0)
+
+1. **Integer init into a typed f64 slot** (`acc: f64 = 0`): either a
+   "type error: expected number" or, worse, a silently aliased slot value.
+   Initializing with `0.0` behaves correctly.
+2. **`%` mixed with `//` on one variable inside a `while` loop** (e.g.
+   digit extraction `total += m % 10; m //= 10`): from the 4th iteration
+   on, the accumulator stops receiving updates. `int(m / 10)` avoids it.
+3. **Live scalars clobbered at allocation points**: a loop whose body both
+   updates scalar locals and allocates (list append growth, boxed big-int
+   arithmetic) freezes those scalars - `state` in the masked-LCG loops
+   stops advancing the first time the consumer list grows. Routing the
+   update through a helper function (`state = nxt(state)`) keeps the value
+   alive; the suite's SXL sources use that shape.
+4. **A range-variable used in float division inside an append loop**
+   (`xs.append(i / 1024.0)`) yields zeros; multiplication by the exact
+   power-of-two reciprocal - or routing through a helper function - is
+   correct. The same variable in float MULTIPLICATION is fine.
+
 ## [1.32.0] - 2026-12-24
 
 ### developer tools: sxl fmt (real formatter), sxl doc, sxl dbg

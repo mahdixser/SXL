@@ -1,0 +1,25 @@
+# speedtest/charfreq - 128-bin character frequency over 20MB.
+def nxt(s):
+    return (s * 6364136223846793005 + 1442695040888963407) & 9223372036854775807
+
+def main():
+    state = 88172645463325252
+    parts = []
+    for i in range(0, 4096):
+        state = nxt(state)
+        parts.append(chr(32 + state % 96))
+    block = "".join(parts)
+    text = block * 5120
+    bins = []
+    for i in range(0, 128):
+        bins.append(0)
+    m = len(text)
+    for i in range(0, m):
+        c = ord(text[i])
+        bins[c] = bins[c] + 1
+    total = 0
+    for i in range(0, 128):
+        total = total + bins[i] * (i * i + 3)
+    print("CHECKSUM", total)
+
+main()

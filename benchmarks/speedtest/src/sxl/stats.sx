@@ -1,0 +1,32 @@
+# speedtest/stats - mean/population-variance/min/max over 5M float64.
+def nxt(s):
+    return (s * 6364136223846793005 + 1442695040888963407) & 9223372036854775807
+
+def main():
+    n = 5000000
+    xs = []
+    state = 88172645463325252
+    for i in range(0, n):
+        state = nxt(state)
+        xs.append(state % 2000000 / 1000.0 - 1000.0)
+    s = 0.0
+    for i in range(0, n):
+        s = s + xs[i]
+    mean = s / n
+    v = 0.0
+    mn = xs[0]
+    mx = xs[0]
+    for i in range(0, n):
+        x = xs[i]
+        d = x - mean
+        v = v + d * d
+        if x < mn:
+            mn = x
+        if x > mx:
+            mx = x
+    var = v / n
+    a = ((int(mean * 1000000.0) % 1000000007) + 1000000007) % 1000000007
+    b = ((int(var * 1000000.0) % 1000000007) + 1000000007) % 1000000007
+    print("CHECKSUM", a ^ b)
+
+main()

@@ -1,0 +1,39 @@
+# speedtest/wordcount - token/char/longest-word scan over ~16MB of text.
+# Untyped scalars throughout (safe v1.32.0 style; see speedtest.md).
+def nxt(s):
+    return (s * 6364136223846793005 + 1442695040888963407) & 9223372036854775807
+
+def main():
+    words = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta",
+             "theta", "iota", "kappa", "lambda", "mu", "nu", "xi",
+             "omicron", "pi", "rho", "sigma", "tau", "upsilon"]
+    parts = []
+    state = 88172645463325252
+    for i in range(0, 2500000):
+        state = nxt(state)
+        parts.append(words[state % 20])
+    text = " ".join(parts)
+    n_tokens = 0
+    n_chars = 0
+    longest = 0
+    cur = 0
+    m = len(text)
+    for i in range(0, m):
+        ch = text[i]
+        if ch == " ":
+            if cur > 0:
+                n_tokens = n_tokens + 1
+                n_chars = n_chars + cur
+                if cur > longest:
+                    longest = cur
+                cur = 0
+        else:
+            cur = cur + 1
+    if cur > 0:
+        n_tokens = n_tokens + 1
+        n_chars = n_chars + cur
+        if cur > longest:
+            longest = cur
+    print("CHECKSUM", n_tokens * 1000003 + n_chars + longest)
+
+main()

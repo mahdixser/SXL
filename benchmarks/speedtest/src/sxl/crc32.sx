@@ -1,0 +1,20 @@
+# speedtest/crc32 - table-driven CRC32 (poly 0xEDB88320) over 32MB.
+# SXL uses its self-contained compression.crc32; C/C++/Rust use the same
+# table algorithm hand-written; Python uses stdlib zlib (platform-tuned).
+import compression
+
+def nxt(s):
+    return (s * 6364136223846793005 + 1442695040888963407) & 9223372036854775807
+
+def main():
+    state = 88172645463325252
+    parts = []
+    for i in range(0, 4096):
+        state = nxt(state)
+        parts.append(chr(state % 256))
+    block = "".join(parts)
+    data = block * 8192
+    crc = compression.crc32(data)
+    print("CHECKSUM", crc)
+
+main()

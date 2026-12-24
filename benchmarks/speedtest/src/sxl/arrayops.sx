@@ -1,0 +1,26 @@
+# speedtest/arrayops - fill 2M ints, copy, reverse in place, then sum.
+def nxt(s):
+    return (s * 6364136223846793005 + 1442695040888963407) & 9223372036854775807
+
+def main():
+    n = 2000000
+    xs = []
+    state = 88172645463325252
+    for i in range(0, n):
+        state = nxt(state)
+        xs.append(state % 1000000)
+    ys = []
+    for i in range(0, n):
+        ys.append(xs[i])
+    half = n // 2
+    for i in range(0, half):
+        t = xs[i]
+        xs[i] = xs[n - 1 - i]
+        xs[n - 1 - i] = t
+    total = 0
+    for i in range(0, n):
+        total = total + xs[i]
+    cs = total % 1000000007 + ys[0] % 1000 + xs[0] % 1000
+    print("CHECKSUM", cs)
+
+main()

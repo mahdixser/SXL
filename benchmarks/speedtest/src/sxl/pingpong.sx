@@ -1,0 +1,19 @@
+# speedtest/pingpong - 100k cooperative switches per coroutine via
+# asyncio.sleep(0), gathered together.
+import asyncio
+
+async def work(n):
+    c: i64 = 0
+    for i in range(0, n):
+        await asyncio.sleep(0)
+        c = c + 1
+    return c
+
+async def main_coro():
+    r = await asyncio.gather(work(100000), work(100000))
+    return r[0] + r[1]
+
+def main():
+    print("CHECKSUM", asyncio.run(main_coro()))
+
+main()

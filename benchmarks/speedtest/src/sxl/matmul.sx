@@ -1,0 +1,32 @@
+# speedtest/matmul - 200x200 int64 matrix multiply, i64 accumulation.
+def main():
+    n: i64 = 200
+    a = []
+    b = []
+    for i in range(0, n):
+        ra: List[i64] = []
+        rb: List[i64] = []
+        for j in range(0, n):
+            ra.append((i * 7 + j * 13) % 1000 - 500)
+            rb.append((i * 11 + j * 3) % 1000 - 500)
+        a.append(ra)
+        b.append(rb)
+    c = []
+    for i in range(0, n):
+        ai: List[i64] = a[i]
+        rc: List[i64] = []
+        for j in range(0, n):
+            s: i64 = 0
+            for k in range(0, n):
+                bk: List[i64] = b[k]
+                s = s + ai[k] * bk[j]
+            rc.append(s)
+        c.append(rc)
+    total: i64 = 0
+    for i in range(0, n):
+        ci: List[i64] = c[i]
+        for j in range(0, n):
+            total = total + ci[j]
+    print("CHECKSUM", ((total % 1000000007) + 1000000007) % 1000000007)
+
+main()

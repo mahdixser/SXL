@@ -1,0 +1,12 @@
+# speedtest/httpget - 400 real HTTP/1.0 GET requests against the local
+# speedtest server (127.0.0.1:8975), 4096-byte body each.
+import network
+
+def main():
+    total: i64 = 0
+    for i in range(0, 400):
+        r = network.get("http://127.0.0.1:8975/bench")
+        total = total + len(r["text"])
+    print("CHECKSUM", total + 88)
+
+main()

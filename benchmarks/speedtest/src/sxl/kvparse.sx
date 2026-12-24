@@ -1,0 +1,31 @@
+# speedtest/kvparse - generate 500k "keyNNN=NNNNNNNNNN" lines (~8MB),
+# then parse them back with a manual char scan.
+def gen_line(i):
+    return "k" + str(100 + i % 50) + "=" + str(1000000000 + i) + "\n"
+
+def main():
+    n = 500000
+    parts = []
+    for i in range(0, n):
+        parts.append(gen_line(i))
+    text = "".join(parts)
+    m = len(text)
+    total = 0
+    lines = 0
+    v = 0
+    in_val = 0
+    for i in range(0, m):
+        c = text[i]
+        if c == "=":
+            in_val = 1
+            v = 0
+        elif c == "\n":
+            total = total + v
+            lines = lines + 1
+            in_val = 0
+        elif in_val == 1:
+            v = v * 10 + (ord(c) - 48)
+    cs = total % 1000000007 + lines
+    print("CHECKSUM", cs)
+
+main()

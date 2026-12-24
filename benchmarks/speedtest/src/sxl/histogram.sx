@@ -1,0 +1,21 @@
+# speedtest/histogram - 64-bin integer histogram over 6M values.
+def nxt(s):
+    return (s * 6364136223846793005 + 1442695040888963407) & 9223372036854775807
+
+def main():
+    n = 6000000
+    bins = []
+    for i in range(0, 64):
+        bins.append(0)
+    state = 88172645463325252
+    for i in range(0, n):
+        state = nxt(state)
+        v = state % 1000000
+        b = v % 64
+        bins[b] = bins[b] + 1
+    total = 0
+    for i in range(0, 64):
+        total = total + bins[i] * (i * i + 3)
+    print("CHECKSUM", total)
+
+main()

@@ -1,0 +1,21 @@
+# speedtest/base64 - encode+decode 6MB, 2 passes, via each runtime's base64.
+import base64
+
+def main():
+    state: i64 = 88172645463325252
+    parts = []
+    for i in range(0, 4096):
+        state = (state * 6364136223846793005 + 1442695040888963407) & 9223372036854775807
+        parts.append(chr(32 + state % 96))
+    block = "".join(parts)
+    data = block * 1536
+    total: i64 = 0
+    for p in range(0, 2):
+        enc = base64.encode(data)
+        dec = base64.decode(enc)
+        if dec == data:
+            total = total + 1
+        total = total + len(enc)
+    print("CHECKSUM", total)
+
+main()

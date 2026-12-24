@@ -1,0 +1,23 @@
+# speedtest/primes_sieve - Sieve of Eratosthenes to 4,000,000, 2 passes.
+# checksum: 2 * pi(4e6)
+def sieve_count(n):
+    marks: List[i64] = []
+    for i in range(0, n + 1):
+        marks.append(0)
+    count: i64 = 0
+    i: i64 = 2
+    while i <= n:
+        if marks[i] == 0:
+            count = count + 1
+            j: i64 = i * i
+            while j <= n:
+                marks[j] = 1
+                j = j + i
+        i = i + 1
+    return count
+
+def main():
+    total: i64 = sieve_count(4000000) + sieve_count(4000000)
+    print("CHECKSUM", total)
+
+main()

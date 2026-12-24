@@ -1,0 +1,27 @@
+# speedtest/linreg - single-pass least-squares slope/intercept over 4M points.
+def nxt(s):
+    return (s * 6364136223846793005 + 1442695040888963407) & 9223372036854775807
+
+def main():
+    n = 4000000
+    state = 88172645463325252
+    sx = 0.0
+    sy = 0.0
+    sxx = 0.0
+    sxy = 0.0
+    for i in range(0, n):
+        state = nxt(state)
+        x = i % 100000 * 0.001
+        y = 2.0 * x + (state % 2000 / 1000.0 - 1.0)
+        sx = sx + x
+        sy = sy + y
+        sxx = sxx + x * x
+        sxy = sxy + x * y
+    fn = float(n)
+    slope = (fn * sxy - sx * sy) / (fn * sxx - sx * sx)
+    intercept = (sy - slope * sx) / fn
+    a = ((int(slope * 1000000000.0) % 1000000007) + 1000000007) % 1000000007
+    b = ((int(intercept * 1000000.0) % 1000000007) + 1000000007) % 1000000007
+    print("CHECKSUM", a ^ b)
+
+main()

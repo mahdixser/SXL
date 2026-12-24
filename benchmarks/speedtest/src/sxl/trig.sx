@@ -1,0 +1,12 @@
+# speedtest/trig - sin/cos/sqrt accumulation over 4M iterations.
+import math
+
+def main():
+    n = 4000000
+    acc = 0.0
+    for i in range(0, n):
+        x = i % 8192 * 0.001
+        acc = acc + math.sin(x) + math.cos(x) + math.sqrt(x + 1.0)
+    print("CHECKSUM", ((int(acc * 1000.0) % 1000000007) + 1000000007) % 1000000007)
+
+main()

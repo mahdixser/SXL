@@ -48,3 +48,12 @@ fib peak RSS: 925 MB (tree-walker) -> 12.6 MB (VM).
 
     python3 benchmarks/run.py --runs 3            # CSV + markdown table
     ./sxl run benchmarks/src/fib.sx               # single workload
+
+## The full speed suite (v1.32.0+)
+
+The five Phase-0 workloads above are the historical core. The complete
+34-benchmark cross-language matrix (SXL vs C, C++, Rust, CPython and
+hand-written x86-64 assembly) lives in [`speedtest/`](speedtest/) and its
+generated report at the repo root: [`speedtest.md`](../speedtest.md).
+From v1.32.0 on, every compiler/runtime change re-runs that matrix and
+commits a fresh `speedtest.md`.

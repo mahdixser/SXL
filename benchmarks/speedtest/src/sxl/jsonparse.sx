@@ -1,0 +1,29 @@
+# speedtest/jsonparse - build a ~1.7MB JSON document (20k records), parse it,
+# walk the records and sum fields.
+import json
+
+def main():
+    rec = 20000
+    parts = []
+    for i in range(0, rec):
+        vs = []
+        for j in range(0, 8):
+            vs.append(str((i * 7 + j * 11) % 1000))
+        row = ",".join(vs)
+        flag = "true"
+        if i % 2 == 1:
+            flag = "false"
+        parts.append('{"id":' + str(i) + ',"w":' + str((i * 7) % 10000)
+                     + ',"vals":[' + row + '],"ok":' + flag + '}')
+    doc = "[" + ",".join(parts) + "]"
+    v = json.parse(doc)
+    total = 0
+    for i in range(0, rec):
+        r = v[i]
+        total = total + r["id"] + r["w"]
+        vals = r["vals"]
+        for j in range(0, 8):
+            total = total + vals[j]
+    print("CHECKSUM", total % 1000000007)
+
+main()

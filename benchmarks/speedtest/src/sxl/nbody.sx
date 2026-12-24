@@ -1,0 +1,40 @@
+# speedtest/nbody - 3-body gravitational integration, 400,000 steps.
+import math
+
+def main():
+    m = [1.0, 2.0, 3.0]
+    px = [1.0, 2.0, 3.0]
+    py = [4.0, 5.0, 6.0]
+    pz = [7.0, 8.0, 9.0]
+    vx = [0.1, 0.2, 0.3]
+    vy = [0.4, 0.5, 0.6]
+    vz = [0.7, 0.8, 0.9]
+    dt = 0.01
+    steps = 400000
+    for s in range(0, steps):
+        for a in range(0, 3):
+            b = a + 1
+            while b < 3:
+                dx = px[b] - px[a]
+                dy = py[b] - py[a]
+                dz = pz[b] - pz[a]
+                d2 = dx * dx + dy * dy + dz * dz
+                dist = math.sqrt(d2)
+                f = dt / (d2 * dist)
+                fa = f * m[b]
+                fb = f * m[a]
+                vx[a] = vx[a] + dx * fa
+                vy[a] = vy[a] + dy * fa
+                vz[a] = vz[a] + dz * fa
+                vx[b] = vx[b] - dx * fb
+                vy[b] = vy[b] - dy * fb
+                vz[b] = vz[b] - dz * fb
+                b = b + 1
+        for a in range(0, 3):
+            px[a] = px[a] + vx[a] * dt
+            py[a] = py[a] + vy[a] * dt
+            pz[a] = pz[a] + vz[a] * dt
+    total = px[0] + px[1] + px[2] + py[0] + py[1] + py[2]
+    print("CHECKSUM", ((int(total * 1000000) % 1000000007) + 1000000007) % 1000000007)
+
+main()

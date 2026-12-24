@@ -1,0 +1,28 @@
+# speedtest/hashmap - 500k dict inserts + 1M membership lookups.
+def nxt(s):
+    return (s * 6364136223846793005 + 1442695040888963407) & 9223372036854775807
+
+def lookup(d, k):
+    if k in d:
+        return d[k]
+    return 0
+
+def main():
+    n = 500000
+    lookups = 1000000
+    d = {}
+    state = 88172645463325252
+    for i in range(0, n):
+        state = nxt(state)
+        k = state % n
+        d[k] = k * 3
+    state = 88172645463325252
+    total = 0
+    for i in range(0, lookups):
+        state = nxt(state)
+        k = state % n
+        total = total + lookup(d, k)
+    cs = total % 1000000007 + len(d)
+    print("CHECKSUM", cs)
+
+main()

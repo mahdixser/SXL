@@ -1,0 +1,21 @@
+# speedtest/bintree - full binary tree of depth 18, build twice + recursive count.
+def make(d: i64):
+    if d == 0:
+        return 0
+    left = make(d - 1)
+    right = make(d - 1)
+    return [left, right]
+
+def check(t) -> i64:
+    if t == 0:
+        return 1
+    return 1 + check(t[0]) + check(t[1])
+
+def main():
+    t1 = make(18)
+    c1 = check(t1)
+    t2 = make(18)
+    c2 = check(t2)
+    print("CHECKSUM", c1 * 1000003 + c2)
+
+main()

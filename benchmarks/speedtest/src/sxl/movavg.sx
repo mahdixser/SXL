@@ -1,0 +1,22 @@
+# speedtest/movavg - naive 16-window moving average over 3M float64 samples.
+def nxt(s):
+    return (s * 6364136223846793005 + 1442695040888963407) & 9223372036854775807
+
+def main():
+    n = 3000000
+    w = 16
+    xs = []
+    state = 88172645463325252
+    for i in range(0, n):
+        state = nxt(state)
+        xs.append(state % 2000000 / 1000.0 - 1000.0)
+    acc = 0.0
+    fw = float(w)
+    for i in range(w, n):
+        s = 0.0
+        for kk in range(i - w, i):
+            s = s + xs[kk]
+        acc = acc + s / fw
+    print("CHECKSUM", ((int(acc * 1000.0) % 1000000007) + 1000000007) % 1000000007)
+
+main()

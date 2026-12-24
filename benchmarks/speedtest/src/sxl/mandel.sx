@@ -1,0 +1,22 @@
+# speedtest/mandel - Mandelbrot escape-time sum, 500x400, max 100 iterations.
+def main():
+    w: i64 = 500
+    h: i64 = 400
+    maxit: i64 = 100
+    total: i64 = 0
+    for py in range(0, h):
+        y0: f64 = py * 4.0 / h - 2.0
+        for px in range(0, w):
+            x0: f64 = px * 7.0 / w - 3.5
+            x: f64 = 0.0
+            y: f64 = 0.0
+            it: i64 = 0
+            while it < maxit and x * x + y * y <= 4.0:
+                xt: f64 = x * x - y * y + x0
+                y = 2.0 * x * y + y0
+                x = xt
+                it = it + 1
+            total = total + it
+    print("CHECKSUM", total)
+
+main()

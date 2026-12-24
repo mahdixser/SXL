@@ -1345,6 +1345,16 @@ static SxlValue network_get(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, in
     } else {
         strncpy(host, p, sizeof(host)-1); host[sizeof(host)-1] = 0;
     }
+    /* v1.32.0-wip (speedtest): honor an explicit :port in the URL - the
+     * port used to be hardcoded to 80, so http://127.0.0.1:8975/... tried
+     * to resolve "127.0.0.1:8975" as a hostname and always failed. */
+    int port = 80;
+    char *colon = strchr(host, ':');
+    if (colon) {
+        int pv = atoi(colon + 1);
+        if (pv > 0 && pv < 65536) port = pv;
+        *colon = 0;
+    }
     /* Resolve and connect. */
 #ifdef _WIN32
     static bool wsa_started = false;
@@ -1365,7 +1375,7 @@ static SxlValue network_get(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, in
     if (sock < 0) { SxlValue out = make_dict(); dict_set(out, make_string_c("status"), make_int(0)); return out; }
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(80);
+    addr.sin_port = htons((uint16_t)port);
     memcpy(&addr.sin_addr, he->h_addr_list[0], (size_t)he->h_length);
     /* v1.28.0: the whole HTTP round-trip is one blocking region - release
      * the GIL so worker threads progress while this thread waits on the

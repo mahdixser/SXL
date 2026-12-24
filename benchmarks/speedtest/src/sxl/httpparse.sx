@@ -1,0 +1,48 @@
+# speedtest/httpparse - build 80k pipelined HTTP request headers (~10MB),
+# then parse method/path/headers with a manual char scan.
+def main():
+    n = 80000
+    parts = []
+    for i in range(0, n):
+        parts.append("GET /api/v1/item/" + str(1000000 + i % 900000)
+                     + " HTTP/1.1\r\n"
+                     + "Host: localhost\r\n"
+                     + "User-Agent: bench/1.0\r\n"
+                     + "Accept: */*\r\n"
+                     + "X-Request-Id: " + str(1000000000 + i) + "\r\n"
+                     + "\r\n")
+    text = "".join(parts)
+    m = len(text)
+    i = 0
+    paths_len = 0
+    names_len = 0
+    reqs = 0
+    while i < m:
+        while text[i] != " ":
+            i = i + 1
+        i = i + 1
+        pl = 0
+        while text[i] != " ":
+            pl = pl + 1
+            i = i + 1
+        i = i + 1
+        paths_len = paths_len + pl
+        reqs = reqs + 1
+        while text[i] != "\n":
+            i = i + 1
+        i = i + 1
+        while text[i] != "\r":
+            nl = 0
+            while text[i] != ":":
+                nl = nl + 1
+                i = i + 1
+            i = i + 1
+            names_len = names_len + nl
+            while text[i] != "\n":
+                i = i + 1
+            i = i + 1
+        i = i + 2
+    cs = paths_len * 3 + names_len * 7 + reqs * 1000003
+    print("CHECKSUM", cs % 1000000007)
+
+main()

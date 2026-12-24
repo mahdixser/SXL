@@ -1,0 +1,12 @@
+# speedtest/fib - naive recursive Fibonacci, fib(35).
+# checksum: fib(35)
+def fib(n):
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+def main():
+    r = fib(35)
+    print("CHECKSUM", r)
+
+main()

@@ -1,0 +1,12 @@
+# speedtest/loop_lcg - 30M iterations of a 63-bit masked LCG plus a sum.
+# The same masked multiply is overflow-agnostic on i64 and bignum paths.
+def main():
+    state: i64 = 88172645463325252
+    total: i64 = 0
+    n: i64 = 30000000
+    for i in range(0, n):
+        state = (state * 6364136223846793005 + 1442695040888963407) & 9223372036854775807
+        total = total + ((state >> 33) & 127)
+    print("CHECKSUM", total)
+
+main()

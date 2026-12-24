@@ -1,0 +1,15 @@
+# speedtest/digitsum - sum of decimal digits for 1..2,000,000.
+# NOTE: uses int(m / 10) instead of m // 10 - the latter trips a v1.32.0
+# JIT miscompilation when % and // touch the same variable in one loop
+# (documented in speedtest.md); results are identical for m < 2^53.
+def main():
+    n = 2000000
+    total = 0
+    for i in range(1, n + 1):
+        m = i
+        while m > 0:
+            total = total + m % 10
+            m = int(m / 10)
+    print("CHECKSUM", total)
+
+main()

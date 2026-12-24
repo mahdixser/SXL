@@ -1,0 +1,58 @@
+# speedtest/kmeans - 2D k-means, 20k points, k=8, 10 fixed iterations.
+def nxt(s):
+    return (s * 6364136223846793005 + 1442695040888963407) & 9223372036854775807
+
+def main():
+    pts = 20000
+    k = 8
+    iters = 10
+    px = []
+    py = []
+    state = 88172645463325252
+    for i in range(0, pts):
+        state = nxt(state)
+        px.append(state % 100000 / 100.0 - 500.0)
+        state = nxt(state)
+        py.append(state % 100000 / 100.0 - 500.0)
+    cx = []
+    cy = []
+    for j in range(0, k):
+        cx.append(px[j * 10])
+        cy.append(py[j * 10])
+    for it in range(0, iters):
+        sx = []
+        sy = []
+        sn = []
+        for j in range(0, k):
+            sx.append(0.0)
+            sy.append(0.0)
+            sn.append(0)
+        for i in range(0, pts):
+            xi = px[i]
+            yi = py[i]
+            best = 0
+            bd = (xi - cx[0]) * (xi - cx[0]) + (yi - cy[0]) * (yi - cy[0])
+            for j in range(1, k):
+                dx = xi - cx[j]
+                dy = yi - cy[j]
+                d = dx * dx + dy * dy
+                if d < bd:
+                    bd = d
+                    best = j
+            sx[best] = sx[best] + xi
+            sy[best] = sy[best] + yi
+            sn[best] = sn[best] + 1
+        for j in range(0, k):
+            if sn[j] > 0:
+                cx[j] = sx[j] / sn[j]
+                cy[j] = sy[j] / sn[j]
+    tx = 0.0
+    ty = 0.0
+    for j in range(0, k):
+        tx = tx + cx[j]
+        ty = ty + cy[j]
+    a = ((int(tx * 1000000.0) % 1000000007) + 1000000007) % 1000000007
+    b = ((int(ty * 1000000.0) % 1000000007) + 1000000007) % 1000000007
+    print("CHECKSUM", a ^ b)
+
+main()
