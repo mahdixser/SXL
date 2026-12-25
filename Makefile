@@ -5,7 +5,7 @@
 # only third-party API used at runtime is the platform socket API for the
 # `network` module, which is part of libc on Linux and ws2_32 on Windows.
 
-VERSION := 1.34.0
+VERSION := 1.36.0-wip
 
 CC      ?= gcc
 # v1.34.0 lightweight build (Rust-like footprint): section-level GC lets the
