@@ -2047,6 +2047,12 @@ static V emit_call(Builder *b, AstNode *e) {
 
     if (callee->kind == AST_NAME) {
         const char *nm = callee->u.name.name;
+        /* v1.37.0-wip: super() runs on the evaluator (lexical-class base
+         * chain resolution) */
+        if (strcmp(nm, "super") == 0 && e->u.call.arg_count == 0) {
+            BAIL(b, "super() runs on the evaluator");
+            return (V){ RK_OBJ, 0 };
+        }
         /* calling a local slot's value (higher-order functions, lambdas) */
         Slot *sl = slot_of(b, nm);
         if (sl && sl->k == RK_OBJ) {

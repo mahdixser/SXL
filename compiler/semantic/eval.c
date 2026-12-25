@@ -2137,6 +2137,79 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
     bool has_self = false;
 
     if (callee->kind == AST_ATTR) {
+        /* v1.37.0-wip: super().method(args) inside a method body - resolve
+         * against the DEFINING class's base chain with self from the
+         * enclosing method scope (lexical class semantics). */
+        if (callee->u.attr.obj->kind == AST_CALL &&
+            callee->u.attr.obj->u.call.callee->kind == AST_NAME &&
+            strcmp(callee->u.attr.obj->u.call.callee->u.name.name, "super") == 0 &&
+            callee->u.attr.obj->u.call.arg_count == 0) {
+            SxlValue clsv, selfv;
+            if (!scope_get(env->locals, "__class__", &clsv) || clsv.kind != VAL_CLASS ||
+                !scope_get(env->locals, "self", &selfv)) {
+                set_error(loc, "super() outside of a method");
+                *ok = false;
+                return make_none();
+            }
+            /* args are evaluated after this dispatch in the normal path -
+             * the super path evaluates them here */
+            SxlValue sargvals[64];
+            for (int ai = 0; ai < n_args && ai < 64; ai++) {
+                sargvals[ai] = eval_node(args[ai], env, ok);
+                if (!*ok) return make_none();
+            }
+            const char *mname = callee->u.attr.attr;
+            SxlValue cur = clsv, mfn = make_none();
+            bool found = false;
+            for (int guard = 0; guard < 64 && !found; guard++) {
+                SxlValue basev;
+                if (!scope_get(cur.u.obj->class_env->locals, "__base__", &basev)) break;
+                if (basev.kind != VAL_CLASS) break;
+                if (scope_get(basev.u.obj->class_env->locals, mname, &mfn) && mfn.kind == VAL_FUNC) {
+                    cur = basev;
+                    found = true;
+                    break;
+                }
+                cur = basev;
+            }
+            if (!found) {
+                set_error(loc, "super(): no method '%s' in base classes", mname);
+                *ok = false;
+                return make_none();
+            }
+            mfn = value_retain(mfn);
+            SxlEnv *scallenv = env_new(env->globals);
+            scallenv->locals = scope_new(mfn.u.obj->closure ? mfn.u.obj->closure->locals : NULL);
+            scope_set(scallenv->locals, "self", selfv);
+            scope_set(scallenv->locals, "__class__", value_retain(cur));
+            AstNode *sfn = mfn.u.obj->func_node;
+            for (size_t i = 1; i < sfn->u.func.param_count; i++) {
+                if ((int)i == sfn->u.func.vararg_index) continue;
+                int idx = (int)i - 1;
+                if (idx < n_args) scope_set(scallenv->locals, sfn->u.func.params[i], sargvals[idx]);
+                else if (sfn->u.func.defaults[i]) {
+                    bool dok;
+                    SxlValue dv = eval_node(sfn->u.func.defaults[i], mfn.u.obj->closure, &dok);
+                    scope_set(scallenv->locals, sfn->u.func.params[i], dv);
+                    value_release(dv);
+                }
+            }
+            if (sfn->u.func.vararg_index >= 0) {
+                SxlValue lst = make_list();
+                for (size_t k = sfn->u.func.param_count - 2; k < (size_t)n_args; k++)
+                    list_push(lst, sargvals[k]);
+                scope_set(scallenv->locals, sfn->u.func.params[sfn->u.func.vararg_index], lst);
+            }
+            bool sbok;
+            sxl_rt_arena_enter();
+            Flow sf = eval_block(sfn->u.func.body, scallenv, &sbok);
+            sxl_rt_arena_leave();
+            SxlValue sres = make_none();
+            if (sbok && sf.kind == FLOW_RETURN) sres = sf.value;
+            if (!sbok) *ok = false;
+            value_release(mfn);
+            return sres;
+        }
         /* method call: evaluate obj, then look up attribute as method */
         SxlValue obj = eval_node(callee->u.attr.obj, env, ok);
         if (!*ok) return make_none();
@@ -3025,6 +3098,10 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
                 param_start = 1;
             }
         }
+        /* v1.37.0-wip: bind the defining class so super() resolves
+         * lexically (the method object carries its class tag) */
+        if (fn.u.obj->cls)
+            scope_set(callenv->locals, "__class__", value_retain(*fn.u.obj->cls));
         for (size_t i = param_start; i < fnode->u.func.param_count; i++) {
             if ((int)i == fnode->u.func.vararg_index) continue;  /* filled below */
             const char *pname = fnode->u.func.params[i];
@@ -3135,6 +3212,7 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
                 SxlEnv *callenv = env_new(env->globals);
                 callenv->locals = scope_new(init.u.obj->closure ? init.u.obj->closure->locals : NULL);
                 scope_set(callenv->locals, "self", inst);
+                scope_set(callenv->locals, "__class__", value_retain(fn));
                 AstNode *ifn = init.u.obj->func_node;
                 for (int i = 0; i < n_args && i + 1 < (int)ifn->u.func.param_count; i++) {
                     if (i + 1 == ifn->u.func.vararg_index) break;  /* the rest goes to *args */
@@ -3171,6 +3249,8 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
             callenv->locals = scope_new(method.u.obj->closure ? method.u.obj->closure->locals : NULL);
             scope_set(callenv->locals, "self", recv);
             AstNode *fnode = method.u.obj->func_node;
+            if (method.u.obj->cls)
+                scope_set(callenv->locals, "__class__", value_retain(*method.u.obj->cls));
             for (size_t i = 1; i < fnode->u.func.param_count; i++) {
                 if ((int)i == fnode->u.func.vararg_index) continue;  /* filled below */
                 int idx = (int)i - 1;
@@ -3581,6 +3661,8 @@ static Flow eval_block(AstBlock *b, SxlEnv *env, bool *ok) {
                 /* Inherit methods from base classes. For each base, copy any
                  * method the derived class did not itself define. */
                 SxlValue traits_list = make_list();   /* v1.29.0: trait bases */
+                SxlValue first_base = make_none();
+                bool have_first_base = false;
                 for (size_t bi = 0; bi < s->u.class_def.base_count; bi++) {
                     SxlValue base_val = eval_node(s->u.class_def.bases[bi], env, &bkok);
                     if (!bkok) { *ok = false; value_release(traits_list); return flow; }
@@ -3588,6 +3670,15 @@ static Flow eval_block(AstBlock *b, SxlEnv *env, bool *ok) {
                         set_error(s->loc, "Base class is not a class");
                         *ok = false; value_release(base_val);
                         return flow;
+                    }
+                    /* v1.37.0-wip: remember the first real (non-trait) base
+                     * for super() resolution */
+                    if (!have_first_base) {
+                        SxlValue itf;
+                        if (!scope_get(base_val.u.obj->class_env->locals, "__is_trait__", &itf)) {
+                            first_base = value_retain(base_val);
+                            have_first_base = true;
+                        }
                     }
                     SxlScope *bs = base_val.u.obj->class_env->locals;
                     bool base_is_trait = is_trait_value(base_val);   /* v1.29.0 */
@@ -3645,6 +3736,24 @@ static Flow eval_block(AstBlock *b, SxlEnv *env, bool *ok) {
                 }
                 scope_set(o->class_env->locals, "__traits__", traits_list);
                 value_release(traits_list);
+                /* v1.37.0-wip: super() support - bind the base chain root
+                 * and tag every method defined HERE with its defining class
+                 * (inherited copies keep the base's tag, so a method's
+                 * super() always resolves against its own class) */
+                if (have_first_base)
+                    scope_set(o->class_env->locals, "__base__", first_base);
+                {
+                    SxlValue clsself = {0};
+                    clsself.kind = VAL_CLASS;
+                    clsself.u.obj = o;
+                    for (size_t mi = 0; mi < o->class_env->locals->count; mi++) {
+                        SxlValue mv2 = o->class_env->locals->vals[mi];
+                        if (mv2.kind == VAL_FUNC && mv2.u.obj && !mv2.u.obj->cls) {
+                            mv2.u.obj->cls = malloc(sizeof(SxlValue));
+                            mv2.u.obj->cls[0] = value_retain(clsself);
+                        }
+                    }
+                }
                 cv.u.obj = o;
                 env_set(env, s->u.class_def.name, cv);
                 value_release(cv);

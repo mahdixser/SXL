@@ -1,0 +1,64 @@
+# v1.37.0-wip: super().method(args) - lexical-class base-chain resolution.
+# The method object carries its DEFINING class, so an inherited method's
+# super() resolves against its own class (Python semantics), and super()
+# inside __init__ chains construction.
+
+results = [0, 0]
+
+def expect(name, actual, expected):
+    if actual == expected:
+        results[0] = results[0] + 1
+    else:
+        print("FAIL:", name, "expected", expected, "got", actual)
+        results[1] = results[1] + 1
+
+class Animal:
+    def __init__(self, name):
+        self.name = name
+    def speak(self):
+        return "..."
+    def info(self):
+        return self.name + ": " + self.speak()
+
+class Dog(Animal):
+    def __init__(self, name):
+        super().__init__(name)
+        self.kind = "dog"
+    def speak(self):
+        return "Woof"
+    def loud(self):
+        return super().speak() + "!"
+
+d = Dog("rex")
+expect("override", d.speak(), "Woof")
+expect("super parent", d.loud(), "...!")
+expect("super init", d.name, "rex")
+expect("super init self", d.kind, "dog")
+expect("base method", Animal("cat").speak(), "...")
+expect("inherited info", d.info(), "rex: Woof")
+
+class Puppy(Dog):
+    def speak(self):
+        return "yip"
+
+p = Puppy("bit")
+# Puppy defines speak but NOT info/loud: the inherited Dog.loud's super()
+# resolves against Dog (lexical), i.e. Animal.speak - not Puppy.speak
+expect("lexical super", p.loud(), "...!")
+expect("puppy override", p.speak(), "yip")
+
+class A:
+    def tag(self):
+        return "A"
+class B(A):
+    def tag(self):
+        return "B+" + super().tag()
+class C(B):
+    def tag(self):
+        return "C+" + super().tag()
+expect("chained super", C().tag(), "C+B+A")
+
+if results[1] == 0:
+    print("PASS")
+else:
+    print("FAILED", results[1])
