@@ -21,6 +21,7 @@
 #include "ir.h"
 #include "../jit/jit.h"
 #include "../semantic/rt_bridge.h"
+#include "../semantic/eval.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -210,8 +211,85 @@ static inline void frame_load_obj(VmFrame *f, s32 i, SxlValue v /*borrowed*/) {
     frame_set_obj(f, i, sxl_rt_retain(v));
 }
 static inline void frame_free(VmFrame *f, IrFunc *fn, char *base) {
+    if (getenv("SXL_FF")) {
+        for (s32 i = 0; i < fn->n_obj; i++)
+            fprintf(stderr, "[ff] %s ro[%d]=%p kind=%d\n", fn->name ? fn->name : "?", i,
+                    (void*)(f->ro[i].kind == VAL_BIG || f->ro[i].kind == VAL_STRING || f->ro[i].kind == VAL_LIST ? f->ro[i].u.obj : NULL),
+                    (int)f->ro[i].kind);
+        fflush(stderr);
+    }
     for (s32 i = 0; i < fn->n_obj; i++) sxl_rt_release(f->ro[i]);
+    if (f->ri_promoted) {   /* v1.40.0: release promoted bigints */
+        for (s32 i = 0; i < fn->n_i64; i++)
+            if (f->ri_promoted[i].kind == VAL_BIG) sxl_rt_release(f->ri_promoted[i]);
+        free(f->ri_promoted);
+        f->ri_promoted = NULL;
+    }
     frame_recycle(base);
+}
+
+static SxlValue box_i(s64 v);
+static SxlValue box_f(f64 v);
+/* ---- v1.40.0: in-place bigint promotion ----
+ * A typed i64 register can hold an exact bigint after an overflow. The
+ * value travels in ri_promoted[r] (kind VAL_BIG); every consumer checks
+ * it, so execution CONTINUES at the next instruction and no side effect
+ * ever repeats. PRM(r) = register r is promoted. */
+#define PRM(f, r) ((f)->ri_promoted && (f)->ri_promoted[r].kind == VAL_BIG)
+
+static void vm_prom_clear(VmFrame *f, s32 r) {
+    if (f->ri_promoted && f->ri_promoted[r].kind == VAL_BIG) {
+        sxl_rt_release(f->ri_promoted[r]);
+        f->ri_promoted[r].kind = VAL_NONE;
+    }
+}
+
+static void vm_prom_set(VmFrame *f, s32 n_i64, s32 r, SxlValue v) {
+    if (!f->ri_promoted)
+        f->ri_promoted = calloc((size_t)(n_i64 > 0 ? n_i64 : 1), sizeof(SxlValue));
+    vm_prom_clear(f, r);
+    f->ri_promoted[r] = v;   /* owns the reference */
+}
+
+/* Exact evaluation of one integer op with possible promoted operands.
+ * Returns 1 and leaves the result in the right register file; 0 = error
+ * raised. in->c == -1 means unary negate, -2 means bitwise-not. */
+int sxl_vm_iop_exact(SxlVmFrame *f, IrInstr *in, int opkind,
+                     SxlLoc loc, bool *ok) {
+    SxlValue A, B;
+    if (PRM(f, in->b)) A = f->ri_promoted[in->b];
+    else A = box_i(f->ri[in->b]);
+    if (in->c == -1) {          /* -x  ==  x * -1 */
+        B = box_i((s64)-1);
+        opkind = BIN_MUL;
+    } else if (in->c == -2) {   /* ~x  ==  -(x + 1) */
+        bool lok1 = true;
+        SxlValue one = box_i((s64)1);
+        SxlValue t = sxl_rt_arith_exact(BIN_ADD, A, one, loc, &lok1);
+        if (!lok1) { *ok = false; return 0; }
+        SxlValue m1 = box_i((s64)-1);
+        A = sxl_rt_arith_exact(BIN_MUL, t, m1, loc, &lok1);
+        B = box_i((s64)0);
+        opkind = BIN_ADD;
+        if (!lok1) { *ok = false; return 0; }
+    } else if (PRM(f, in->c)) {
+        B = f->ri_promoted[in->c];
+    } else {
+        B = box_i(f->ri[in->c]);
+    }
+    bool lok = true;
+    SxlValue r = sxl_rt_arith_exact(opkind, A, B, loc, &lok);
+    if (!lok) { *ok = false; return 0; }
+    if (r.kind == VAL_BIG) {
+        vm_prom_set(f, f->n_i64, in->a, r);
+    } else if (r.kind == VAL_INT) {
+        vm_prom_clear(f, in->a);
+        f->ri[in->a] = r.u.i;
+    } else {                    /* VAL_FLOAT (e.g. DIV) */
+        vm_prom_clear(f, in->a);
+        f->rf[in->a] = r.u.f;
+    }
+    return 1;
 }
 
 /* ---- boxing helpers ---- */
@@ -268,7 +346,6 @@ SxlEnv *sxl_vm_builtin_env(SxlScope *globals) {
  * error reported). This is the single source of IR execution semantics;
  * both the interpreter loop below and the JIT's sxl_jit_step use it. */
 #define SXL_VM_DONE (-2)
-#define SXL_VM_DEOPT (-3)   /* v1.39.0: typed i64 arithmetic overflowed */
 
 static unsigned long long g_opstats[256];
 static int g_opstats_on = -1;
@@ -330,17 +407,23 @@ static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
     case OP_MOV:
         if (in->k == RK_OBJ) frame_set_obj(f, in->a, sxl_rt_retain(f->ro[in->b]));
         else if (in->k == RK_F64) f->rf[in->a] = f->rf[in->b];
-        else f->ri[in->a] = f->ri[in->b];
+        else if (PRM(f, in->b)) {   /* v1.40.0: promote-aware move */
+            SxlValue v = f->ri_promoted[in->b];
+            vm_prom_set(f, fn->n_i64, in->a, sxl_rt_retain(v));
+        }
+        else { f->ri[in->a] = f->ri[in->b]; vm_prom_clear(f, in->a); }
         return pc + 1;
     case OP_BOX: case OP_BOX_RELEASE: {
         SxlValue b;
         if (in->k == RK_F64) b = box_f(f->rf[in->b]);
         else if (in->k == RK_I64) {
+            if (PRM(f, in->b))   /* v1.40.0: box the promoted bigint */
+                b = sxl_rt_retain(f->ri_promoted[in->b]);
             /* v1.19.0: imm=1 marks a bool-sourced box (comparison/unary-not
              * fed into print/str/literal-element formatting) - the
              * evaluator's reference value is the REAL bool ("True"/"False");
              * boxing VAL_INT printed 1/0. Precedent: OP_IN_OP (v1.14). */
-            b = in->imm == 1 ? make_bool_exported(f->ri[in->b] != 0)
+            else b = in->imm == 1 ? make_bool_exported(f->ri[in->b] != 0)
                              : box_i(f->ri[in->b]);
         }
         else b = sxl_rt_retain(f->ro[in->b]);
@@ -350,86 +433,121 @@ static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
         if (in->k == RK_F64) { if (!unbox_f(f->ro[in->b], &f->rf[in->a])) {
             sxl_rt_error(loc, "type error: expected number, line %d", in->line);
             *ok = false; return -1; } }
-        else { if (!unbox_i(f->ro[in->b], &f->ri[in->a])) {
+        else {
+            /* v1.40.0: a bigint source promotes the destination register
+             * instead of raising - exact values flow into typed slots */
+            if (f->ro[in->b].kind == VAL_BIG) {
+                vm_prom_set(f, fn->n_i64, in->a, sxl_rt_retain(f->ro[in->b]));
+                return pc + 1;
+            }
+            if (!unbox_i(f->ro[in->b], &f->ri[in->a])) {
             sxl_rt_error(loc, "type error: expected integer, line %d", in->line);
-            *ok = false; return -1; } }
+            *ok = false; return -1; }
+            vm_prom_clear(f, in->a);
+        }
         return pc + 1;
 
     /* ---- integer arithmetic ----
-     * v1.39.0: silent wrap is gone. Overflow asks the caller to deopt the
-     * call into the dynamic evaluator, where bigint promotion is exact. */
-    #define IOP(expr) do { f->ri[in->a] = (expr); return pc + 1; } while (0)
+     * v1.40.0: silent wrap is gone. On overflow (or a promoted operand)
+     * the op is re-computed EXACTLY via bigint arithmetic and the result
+     * lands in the register it belongs to; execution continues at pc+1.
+     * No call is re-executed - side effects happen exactly once. */
+    #define IOP(expr) do { f->ri[in->a] = (expr); vm_prom_clear(f, in->a); return pc + 1; } while (0)
+    #define IOPX(opk) do { if (!sxl_vm_iop_exact(f, in, (opk), loc, ok)) return -1; return pc + 1; } while (0)
+    #define IOPP(opk) do { if (PRM(f, in->b) || PRM(f, in->c)) IOPX(opk); } while (0)
     case OP_ADD_I: {
+        IOPP(BIN_ADD);
         s64 r;
-        if (__builtin_add_overflow(f->ri[in->b], f->ri[in->c], &r)) { sxl_deopt_request(); return SXL_VM_DEOPT; }
-        f->ri[in->a] = r;
-        return pc + 1;
+        if (__builtin_add_overflow(f->ri[in->b], f->ri[in->c], &r)) IOPX(BIN_ADD);
+        IOP(r);
     }
     case OP_SUB_I: {
+        IOPP(BIN_SUB);
         s64 r;
-        if (__builtin_sub_overflow(f->ri[in->b], f->ri[in->c], &r)) { sxl_deopt_request(); return SXL_VM_DEOPT; }
-        f->ri[in->a] = r;
-        return pc + 1;
+        if (__builtin_sub_overflow(f->ri[in->b], f->ri[in->c], &r)) IOPX(BIN_SUB);
+        IOP(r);
     }
     case OP_MUL_I: {
+        IOPP(BIN_MUL);
         s64 r;
-        if (__builtin_mul_overflow(f->ri[in->b], f->ri[in->c], &r)) { sxl_deopt_request(); return SXL_VM_DEOPT; }
-        f->ri[in->a] = r;
-        return pc + 1;
+        if (__builtin_mul_overflow(f->ri[in->b], f->ri[in->c], &r)) IOPX(BIN_MUL);
+        IOP(r);
     }
     case OP_DIV_I:
-        if (f->ri[in->c] == 0) { sxl_rt_error(loc, "Division by zero, line %d", in->line); *ok = false; return -1; }
+        if (f->ri[in->c] == 0 && !PRM(f, in->b)) { sxl_rt_error(loc, "Division by zero, line %d", in->line); *ok = false; return -1; }
+        if (PRM(f, in->b) || PRM(f, in->c)) {   /* v1.40.0: exact, may raise on 0 */
+            SxlValue A = PRM(f, in->b) ? f->ri_promoted[in->b] : box_i(f->ri[in->b]);
+            SxlValue B = PRM(f, in->c) ? f->ri_promoted[in->c] : box_i(f->ri[in->c]);
+            bool lok = true;
+            SxlValue r = sxl_rt_arith_exact(BIN_DIV, A, B, loc, &lok);
+            if (!lok) { *ok = false; return -1; }
+            f->rf[in->a] = r.u.f;
+            return pc + 1;
+        }
         f->rf[in->a] = (f64)f->ri[in->b] / (f64)f->ri[in->c]; return pc + 1;
     case OP_FLOORDIV_I:
+        IOPP(BIN_FLOORDIV);
         if (f->ri[in->c] == 0) { sxl_rt_error(loc, "Integer division by zero, line %d", in->line); *ok = false; return -1; }
-        if (f->ri[in->c] == -1 && f->ri[in->b] == INT64_MIN) { sxl_deopt_request(); return SXL_VM_DEOPT; }   /* v1.39.0: exact 2**63 */
+        if (f->ri[in->c] == -1 && f->ri[in->b] == INT64_MIN) IOPX(BIN_FLOORDIV);   /* v1.39.0: exact 2**63 */
         IOP(f->ri[in->b] / f->ri[in->c]);
     case OP_MOD_I: {
+        IOPP(BIN_MOD);
         s64 y = f->ri[in->c];
         if (y == 0) { sxl_rt_error(loc, "Modulo by zero, line %d", in->line); *ok = false; return -1; }
-        if (y == -1) IOP((s64)0);   /* v1.39.0: C idiv would SIGFPE */
+        if (y == -1) IOP((s64)0);   /* C idiv would SIGFPE */
         s64 r = f->ri[in->b] % y;
         if (r != 0 && ((r < 0) != (y < 0))) r += y;
         IOP(r); }
     case OP_POW_I: {
         /* v1.34.0: exact integer pow with overflow detection - double pow()
-         * rounded 2**100 silently. Mirrors the evaluator's BIN_POW. */
+         * rounded 2**100 silently. v1.40.0: overflow promotes in place. */
+        IOPP(BIN_POW);
         s64 base = f->ri[in->b], ey = f->ri[in->c];
         if (ey < 0) { f->rf[in->a] = pow((double)base, (double)ey); return pc + 1; }
-        if (ey > 64) { sxl_deopt_request(); return SXL_VM_DEOPT; }   /* v1.39.0: exact bigint pow */
+        if (ey > 64) IOPX(BIN_POW);
         unsigned long long acc = 1, b = (unsigned long long)(base < 0 ? -(unsigned long long)base : (unsigned long long)base);
         bool neg = (base < 0) && (ey % 2 == 1);
         for (s64 k = 0; k < ey; k++) {
             unsigned long long ov = 0;
-            if (__builtin_mul_overflow(acc, b, &ov)) { sxl_deopt_request(); return SXL_VM_DEOPT; }
+            if (__builtin_mul_overflow(acc, b, &ov)) IOPX(BIN_POW);
             acc = ov;
         }
-        if (acc > 0x7fffffffffffffffULL && !(neg && acc == 0x8000000000000000ULL)) { sxl_deopt_request(); return SXL_VM_DEOPT; }
-        f->ri[in->a] = neg ? -(s64)acc : (s64)acc;
-        return pc + 1;
+        if (acc > 0x7fffffffffffffffULL && !(neg && acc == 0x8000000000000000ULL)) IOPX(BIN_POW);
+        IOP(neg ? -(s64)acc : (s64)acc);
     }
-    case OP_AND_I: IOP(f->ri[in->b] & f->ri[in->c]);
-    case OP_OR_I:  IOP(f->ri[in->b] | f->ri[in->c]);
-    case OP_XOR_I: IOP(f->ri[in->b] ^ f->ri[in->c]);
+    case OP_AND_I: IOPP(BIN_AND); IOP(f->ri[in->b] & f->ri[in->c]);
+    case OP_OR_I:  IOPP(BIN_OR);  IOP(f->ri[in->b] | f->ri[in->c]);
+    case OP_XOR_I: IOPP(BIN_XOR); IOP(f->ri[in->b] ^ f->ri[in->c]);
     case OP_SHL_I: {
+        IOPP(BIN_SHL);
         s64 y = f->ri[in->c];
         if (y < 0) { sxl_rt_error(loc, "Negative shift count, line %d", in->line); *ok = false; return -1; }
-        if (y >= 64) { if (f->ri[in->b] == 0) IOP((s64)0); sxl_deopt_request(); return SXL_VM_DEOPT; }
         s64 r;
-        if (__builtin_mul_overflow(f->ri[in->b], (s64)1 << y, &r)) { sxl_deopt_request(); return SXL_VM_DEOPT; }
+        if (y >= 64 || __builtin_mul_overflow(f->ri[in->b], (s64)1 << y, &r)) IOPX(BIN_SHL);
         IOP(r);
     }
     case OP_SHR_I: {
+        IOPP(BIN_SHR);
         s64 y = f->ri[in->c];
         if (y < 0) { sxl_rt_error(loc, "Negative shift count, line %d", in->line); *ok = false; return -1; }
         if (y >= 64) IOP(f->ri[in->b] < 0 ? (s64)-1 : (s64)0);
         IOP(f->ri[in->b] >> y);
     }
     case OP_NEG_I: {
-        if (f->ri[in->b] == INT64_MIN) { sxl_deopt_request(); return SXL_VM_DEOPT; }   /* v1.39.0: exact */
+        if (PRM(f, in->b) || f->ri[in->b] == INT64_MIN) {
+            IrInstr u = *in; u.c = -1;                       /* c == -1: negate */
+            if (!sxl_vm_iop_exact(f, &u, BIN_MUL, loc, ok)) return -1;
+            return pc + 1;
+        }
         IOP(-f->ri[in->b]);
     }
-    case OP_BITNOT_I: IOP(~f->ri[in->b]);
+    case OP_BITNOT_I:
+        if (PRM(f, in->b)) {
+            IrInstr u = *in; u.c = -2;                       /* c == -2: ~x = -(x+1) */
+            if (!sxl_vm_iop_exact(f, &u, BIN_ADD, loc, ok)) return -1;
+            return pc + 1;
+        }
+        IOP(~f->ri[in->b]);
 
     /* ---- float arithmetic ---- */
     #define FOP(expr) do { f->rf[in->a] = (expr); return pc + 1; } while (0)
@@ -450,17 +568,28 @@ static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
     case OP_NEG_F: FOP(-f->rf[in->b]);
 
     /* ---- conversions ---- */
-    case OP_I2F: f->rf[in->a] = (f64)f->ri[in->b]; return pc + 1;
+    case OP_I2F:
+        if (PRM(f, in->b)) f->rf[in->a] = sxl_big_to_f64(f->ri_promoted[in->b]);   /* v1.40.0 */
+        else f->rf[in->a] = (f64)f->ri[in->b];
+        return pc + 1;
     case OP_F2I: f->ri[in->a] = (s64)f->rf[in->b]; return pc + 1;
 
     /* ---- comparisons ---- */
-    #define CIOP(expr) do { f->ri[in->a] = (expr); return pc + 1; } while (0)
-    case OP_EQ_I: CIOP(f->ri[in->b] == f->ri[in->c]);
-    case OP_NE_I: CIOP(f->ri[in->b] != f->ri[in->c]);
-    case OP_LT_I: if (getenv("SXL_VMTRACE")) fprintf(stderr, "[vm] pc=%d LT ri[%d]=%lld < ri[%d]=%lld\n", pc, in->b, (long long)f->ri[in->b], in->c, (long long)f->ri[in->c]); CIOP(f->ri[in->b] <  f->ri[in->c]);
-    case OP_GT_I: CIOP(f->ri[in->b] >  f->ri[in->c]);
-    case OP_LE_I: CIOP(f->ri[in->b] <= f->ri[in->c]);
-    case OP_GE_I: CIOP(f->ri[in->b] >= f->ri[in->c]);
+    #define CIOP(expr) do { f->ri[in->a] = (expr); vm_prom_clear(f, in->a); return pc + 1; } while (0)
+    #define CIOPP(cmpop) do { \
+        if (PRM(f, in->b) || PRM(f, in->c)) { \
+            SxlValue A = PRM(f, in->b) ? f->ri_promoted[in->b] : box_i(f->ri[in->b]); \
+            SxlValue B = PRM(f, in->c) ? f->ri_promoted[in->c] : box_i(f->ri[in->c]); \
+            int cr = sxl_big_cmp(A, B); \
+            f->ri[in->a] = (cr cmpop 0); vm_prom_clear(f, in->a); return pc + 1; \
+        } \
+    } while (0)
+    case OP_EQ_I: CIOPP(==); CIOP(f->ri[in->b] == f->ri[in->c]);
+    case OP_NE_I: CIOPP(!=); CIOP(f->ri[in->b] != f->ri[in->c]);
+    case OP_LT_I: CIOPP(<); if (getenv("SXL_VMTRACE")) fprintf(stderr, "[vm] pc=%d LT ri[%d]=%lld < ri[%d]=%lld\n", pc, in->b, (long long)f->ri[in->b], in->c, (long long)f->ri[in->c]); CIOP(f->ri[in->b] <  f->ri[in->c]);
+    case OP_GT_I: CIOPP(>); CIOP(f->ri[in->b] >  f->ri[in->c]);
+    case OP_LE_I: CIOPP(<=); CIOP(f->ri[in->b] <= f->ri[in->c]);
+    case OP_GE_I: CIOPP(>=); CIOP(f->ri[in->b] >= f->ri[in->c]);
     case OP_EQ_F: CIOP(f->rf[in->b] == f->rf[in->c]);
     case OP_NE_F: CIOP(f->rf[in->b] != f->rf[in->c]);
     case OP_LT_F: CIOP(f->rf[in->b] <  f->rf[in->c]);
@@ -500,13 +629,13 @@ static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
         if (in->imm <= pc) fn->hot_calls += SXL_JIT_BACKEDGE_WEIGHT;
         return (int)in->imm;
     case OP_JMPIF:
-        if (f->ri[in->a]) {
+        if (PRM(f, in->a) || f->ri[in->a]) {   /* v1.40.0: bigint is truthy */
             if (in->imm <= pc) fn->hot_calls += SXL_JIT_BACKEDGE_WEIGHT;
             return (int)in->imm;
         }
         return pc + 1;
     case OP_JMPIFNOT:
-        if (!f->ri[in->a]) {
+        if (!PRM(f, in->a) && !f->ri[in->a]) {
             if (in->imm <= pc) fn->hot_calls += SXL_JIT_BACKEDGE_WEIGHT;
             return (int)in->imm;
         }
@@ -594,7 +723,12 @@ static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
     case OP_RET:
         if (in->k == IR_RET_NONE) { result->kind = VAL_NONE; }
         else if (in->k == RK_F64) *result = box_f(f->rf[in->a]);
-        else if (in->k == RK_I64) *result = box_i(f->ri[in->a]);
+        else if (in->k == RK_I64) {
+            if (PRM(f, in->a)) {   /* v1.40.0: bigint return */
+                *result = f->ri_promoted[in->a];
+                sxl_rt_retain(*result);
+            } else *result = box_i(f->ri[in->a]);
+        }
         /* OBJ return: ownership transfer (Phase 4 native refcounting).
          * The frame's own reference becomes the result - the register is
          * cleared to NONE so frame_free's release becomes a no-op. Saves
@@ -767,6 +901,10 @@ static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
         s64 *flat = (s64 *)(intptr_t)f->ri[(s32)(in->imm >> 32)];
         s64 cnt = f->ri[(s32)(in->imm & 0xffffffffLL)];
         s64 idx = f->ri[in->c];
+        if (PRM(f, in->c)) {   /* v1.40.0: bigint index is out of range */
+            sxl_rt_error(loc, "List index out of range, line %d", in->line);
+            *ok = false; return -1;
+        }
         if (!flat) {
             /* null-flat fallback through the container - identical
              * semantics to OP_GET_LIST_I's boxed path */
@@ -847,8 +985,8 @@ static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
     case OP_PRINT: {
         char *out = NULL; size_t l = 0, c = 0;
         sxl_value_str(f->ro[in->a], &out, &l, &c, false);
-        sxl_outbuf_write(out, l);
-        sxl_outbuf_write("\n", 1);
+        fwrite(out, 1, l, stdout);
+        fputc('\n', stdout);
         free(out);
         return pc + 1; }
 
@@ -922,12 +1060,8 @@ SxlValue sxl_vm_call(IrFunc *fn, SxlValue *args, int n_args,
         return none;
     }
     s_vm_depth++;
-    sxl_outbuf_enter();   /* v1.39.0: VM/JIT output is buffered; a deopted
-                           * call's partial output is discarded and the
-                           * tree-walker re-emits it */
     SxlValue r = sxl_vm_call_impl(fn, args, n_args, globals, loc, ok);
     s_vm_depth--;
-    sxl_outbuf_exit();
     return r;
 }
 
@@ -946,6 +1080,10 @@ static SxlValue sxl_vm_call_impl(IrFunc *fn, SxlValue *args, int n_args,
     VmFrame f;
     f.loc = &loc;
     f.ok  = ok;
+    f.ri_promoted = NULL;   /* v1.40.0: lazily allocated on first promote */
+    f.resume_pc = -1;
+    f.n_i64 = fn->n_i64;
+    f.n_promoted = 0;
     f.globals = globals;   /* v1.15.0 Phase C: call sites load it from here */
     f.ri = (s64 *)base;
     f.rf = (f64 *)(base + (size_t)(fn->n_i64 ? fn->n_i64 : 1) * sizeof(s64));
@@ -1014,9 +1152,20 @@ static SxlValue sxl_vm_call_impl(IrFunc *fn, SxlValue *args, int n_args,
             sxl_jit_compile(g_jit_ctx, fn);
         }
     }
+    SxlValue result = {0}; result.kind = VAL_NONE;
+    SxlEnv *benv = builtin_env(globals);
+    SxlValue *argbuf = NULL; int argbuf_cap = 0;
+
     if (fn->jit_entry) {
         SxlJitEntry je = (SxlJitEntry)fn->jit_entry;
         SxlValue r = je(&f, globals, &loc, ok);
+        /* v1.40.0: an overflowed native op promoted its register in place
+         * and set f.resume_pc - continue THIS activation on the
+         * interpreter from that pc. Nothing re-executes; side effects
+         * that already ran stay done exactly once. */
+        if (f.resume_pc >= 0 && *ok) {
+            /* fall through to the interpreter loop below */
+        } else {
         /* Release OBJ registers the JIT didn't manage by hand. Every OBJ
          * op the JIT lowers natively mirrors the interpreter's
          * retain/release exactly (via sxl_jit_* helpers), so teardown is
@@ -1028,16 +1177,14 @@ static SxlValue sxl_vm_call_impl(IrFunc *fn, SxlValue *args, int n_args,
             if (fn->param_kinds[p] == RK_OBJ)
                 sxl_rt_release(f.ro[param_slot_of(fn, p, RK_OBJ)]);
         for (s32 i = fn->n_params; i < fn->n_obj; i++) sxl_rt_release(f.ro[i]);
-        frame_recycle(base);
+        frame_free(&f, fn, base);
         sxl_rt_arena_leave();
         return r;
+        }
     }
 
-    SxlValue result = {0}; result.kind = VAL_NONE;
-    SxlEnv *benv = builtin_env(globals);
-    SxlValue *argbuf = NULL; int argbuf_cap = 0;
-
-    int pc = 0;
+    int pc = (f.resume_pc >= 0) ? f.resume_pc : 0;   /* v1.40.0: in-place resume */
+    f.resume_pc = -1;
     f.try_n = 0;
     int prev_pc = -1;
     while (pc >= 0 && pc < fn->n_code) {
@@ -1045,7 +1192,6 @@ static SxlValue sxl_vm_call_impl(IrFunc *fn, SxlValue *args, int n_args,
         pc = vm_step(&f, fn, pc, globals, benv, &argbuf, &argbuf_cap,
                      loc, ok, &result);
         if (pc == SXL_VM_DONE) break;
-        if (pc == SXL_VM_DEOPT) break;   /* v1.39.0: caller re-runs dynamically */
         if (pc < 0) {
             /* v1.15.0 Phase B3: try/except unwinding (unchanged) */
             /* v1.15.0 Phase B3: try/except unwinding. An op failed

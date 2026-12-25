@@ -197,7 +197,12 @@ typedef struct {
 
 /* Run a parsed program. Returns the exit code to propagate to the shell. */
 int sxl_eval_program(AstBlock *program, const char *file, SxlEvalResult *err);
-int sxl_eval_source_only(const char *source, const char *file);   /* v1.39.0 */
+
+
+/* v1.40.0: exact (bigint-promoting) arithmetic for the VM/JIT in-place
+ * promotion; opkind is a BinOpKind. */
+SxlValue sxl_rt_arith_exact(int opkind, SxlValue a, SxlValue b, SxlLoc loc, bool *ok);
+double sxl_big_to_f64(SxlValue v);
 
 /* Pretty-print a value to a growable buffer, used by print and str(). */
 void sxl_value_str(SxlValue v, char **out, size_t *out_len, size_t *out_cap, bool repr);

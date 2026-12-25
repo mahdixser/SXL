@@ -29,6 +29,7 @@ static SxlScope *g_rt_globals = NULL;
 #include "sxl_arena.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <execinfo.h>
 #include <string.h>
 #include <ctype.h>
 #include <math.h>
@@ -1712,37 +1713,36 @@ static SxlValue big_divmod_val(SxlValue a, SxlValue b, bool want_mod, SxlLoc loc
     return r;
 }
 
-/* v1.39.0: deopt protocol - typed i64 arithmetic that overflowed asks
- * its caller to re-execute the call in the dynamic evaluator, where
- * bigint promotion is exact. */
+/* v1.39.0: deopt protocol - a native overflow asks its caller to
+ * re-run the call in the dynamic evaluator. SAFE only because the IR
+ * builder refuses to lower functions with observable side effects
+ * (import-module calls), so a re-run repeats pure computation only. */
 static __thread int g_deopt_pending;
 int sxl_deopt_requested(void) { return g_deopt_pending; }
 void sxl_deopt_clear(void) { g_deopt_pending = 0; }
 void sxl_deopt_request(void) { g_deopt_pending = 1; }
 
-/* v1.39.0: buffered output for VM/JIT execution. A deopted call's output
- * is discarded (the tree-walker re-emits it), so a partial native run
- * never doubles or corrupts what the user sees. */
-static __thread char  *g_outbuf;
-static __thread size_t g_outbuf_len, g_outbuf_cap;
-static __thread int    g_outbuf_depth;
-void sxl_outbuf_enter(void) { g_outbuf_depth++; }
-void sxl_outbuf_exit(void) {
-    if (--g_outbuf_depth == 0) {
-        if (g_outbuf_len && !g_deopt_pending) fwrite(g_outbuf, 1, g_outbuf_len, stdout);
-        g_outbuf_len = 0;
-    }
+/* v1.40.0: exact arithmetic entry for the VM/JIT in-place promotion.
+ * A typed i64 op that overflowed (or has a promoted bigint operand)
+ * calls this with the boxed operands; arith() promotes to bigint and
+ * the result is written back into the frame's registers. Execution
+ * continues at the next instruction - NO call is re-executed, so side
+ * effects (file writes, appends, globals) happen exactly once. */
+static SxlValue arith(BinOpKind op, SxlValue a, SxlValue b, SxlLoc loc, bool *ok);
+SxlValue sxl_rt_arith_exact(int opkind, SxlValue a, SxlValue b, SxlLoc loc, bool *ok) {
+    return arith((BinOpKind)opkind, a, b, loc, ok);
 }
-void sxl_outbuf_write(const char *s, size_t n) {
-    if (g_outbuf_depth == 0) { fwrite(s, 1, n, stdout); return; }
-    if (g_outbuf_len + n > g_outbuf_cap) {
-        size_t want = g_outbuf_cap ? g_outbuf_cap : 256;
-        while (g_outbuf_len + n > want) want *= 2;
-        g_outbuf = realloc(g_outbuf, want);
-        g_outbuf_cap = want;
-    }
-    memcpy(g_outbuf + g_outbuf_len, s, n);
-    g_outbuf_len += n;
+
+/* v1.40.0: bigint -> double for I2F on a promoted register */
+double sxl_big_to_f64(SxlValue v) {
+    const char *mag; size_t n; bool neg;
+    big_parts(v, &mag, &n, &neg);
+    char buf[512];
+    size_t k = n < 500 ? n : 500;
+    memcpy(buf, mag, k);
+    buf[k] = 0;
+    double d = strtod(buf, NULL);
+    return neg ? -d : d;
 }
 
 int sxl_big_cmp(SxlValue a, SxlValue b) {
@@ -3778,10 +3778,8 @@ static SxlValue eval_call_impl(AstNode *callee, AstNode **args, int n_args,
             SxlValue vr = sxl_vm_call(fn.u.obj->ir_func, argvals, n_args,
                                       env->globals, loc, &vok);
             if (!vok) *ok = false;
-            /* v1.39.0: typed i64 arithmetic that overflowed deopts to this
-             * dynamic call path, where bigint promotion runs. The VM's
-             * buffered output was discarded; the tree-walker re-emits it.
-             * The flag overrides a garbage error from the partial run. */
+            /* v1.39.0: native overflow deopts this call to the evaluator;
+             * lowered functions are side-effect-free so the re-run is safe */
             if (!sxl_deopt_requested()) return vr;
             sxl_deopt_clear();
             *ok = true;
@@ -4841,38 +4839,6 @@ static Flow eval_block(AstBlock *b, SxlEnv *env, bool *ok) {
 
 /* ---------- program entry ---------- */
 
-/* v1.39.0: evaluator-only source run - the AOT binary carries the source
- * text so a typed-overflow deopt can re-run the whole program on the
- * tree-walker, whose bigint promotion is exact. */
-int sxl_eval_source_only(const char *source, const char *file) {
-    SxlLexResult lr = sxl_lex(source, file);
-    if (lr.error) {
-        fprintf(stderr, "SXL: lex error in deopt re-run\n");
-        sxl_lex_free(&lr);
-        return 3;
-    }
-    SxlParseResult pr = sxl_parse(lr.tokens.items, lr.tokens.count, file);
-    if (pr.error.message) {
-        fprintf(stderr, "SXL: parse error in deopt re-run\n");
-        sxl_parse_free(&pr);
-        sxl_lex_free(&lr);
-        return 3;
-    }
-    int vm_saved = sxl_vm_enabled;
-    sxl_vm_enabled = 0;   /* pure tree-walker: exact bigint arithmetic */
-    SxlEvalResult err = {0};
-    int code = sxl_eval_program(pr.program, file, &err);
-    sxl_vm_enabled = vm_saved;
-    if (!err.ok) {
-        fprintf(stderr, "SX Runtime Error:\n\n%d:%d\n\n%s\n",
-                err.loc.line, err.loc.col, err.message ? err.message : "");
-        free(err.message);
-    }
-    sxl_parse_free(&pr);
-    sxl_lex_free(&lr);
-    return code;
-}
-
 int sxl_eval_program(AstBlock *program, const char *file, SxlEvalResult *err) {
     err->ok = true;
     err->message = NULL;
@@ -4912,14 +4878,40 @@ int sxl_eval_program(AstBlock *program, const char *file, SxlEvalResult *err) {
     top_rv.kind = VAL_NONE;
     if (sxl_vm_enabled && !getenv("SXL_NO_TOPVM")) {
         sxl_ir_last_bail_fn = NULL; sxl_ir_last_bail_why = NULL;
+        /* v1.40.0: defs with observable side effects (import-module
+         * calls, or calls into side-effectful defs - the transitive
+         * closure) stay on the interpreter: the native deopt re-run
+         * must never repeat their calls */
+        char *se_names[64]; int se_n = 0;
+        for (size_t di = 0; di < program->count; di++) {
+            AstNode *ds = program->items[di];
+            if (ds && ds->kind == AST_FUNC && ds->u.func.name &&
+                ir_func_calls_module_attr(ds) && se_n < 64)
+                se_names[se_n++] = ds->u.func.name;
+        }
+        for (int round = 0; round < 4; round++) {
+            for (size_t di = 0; di < program->count; di++) {
+                AstNode *ds = program->items[di];
+                if (!ds || ds->kind != AST_FUNC || !ds->u.func.name) continue;
+                bool already = false;
+                for (int k = 0; k < se_n; k++)
+                    if (ds->u.func.name == se_names[k]) { already = true; break; }
+                if (already) continue;
+                if (ir_func_calls_side_effect(ds, se_names, se_n) && se_n < 64)
+                    se_names[se_n++] = ds->u.func.name;
+            }
+        }
         for (size_t di = 0; di < program->count; di++) {
             AstNode *ds = program->items[di];
             if (!ds || ds->kind != AST_FUNC || !ds->u.func.name) continue;
+            bool side_effectful = false;
+            for (int k = 0; k < se_n; k++)
+                if (ds->u.func.name == se_names[k]) { side_effectful = true; break; }
             SxlValue fv = {0};
             fv.kind = VAL_FUNC;
             SxlObject *do_ = obj_new(VAL_FUNC);
             do_->func_node = ds;
-            do_->ir_func = sxl_ir_build_func(ds);
+            do_->ir_func = side_effectful ? NULL : sxl_ir_build_func(ds);
             do_->closure = env_new(env->globals);
             do_->closure->locals = env->locals;
             scope_retain(do_->closure->locals);
@@ -4946,10 +4938,6 @@ int sxl_eval_program(AstBlock *program, const char *file, SxlEvalResult *err) {
         if (topfn && !sxl_ir_last_bail_why) {
             SxlLoc tloc = SXL_LOC_HERE(file, 1, 1);
             top_rv = sxl_vm_call(topfn, NULL, 0, globals, tloc, &top_ok_all);
-            /* v1.39.0: a typed-arithmetic overflow deopts the whole
-             * top-level run to the evaluator, whose bigint promotion is
-             * exact. Buffered VM output was discarded - the tree-walker
-             * re-emits it, so the output stays single and correct. */
             if (sxl_deopt_requested()) {
                 sxl_deopt_clear();
                 top_ran = false;
@@ -6296,9 +6284,8 @@ SxlValue sxl_rt_call_value(SxlScope *globals, SxlValue fn,
                 if (n_args == ir0->n_params) {
                     SxlValue vr = sxl_vm_call(ir0, args, n_args, globals, loc, ok);
                     if (!sxl_deopt_requested()) return vr;
-                    sxl_deopt_clear();   /* v1.39.0: deopt to the tree-walker */
+                    sxl_deopt_clear();
                     *ok = true;
-                    (void)vr;
                 } else {
                 set_error(loc, "function called with wrong argument count");
                 *ok = false;
@@ -6311,9 +6298,8 @@ SxlValue sxl_rt_call_value(SxlScope *globals, SxlValue fn,
             if (!has_defaults && n_args == (int)fnode2->u.func.param_count) {
                 SxlValue vr = sxl_vm_call(fn.u.obj->ir_func, args, n_args, globals, loc, ok);
                 if (!sxl_deopt_requested()) return vr;
-                sxl_deopt_clear();   /* v1.39.0: deopt to the tree-walker */
+                sxl_deopt_clear();
                 *ok = true;
-                (void)vr;
             }
             /* v1.14.0: fewer args than params with literal defaults - the
              * VM fills them (exact evaluator callenv semantics) */

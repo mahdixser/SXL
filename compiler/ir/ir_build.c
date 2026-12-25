@@ -3058,6 +3058,101 @@ IrFunc *sxl_ir_build_func(AstNode *func_node) {
 /* v1.14.0: build with hidden capture params (cells). caps_names order is
  * fixed by the caller (the capture scan of the nested def); each hidden
  * param is an OBJ slot holding the shared cell. */
+/* v1.40.0: does this subtree call obj.attr(...)? Import-module calls
+ * (fs.read, db.query, ...) and most method calls can observe the world;
+ * functions containing one are not lowered, so the interpreter's
+ * in-place bigint promotion never repeats a side effect. */
+static bool node_calls_module_attr(AstNode *n) {
+    if (!n) return false;
+    switch (n->kind) {
+        case AST_CALL:
+            if (n->u.call.callee && n->u.call.callee->kind == AST_ATTR) return true;
+            for (size_t i = 0; i < n->u.call.arg_count; i++)
+                if (node_calls_module_attr(n->u.call.args[i])) return true;
+            return node_calls_module_attr(n->u.call.callee);
+        case AST_BLOCK: {
+            AstBlock *bl = (AstBlock *)n;
+            for (size_t i = 0; i < bl->count; i++)
+                if (node_calls_module_attr(bl->items[i])) return true;
+            return false;
+        }
+        case AST_ASSIGN:
+        case AST_AUGASSIGN:
+            return node_calls_module_attr(n->u.assign.target) ||
+                   node_calls_module_attr(n->u.assign.value);
+        case AST_BINOP:
+            return node_calls_module_attr(n->u.binop.lhs) ||
+                   node_calls_module_attr(n->u.binop.rhs);
+        case AST_EXPR_STMT:
+        case AST_RETURN:
+            return node_calls_module_attr(n->u.ret.value);
+        case AST_IF: {
+            for (size_t ci = 0; ci < n->u.if_stmt.clause_count; ci++) {
+                AstNode *cl = n->u.if_stmt.clauses[ci];
+                if (node_calls_module_attr(cl->u.ternary.cond) ||
+                    node_calls_module_attr((AstNode *)cl->u.ternary.then_branch)) return true;
+            }
+            return node_calls_module_attr((AstNode *)n->u.if_stmt.else_branch);
+        }
+        case AST_WHILE:
+            return node_calls_module_attr(n->u.while_stmt.cond) ||
+                   node_calls_module_attr((AstNode *)n->u.while_stmt.body);
+        case AST_FOR:
+            return node_calls_module_attr(n->u.for_stmt.iterable) ||
+                   node_calls_module_attr((AstNode *)n->u.for_stmt.body);
+        case AST_INDEX:
+            return node_calls_module_attr(n->u.index.obj) ||
+                   node_calls_module_attr(n->u.index.index);
+        case AST_TERNARY:
+            return node_calls_module_attr(n->u.ternary.cond) ||
+                   node_calls_module_attr(n->u.ternary.then_branch) ||
+                   node_calls_module_attr(n->u.ternary.else_branch);
+        default:
+            return false;
+    }
+}
+
+int ir_func_calls_module_attr(AstNode *func_node) {
+    if (!func_node || func_node->kind != AST_FUNC) return 0;
+    return func_node->u.func.body ? node_calls_module_attr((AstNode *)func_node->u.func.body) : 0;
+}
+
+/* v1.40.0: calls one of names[] (the transitive side-effect closure)? */
+static bool ir_side_names(AstNode *n, char **names, int n_names) {
+    if (!n) return false;
+    switch (n->kind) {
+        case AST_CALL:
+            if (n->u.call.callee && n->u.call.callee->kind == AST_NAME) {
+                for (int k = 0; k < n_names; k++)
+                    if (strcmp(n->u.call.callee->u.name.name, names[k]) == 0) return true;
+            }
+            for (size_t i = 0; i < n->u.call.arg_count; i++)
+                if (ir_side_names(n->u.call.args[i], names, n_names)) return true;
+            return node_calls_module_attr(n->u.call.callee);
+        case AST_BLOCK: {
+            for (size_t i = 0; i < ((AstBlock *)n)->count; i++)
+                if (ir_side_names(((AstBlock *)n)->items[i], names, n_names)) return true;
+            return false;
+        }
+        case AST_ASSIGN:
+        case AST_AUGASSIGN:
+            return ir_side_names(n->u.assign.value, names, n_names);
+        case AST_BINOP:
+            return ir_side_names(n->u.binop.lhs, names, n_names) ||
+                   ir_side_names(n->u.binop.rhs, names, n_names);
+        default: break;
+    }
+    return false;
+}
+
+int ir_func_calls_side_effect(AstNode *func_node, char **names, int n_names) {
+    if (!func_node || func_node->kind != AST_FUNC) return 1;
+    if (ir_func_calls_module_attr(func_node)) return 1;
+    if (n_names > 0 && func_node->u.func.body)
+        return ir_side_names((AstNode *)func_node->u.func.body, names, n_names);
+    return 0;
+}
+
 IrFunc *sxl_ir_build_func_caps(AstNode *func_node, char **caps_names, s32 n_caps) {
     if (!func_node || func_node->kind != AST_FUNC) return NULL;
     if (!sxl_vm_enabled) return NULL;
@@ -3068,6 +3163,10 @@ IrFunc *sxl_ir_build_func_caps(AstNode *func_node, char **caps_names, s32 n_caps
     /* v1.39.0: **kwargs lives on the evaluator (dict collection of the
      * extra keyword arguments is not an IR construct) */
     if (func_node->u.func.kwargs_name) return NULL;
+    /* v1.40.0: functions with observable side effects (import-module
+     * calls like fs.read/fs.write) stay on the interpreter, whose
+     * in-place bigint promotion never re-executes a call */
+    if (ir_func_calls_module_attr(func_node)) return NULL;
     /* v1.14.0: literal default parameters are supported end to end
      * (sxl_vm_call fills missing trailing args at call time, the exact
      * evaluator semantics); non-literal defaults keep bailing honestly. */

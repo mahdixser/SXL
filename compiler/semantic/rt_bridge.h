@@ -23,6 +23,11 @@ SxlValue sxl_rt_make_dict(void);
 /* refcounting */
 SxlValue sxl_rt_retain(SxlValue v);
 void     sxl_rt_release(SxlValue v);
+int      ir_func_calls_module_attr(AstNode *func_node);
+int      ir_func_calls_side_effect(AstNode *func_node, char **names, int n_names);
+int      sxl_deopt_requested(void);   /* v1.39.0 */
+void     sxl_deopt_clear(void);
+void     sxl_deopt_request(void);
 
 /* lists */
 void sxl_rt_list_push(SxlValue list, SxlValue item);          /* retains */
@@ -75,12 +80,7 @@ SxlValue sxl_rt_slice(SxlValue obj, sxl_i64 start, sxl_i64 stop, sxl_i64 step,
                       bool has_start, bool has_stop, bool has_step,
                       SxlLoc loc, bool *ok);                          /* v1.14.0 */
 void     sxl_rt_error(SxlLoc loc, const char *fmt, ...);
-int      sxl_deopt_requested(void);   /* v1.39.0 */
-void     sxl_deopt_clear(void);
-void     sxl_deopt_request(void);
-void     sxl_outbuf_enter(void);
-void     sxl_outbuf_exit(void);
-void     sxl_outbuf_write(const char *s, size_t n);
+
 void     sxl_rt_error_t(SxlLoc loc, const char *etype, const char *fmt, ...);  /* v1.37.0 */
 
 /* ---- v1.32.0: debugger hooks (implemented in eval.c) ---- */

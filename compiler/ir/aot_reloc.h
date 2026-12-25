@@ -34,7 +34,8 @@ enum SxlAotHelper {
     SXH_BOX_NONE,       /* sxl_jit_box_none                           */
     SXH_RET_OBJ,        /* sxl_jit_ret_obj                            */
     SXH_REL_ZERO,       /* sxl_rt_release_assume_zero                 */
-    SXH_OVF,            /* v1.39.0: overflow marker - sets the deopt flag */
+    SXH_OVF,            /* v1.39.0: unused since 1.40 (append-only table) */
+    SXH_IOP_EXACT,      /* v1.40.0: in-place bigint promotion helper */
     SXH_MAX
 };
 
@@ -98,5 +99,6 @@ int  sxl_aot_try_run_appended(void);
 int  sxl_aot_run_payload(const unsigned char *code, size_t code_len,
                          const unsigned char *image, size_t image_len,
                          const unsigned char *src, uint32_t src_len);
+long long sxl_jit_iop_promote(void *f, int dst, int b, int c, int opkind, int next_pc);
 
 #endif /* SXL_AOT_RELOC_H */

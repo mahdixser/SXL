@@ -79,13 +79,13 @@ static bool arg_str(SxlValue *args, int i, int n, const char **out, size_t *outl
 static SxlValue bi_print(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
     (void)env; (void)kw; (void)nkw; (void)ok;
     for (int i = 0; i < n; i++) {
-        if (i) sxl_outbuf_write(" ", 1);
+        if (i) putchar(' ');
         char *buf = NULL; size_t blen = 0, bcap = 0;
         sxl_value_str(args[i], &buf, &blen, &bcap, false);
-        sxl_outbuf_write(buf, blen);
+        fwrite(buf, 1, blen, stdout);
         free(buf);
     }
-    sxl_outbuf_write("\n", 1);
+    putchar('\n');
     return make_none();
 }
 

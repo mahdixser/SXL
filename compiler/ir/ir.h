@@ -63,6 +63,16 @@ typedef struct {
      * register files ARE the frame's ri/rf/ro, so the entered code picks
      * the current state up through the join's reload discipline. */
     s64       osr_target;
+    /* v1.40.0: in-place bigint promotion. ri_promoted[r].kind == VAL_BIG
+     * means register r holds an exact bigint (lazily allocated, NULL
+     * until the first promotion). resume_pc >= 0 asks the native
+     * dispatcher to continue THIS activation on the interpreter from
+     * that pc - execution never repeats a side effect. */
+    SxlValue *ri_promoted;
+    s32       resume_pc;   /* v1.40.0: unused by native (kept for ABI) */
+    s32       n_i64;       /* v1.40.0: for the lazy ri_promoted allocation */
+    s32       n_promoted;  /* v1.40.0: sticky - native ops route to the
+                              * exact helper once any register is promoted */
 } SxlVmFrame;
 
 /* ---- register kinds ---- */
