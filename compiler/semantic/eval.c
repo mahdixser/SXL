@@ -104,6 +104,8 @@ static Flow eval_block(AstBlock *b, SxlEnv *env, bool *ok);
 /* ---------- error handling ---------- */
 typedef struct {
     char  *msg;
+    char  *etype;   /* v1.37.0: exception type name ("ValueError", ...);
+                       NULL means the generic "Exception" */
     SxlLoc loc;
     bool   set;
 } EvalError;
@@ -278,6 +280,27 @@ static void set_error(SxlLoc loc, const char *fmt, ...) {
     va_list ap; va_start(ap, fmt);
     vasprintf(&g_err.msg, fmt, ap);
     va_end(ap);
+}
+
+/* v1.37.0: typed runtime errors - `except E as e` matches by type name */
+static void set_error_t(SxlLoc loc, const char *etype, const char *fmt, ...) {
+    if (g_err.set) return;
+    g_err.set = true;
+    g_err.loc = loc;
+    g_err.etype = strdup(etype);
+    va_list ap; va_start(ap, fmt);
+    vasprintf(&g_err.msg, fmt, ap);
+    va_end(ap);
+}
+
+static const char *sxl_err_type(void) {
+    return g_err.etype ? g_err.etype : "Exception";
+}
+
+static void sxl_err_clear(void) {
+    free(g_err.msg); g_err.msg = NULL;
+    free(g_err.etype); g_err.etype = NULL;
+    g_err.set = false;
 }
 
 /* ---------- scope & environment ---------- */
@@ -1531,7 +1554,7 @@ static SxlValue big_divmod_val(SxlValue a, SxlValue b, bool want_mod, SxlLoc loc
     big_parts(a, &am, &an, &aneg);
     big_parts(b, &bm, &bn, &bneg);
     if (bn == 1 && bm[0] == '0') {
-        set_error(loc, "Division by zero");
+        set_error_t(loc, "ZeroDivisionError", "Division by zero");
         *ok = false;
         return make_none();
     }
@@ -1754,8 +1777,8 @@ static SxlValue arith(BinOpKind op, SxlValue a, SxlValue b, SxlLoc loc, bool *ok
             case BIN_SUB: return make_int(x - y);
             case BIN_MUL: return make_int(x * y);
             case BIN_FLOORDIV:
-                if (y == 0) { set_error(loc, "Integer division by zero"); *ok = false; return make_none(); }
-                if (y == -1 && x == INT64_MIN) { set_error(loc, "Integer division overflow (i64 min / -1)"); *ok = false; return make_none(); }
+                if (y == 0) { set_error_t(loc, "ZeroDivisionError", "Integer division by zero"); *ok = false; return make_none(); }
+                if (y == -1 && x == INT64_MIN) { set_error_t(loc, "ZeroDivisionError", "Integer division overflow (i64 min / -1)"); *ok = false; return make_none(); }
                 return make_int(x / y);
             case BIN_MOD: {
                 if (y == 0) { set_error(loc, "Modulo by zero"); *ok = false; return make_none(); }
@@ -1786,7 +1809,7 @@ static SxlValue arith(BinOpKind op, SxlValue a, SxlValue b, SxlLoc loc, bool *ok
             case BIN_SHL: return make_int(x << y);
             case BIN_SHR: return make_int(x >> y);
             case BIN_DIV: {
-                if (y == 0) { set_error(loc, "Division by zero"); *ok = false; return make_none(); }
+                if (y == 0) { set_error_t(loc, "ZeroDivisionError", "Division by zero"); *ok = false; return make_none(); }
                 return make_float((sxl_f64)x / (sxl_f64)y);
             }
         }
@@ -1806,10 +1829,10 @@ static SxlValue arith(BinOpKind op, SxlValue a, SxlValue b, SxlLoc loc, bool *ok
             case BIN_SUB: return make_float(x - y);
             case BIN_MUL: return make_float(x * y);
             case BIN_DIV:
-                if (y == 0) { set_error(loc, "Division by zero"); *ok = false; return make_none(); }
+                if (y == 0) { set_error_t(loc, "ZeroDivisionError", "Division by zero"); *ok = false; return make_none(); }
                 return make_float(x / y);
             case BIN_FLOORDIV:
-                if (y == 0) { set_error(loc, "Division by zero"); *ok = false; return make_none(); }
+                if (y == 0) { set_error_t(loc, "ZeroDivisionError", "Division by zero"); *ok = false; return make_none(); }
                 return make_float(floor(x / y));
             case BIN_MOD: {
                 if (y == 0) { set_error(loc, "Modulo by zero"); *ok = false; return make_none(); }
@@ -1990,7 +2013,7 @@ static void assign_target(AstNode *target, SxlValue v, SxlEnv *env, SxlLoc loc, 
             sxl_i64 idx = key.u.i;
             if (idx < 0) idx += (sxl_i64)obj.u.obj->list_count;
             if (idx < 0 || (size_t)idx >= obj.u.obj->list_count) {
-                set_error(loc, "List index out of range");
+                set_error_t(loc, "IndexError", "List index out of range");
                 *ok = false; value_release(obj); value_release(key); return;
             }
             value_release(obj.u.obj->list[idx]);
@@ -2031,7 +2054,7 @@ static SxlValue eval_node(AstNode *n, SxlEnv *env, bool *ok) {
         case AST_NAME: {
             SxlValue v;
             if (!env_get(env, n->u.name.name, &v)) {
-                set_error(n->loc, "Undefined variable: %s", n->u.name.name);
+                set_error_t(n->loc, "NameError", "Undefined variable: %s", n->u.name.name);
                 *ok = false;
                 return make_none();
             }
@@ -2555,9 +2578,31 @@ static SxlValue eval_node(AstNode *n, SxlEnv *env, bool *ok) {
 
 /* ---------- function call ---------- */
 
+/* v1.37.0: recursion depth guard - a deep SXL call chain recurses in C;
+ * unbounded depth segfaults the stack. 8000 frames with a proper
+ * RecursionError instead (Python uses 1000). */
+#define SXL_MAX_CALL_DEPTH 1500
+static SxlValue eval_call_impl(AstNode *callee, AstNode **args, int n_args,
+                               AstNode **kwargs, int n_kwargs,
+                               SxlEnv *env, SxlLoc loc, bool *ok);
 static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
                           AstNode **kwargs, int n_kwargs,
                           SxlEnv *env, SxlLoc loc, bool *ok) {
+    static __thread int s_call_depth = 0;
+    if (s_call_depth >= SXL_MAX_CALL_DEPTH) {
+        set_error_t(loc, "RecursionError", "maximum recursion depth exceeded (%d)", SXL_MAX_CALL_DEPTH);
+        *ok = false;
+        return make_none();
+    }
+    s_call_depth++;
+    SxlValue r = eval_call_impl(callee, args, n_args, kwargs, n_kwargs, env, loc, ok);
+    s_call_depth--;
+    return r;
+}
+
+static SxlValue eval_call_impl(AstNode *callee, AstNode **args, int n_args,
+                               AstNode **kwargs, int n_kwargs,
+                               SxlEnv *env, SxlLoc loc, bool *ok) {
     *ok = true;
     SxlValue fn;
     SxlValue bound_self = make_none();
@@ -2655,7 +2700,7 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
                 *ok = false; value_release(obj); return make_none();
             }
         } else if (obj.kind == VAL_STRING || obj.kind == VAL_LIST || obj.kind == VAL_TUPLE ||
-                   (obj.kind == VAL_CORO && obj.u.obj->conc && obj.u.obj->conc_kind == SXL_CONC_GEN) ||
+                   obj.kind == VAL_THREAD || obj.kind == VAL_LOCK || obj.kind == VAL_CORO ||
                    obj.kind == VAL_DICT || obj.kind == VAL_SET || obj.kind == VAL_INT ||
                    obj.kind == VAL_FLOAT || obj.kind == VAL_BOOL || obj.kind == VAL_NONE) {
             /* builtin method dispatch on core types */
@@ -2678,7 +2723,7 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
                 SxlValue gitem = make_none();
                 bool gok = true;
                 if (!gen_resume(g, &gitem, loc, &gok)) {
-                    set_error(loc, "send(): generator is exhausted");
+                    set_error_t(loc, "StopIteration", "send(): generator is exhausted");
                     *ok = false; value_release(obj); return make_none();
                 }
                 value_release(obj);
@@ -3456,7 +3501,7 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
             fn = value_retain(fn);  /* borrowed from scope */
             value_release(obj);
         } else {
-            set_error(loc, "Cannot call method on this value");
+            set_error_t(loc, "TypeError", "Cannot call method on this value");
             *ok = false; value_release(obj); return make_none();
         }
     } else {
@@ -4362,7 +4407,7 @@ static Flow eval_block(AstBlock *b, SxlEnv *env, bool *ok) {
                             SxlLoc l2;
                             (void)sxl_error_take(&l2, &msg2);
                             free(msg2);
-                            g_err.set = false; g_err.msg = NULL;
+                            sxl_err_clear();
                             set_error(s->loc, "No module named '%s' "
                                 "(looked in the builtin table and sxl_modules/)", modname);
                             *ok = false;
@@ -4443,8 +4488,18 @@ static Flow eval_block(AstBlock *b, SxlEnv *env, bool *ok) {
                     bool handled = false;
                     for (size_t i = 0; i < s->u.try_stmt.handler_count; i++) {
                         AstNode *h = s->u.try_stmt.handlers[i];
-                        /* For v1: catch all if no exc name, or match by name string */
-                        handled = true;
+                        /* v1.37.0: match by exception TYPE. Bare except and
+                         * `except Exception` catch everything; a named
+                         * handler matches its class name (with a legacy
+                         * message-prefix fallback for old scripts). */
+                        const char *en = h->u.kwarg.key;
+                        const char *et = sxl_err_type();
+                        bool m = !en || !en[0] || strcmp(en, "Exception") == 0 ||
+                                 strcmp(en, et) == 0 ||
+                                 (g_err.msg && strncmp(g_err.msg, en, strlen(en)) == 0 &&
+                                  g_err.msg[strlen(en)] == ':');
+                        handled = m;
+                        if (!m) continue;
                         if (s->u.try_stmt.finally_branch) {
                             Flow ff = eval_block(s->u.try_stmt.finally_branch, env, &bkok);
                             (void)ff;
@@ -4456,7 +4511,7 @@ static Flow eval_block(AstBlock *b, SxlEnv *env, bool *ok) {
                             scope_set(env->locals, h->u.kwarg.as_name, ev);
                         }
                         /* clear error and run handler body */
-                        free(g_err.msg); g_err.msg = NULL; g_err.set = false;
+                        sxl_err_clear();
                         Flow hf = eval_block((AstBlock *)h->u.kwarg.value, env, &bkok);
                         if (!bkok) { *ok = false; return flow; }
                         if (hf.kind != FLOW_NORMAL) return hf;
@@ -4495,11 +4550,20 @@ static Flow eval_block(AstBlock *b, SxlEnv *env, bool *ok) {
                 break;
             }
             case AST_RAISE: {
+                /* v1.37.0: the raised value becomes the error message
+                 * (raise ValueError("boom") -> typed via the ctor; the
+                 * ctor's typed error wins if it already fired) */
                 if (s->u.raise.exc) {
                     SxlValue v = eval_node(s->u.raise.exc, env, ok);
+                    if (!*ok) return flow;
+                    char *rbuf = NULL; size_t rl = 0, rc = 0;
+                    sxl_value_str(v, &rbuf, &rl, &rc, false);
+                    set_error_t(s->loc, "Exception", "%.*s", (int)rl, rbuf);
+                    free(rbuf);
                     value_release(v);
+                } else {
+                    set_error_t(s->loc, "Exception", "User-raised exception");
                 }
-                set_error(s->loc, "User-raised exception");
                 *ok = false;
                 return flow;
             }
@@ -4825,6 +4889,17 @@ void sxl_rt_set_index(SxlValue obj, SxlValue idx, SxlValue v, SxlLoc loc, bool *
     }
     sxl_rt_error(loc, "Cannot assign into this value");
     *ok = false;
+}
+
+/* v1.37.0: typed variant for the VM/JIT runtimes (RecursionError etc.) */
+void sxl_rt_error_t(SxlLoc loc, const char *etype, const char *fmt, ...) {
+    if (g_err.set) return;
+    g_err.set = true;
+    g_err.loc = loc;
+    g_err.etype = strdup(etype);
+    va_list ap; va_start(ap, fmt);
+    vasprintf(&g_err.msg, fmt, ap);
+    va_end(ap);
 }
 
 void sxl_rt_error(SxlLoc loc, const char *fmt, ...) {
@@ -5240,7 +5315,7 @@ SxlValue sxl_rt_core_method(SxlValue obj, const char *m, SxlValue *args, int n_a
             SxlValue item = make_none();
             bool gok = true;
             if (!gen_resume(g, &item, loc, ok)) {
-                if (*ok) set_error(loc, "send(): generator is exhausted");
+                if (*ok) set_error_t(loc, "StopIteration", "send(): generator is exhausted");
                 *ok = false;
                 return make_none();
             }

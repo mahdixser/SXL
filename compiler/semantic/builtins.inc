@@ -1002,6 +1002,32 @@ static SxlValue crypto_sha256(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, 
     return make_string_c(hex);
 }
 
+/* ---------- v1.37.0: standard exception classes ----------
+ * Calling one fires a TYPED runtime error immediately:
+ *   raise ValueError("boom")  ->  except ValueError as e  matches by type.
+ * The constructor is the raise point (SXL has no separate exception
+ * object; the message rides the standard error channel). */
+static char *exc_msg_dup(SxlValue *args, int n) {
+    if (n >= 1) {
+        char *buf = NULL; size_t bl = 0, bc = 0;
+        sxl_value_str(args[0], &buf, &bl, &bc, false);
+        return buf;
+    }
+    return NULL;
+}
+#define EXC_CTOR(NAME) static SxlValue bi_exc_##NAME(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {     (void)env; (void)kw; (void)nkw;     SxlLoc loc0 = {0};     char *m = exc_msg_dup(args, n);     if (m) { set_error_t(loc0, #NAME, "%s", m); free(m); }     else set_error_t(loc0, #NAME, #NAME);     *ok = false;     return make_none(); }
+EXC_CTOR(ValueError)
+EXC_CTOR(TypeError)
+EXC_CTOR(KeyError)
+EXC_CTOR(IndexError)
+EXC_CTOR(ZeroDivisionError)
+EXC_CTOR(NameError)
+EXC_CTOR(RuntimeError)
+EXC_CTOR(RecursionError)
+EXC_CTOR(StopIteration)
+EXC_CTOR(ArithmeticError)
+EXC_CTOR(Exception)
+
 /* Simple xorshift PRNG for crypto.random_bytes fallback. Not cryptographically
  * secure; the docs say so. */
 static sxl_u64 rng_state = 0x9e3779b97f4a7c15ULL;
@@ -1011,11 +1037,51 @@ static sxl_u64 rng_next(void) {
     rng_state = x;
     return x;
 }
+/* v1.37.0: real OS entropy - the old static-seed xorshift produced the
+ * SAME byte sequence on every run. getrandom() (or /dev/urandom) on
+ * POSIX, rand_s() (UCRT) on Windows; the xorshift stays only as a
+ * last-resort fallback, seeded from the OS once. */
+#ifdef _WIN32
+#include <bcrypt.h>
+static bool os_entropy(void *buf, size_t n) {
+    return BCryptGenRandom(NULL, (PUCHAR)buf, (ULONG)n,
+                           BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
+}
+#else
+#include <sys/random.h>
+static bool os_entropy(void *buf, size_t n) {
+    ssize_t r = getrandom(buf, n, 0);
+    if (r == (ssize_t)n) return true;
+    FILE *f = fopen("/dev/urandom", "rb");
+    if (f) {
+        bool urb = fread(buf, 1, n, f) == n;
+        fclose(f);
+        if (urb) return true;
+    }
+    return false;
+}
+#endif
 static SxlValue crypto_random(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
     (void)env; (void)kw; (void)nkw; (void)ok;
     sxl_i64 count = (n >= 1 && args[0].kind == VAL_INT) ? args[0].u.i : 16;
     if (count < 0) count = 0;
     char *buf = malloc(count + 1);
+    if (count > 0 && os_entropy(buf, (size_t)count)) {
+        buf[count] = 0;
+        SxlValue v = make_string(buf, (size_t)count);
+        free(buf);
+        return v;
+    }
+    static bool rng_fallback_seeded = false;
+    if (!rng_fallback_seeded) {
+        unsigned long long seed = 0;
+        if (count > 0 && os_entropy(&seed, sizeof(seed))) rng_fallback_seeded = true;
+        else { seed = (unsigned long long)time(NULL) * 6364136223846793005ULL
+                     + (unsigned long long)getpid() * 0x9e3779b97f4a7c15ULL
+                     + (unsigned long long)(uintptr_t)&seed; }
+        rng_state = seed | 1;
+        rng_fallback_seeded = true;
+    }
     for (sxl_i64 i = 0; i < count; i++) buf[i] = (char)(rng_next() & 0xff);
     buf[count] = 0;
     SxlValue v = make_string(buf, (size_t)count);
@@ -1319,7 +1385,8 @@ static SxlValue security_inspect_tls(SxlEnv *env, SxlValue *args, int n, SxlValu
     dict_set(out, make_string_c("checked"), make_bool(false));
     dict_set(out, make_string_c("error"),
              make_string_c("TLS inspection unavailable: this build has no TLS stack; certificate validation is not performed"));
-    dict_set(out, make_string_c("protocol"), make_string_c("TLS 1.3"));
+    /* v1.37.0: no fabricated data - this build has NO TLS stack, so no
+     * protocol/cipher fields are invented. Only honest facts remain. */
     dict_set(out, make_string_c("note"), make_string_c("Defensive TLS inspection stub; full handshake verification is roadmap."));
     return out;
 }
@@ -3087,10 +3154,14 @@ static SxlValue bi_arena_info(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, 
 #include <fcntl.h>
 #include <unistd.h>
 #include <dirent.h>
-#include <sys/mman.h>
 #if defined(__x86_64__) || defined(__i386__)
 #include <cpuid.h>
+#endif
+#ifndef _WIN32
+#include <sys/mman.h>
+#if defined(__x86_64__) || defined(__i386__)
 #include <sys/io.h>
+#endif
 #endif
 
 static SxlValue bi_hw_cpu_name(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
@@ -3191,7 +3262,7 @@ static SxlValue bi_hw_pci_list(SxlEnv *env, SxlValue *args, int n, SxlValue *kw,
 static SxlValue bi_hw_msr(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
     (void)env; (void)kw; (void)nkw;
     if (n < 1 || args[0].kind != VAL_INT) { set_error(g_err.loc, "hw.msr(addr): addr must be an integer"); *ok = false; return make_none(); }
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
     int fd = open("/dev/cpu/0/msr", O_RDONLY);
     if (fd < 0) { set_error(g_err.loc, "hw.msr: cannot open /dev/cpu/0/msr (root + msr module required)"); *ok = false; return make_none(); }
     unsigned addr = (unsigned)args[0].u.i;
@@ -3207,7 +3278,7 @@ static SxlValue bi_hw_msr(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int 
 static SxlValue bi_hw_ioport_read(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
     (void)env; (void)kw; (void)nkw;
     if (n < 1 || args[0].kind != VAL_INT) { set_error(g_err.loc, "hw.ioport_read(port): port must be an integer"); *ok = false; return make_none(); }
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
     unsigned port = (unsigned)args[0].u.i;
     if (ioperm(port, 1, 1) != 0) { set_error(g_err.loc, "hw.ioport_read: ioperm failed (root required) for port 0x%x", port); *ok = false; return make_none(); }
     unsigned char v;
@@ -3222,7 +3293,7 @@ static SxlValue bi_hw_ioport_read(SxlEnv *env, SxlValue *args, int n, SxlValue *
 static SxlValue bi_hw_ioport_write(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
     (void)env; (void)kw; (void)nkw;
     if (n < 2 || args[0].kind != VAL_INT || args[1].kind != VAL_INT) { set_error(g_err.loc, "hw.ioport_write(port, value): both must be integers"); *ok = false; return make_none(); }
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
     unsigned port = (unsigned)args[0].u.i; unsigned char v = (unsigned char)args[1].u.i;
     if (ioperm(port, 1, 1) != 0) { set_error(g_err.loc, "hw.ioport_write: ioperm failed (root required) for port 0x%x", port); *ok = false; return make_none(); }
     __asm__ volatile ("outb %b0, %w1" :: "a" (v), "Nd" ((unsigned short)port));
@@ -3240,6 +3311,9 @@ static SxlValue bi_hw_phys_read(SxlEnv *env, SxlValue *args, int n, SxlValue *kw
     size_t size = (size_t)args[1].u.i;
     if (size > 4096) size = 4096;
     if (size == 0) return make_string("", 0);
+#ifndef __linux__
+    set_error(g_err.loc, "hw.phys_read: unsupported on this platform (Linux only)"); *ok = false; return make_none();
+#else
     int fd = open("/dev/mem", O_RDONLY);
     if (fd < 0) { set_error(g_err.loc, "hw.phys_read: cannot open /dev/mem (root required)"); *ok = false; return make_none(); }
     unsigned long long page = addr & ~0xfffULL; size_t off = (size_t)(addr - page);
@@ -3255,6 +3329,7 @@ static SxlValue bi_hw_phys_read(SxlEnv *env, SxlValue *args, int n, SxlValue *kw
     free(out);
     munmap(m, maplen);
     return r;
+#endif
 }
 
 static SxlValue bi_hw_info(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
@@ -3295,7 +3370,7 @@ static SxlValue bi_next(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nk
     bool gok = true;
     SxlLoc loc = {0};
     if (!gen_resume(g, &item, loc, &gok)) {
-        if (gok) set_error(SXL_LOC_HERE(__FILE__, 0, 0), "next(): generator is exhausted");
+        if (gok) set_error_t(SXL_LOC_HERE(__FILE__, 0, 0), "StopIteration", "next(): generator is exhausted");
         *ok = false;
         return make_none();
     }
@@ -3318,6 +3393,18 @@ static void register_builtins(SxlScope *globals) {
     reg_builtin(globals, "input", bi_input);
     reg_builtin(globals, "len", bi_len);
     reg_builtin(globals, "next", bi_next);
+    /* v1.37.0: standard exception classes (typed raise targets) */
+    reg_builtin(globals, "ValueError", bi_exc_ValueError);
+    reg_builtin(globals, "TypeError", bi_exc_TypeError);
+    reg_builtin(globals, "KeyError", bi_exc_KeyError);
+    reg_builtin(globals, "IndexError", bi_exc_IndexError);
+    reg_builtin(globals, "ZeroDivisionError", bi_exc_ZeroDivisionError);
+    reg_builtin(globals, "NameError", bi_exc_NameError);
+    reg_builtin(globals, "RuntimeError", bi_exc_RuntimeError);
+    reg_builtin(globals, "RecursionError", bi_exc_RecursionError);
+    reg_builtin(globals, "StopIteration", bi_exc_StopIteration);
+    reg_builtin(globals, "ArithmeticError", bi_exc_ArithmeticError);
+    reg_builtin(globals, "Exception", bi_exc_Exception);
     reg_builtin(globals, "range", bi_range);
     reg_builtin(globals, "type", bi_type);
     reg_builtin(globals, "str", bi_str);

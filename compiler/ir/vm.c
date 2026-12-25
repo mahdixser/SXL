@@ -471,7 +471,7 @@ static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
             g_stat_dyn_calls++;
             SxlValue callee_v;
             if (!sxl_rt_global_get(globals, nm, &callee_v)) {
-                sxl_rt_error(loc, "Undefined variable: %s, line %d", nm, in->line);
+                sxl_rt_error_t(loc, "NameError", "Undefined variable: %s, line %d", nm, in->line);
                 *ok = false; return -1;
             }
             callee_v = sxl_rt_retain(callee_v);   /* scope_get is borrowed; the
@@ -815,8 +815,30 @@ static s32 param_slot_of(IrFunc *fn, s32 p, IrRegKind k) {
     return c;
 }
 
+/* v1.37.0: recursion depth guard wrapper - each VM user call recurses in
+ * C (sxl_vm_call -> vm_exec -> OP_CALL_USER -> sxl_vm_call), so unbounded
+ * SXL recursion exhausts the machine stack. Same limit as the tree
+ * walker: a proper RecursionError instead of a segfault. */
+static SxlValue sxl_vm_call_impl(IrFunc *fn, SxlValue *args, int n_args,
+                                 SxlScope *globals, SxlLoc loc, bool *ok);
 SxlValue sxl_vm_call(IrFunc *fn, SxlValue *args, int n_args,
                      SxlScope *globals, SxlLoc loc, bool *ok) {
+    static __thread int s_vm_depth = 0;
+    if (s_vm_depth >= 1500) {
+        sxl_rt_error_t(loc, "RecursionError", "maximum recursion depth exceeded (%d)", 1500);
+        *ok = false;
+        SxlValue none;
+        none.kind = VAL_NONE;
+        return none;
+    }
+    s_vm_depth++;
+    SxlValue r = sxl_vm_call_impl(fn, args, n_args, globals, loc, ok);
+    s_vm_depth--;
+    return r;
+}
+
+static SxlValue sxl_vm_call_impl(IrFunc *fn, SxlValue *args, int n_args,
+                                 SxlScope *globals, SxlLoc loc, bool *ok) {
     /* Phase 4 (v1.10.0): with --arena, every VM call gets a scratch-arena
      * scope; list/dict backing arrays built during the call are reclaimed
      * in one shot at leave (escaping objects are evacuated to the heap). */

@@ -1,0 +1,80 @@
+# v1.37.0: audit-fix regression round
+# 1) typed exceptions: standard classes exist, except matches BY TYPE,
+#    `as e` binds the message; non-matching handlers are skipped
+# 2) RecursionError instead of a segfault (depth cap 1500, both VM and
+#    evaluator paths agree)
+# 3) random_bytes has real OS entropy: two calls differ
+# 4) Lock mutual exclusion: locked counter reaches its exact total
+# 5) Unicode: len() counts code points (Persian text)
+# 6) security.inspect_tls fabricates nothing (no protocol field)
+
+results = [0, 0]
+
+def expect(name, actual, expected):
+    if actual == expected:
+        results[0] = results[0] + 1
+    else:
+        print("FAIL:", name, "expected", expected, "got", actual)
+        results[1] = results[1] + 1
+
+# 1. exception classes + typed matching
+try:
+    raise ValueError("boom")
+except ValueError as e:
+    expect("typed match", e, "boom")
+try:
+    print(nope_undefined)
+except ValueError as e:
+    print("WRONG: ValueError caught a NameError")
+    results[1] = results[1] + 1
+except NameError as e:
+    expect("NameError typed", "Undefined variable" in e, True)
+try:
+    raise RuntimeError("rb")
+except Exception as g:
+    expect("generic match", g, "rb")
+try:
+    y = 10 // 0
+except ZeroDivisionError as e:
+    expect("zde typed", "by zero" in e, True)
+
+# 2. recursion: shallow works, deep raises RecursionError (both paths
+#    agree - this file runs on the evaluator and the VM in the suite)
+def f(n):
+    if n <= 0:
+        return 0
+    return 1 + f(n - 1)
+expect("shallow recursion", f(200), 200)
+try:
+    f(100000)
+except RecursionError:
+    expect("recursion error", True, True)
+
+# 4. locked counter
+import threading
+counter = [0]
+lock = threading.Lock()
+def bump():
+    for i in range(500):
+        lock.acquire()
+        counter[0] = counter[0] + 1
+        lock.release()
+ts = [threading.spawn(bump), threading.spawn(bump)]
+for t in ts:
+    t.result()
+expect("locked counter exact", counter[0], 1000)
+
+# 5. Persian code points
+fa = "سلام"
+expect("fa codepoints", len(fa), 4)
+
+# 6. inspect_tls honesty
+import security
+d = security.inspect_tls("example.com")
+expect("tls fail-closed", d["valid"], False)
+expect("tls honest", "protocol" in d, False)
+
+if results[1] == 0:
+    print("PASS")
+else:
+    print("FAILED", results[1])

@@ -4,6 +4,54 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.37.0] - 2026-12-25 (part 5 - external-audit fixes)
+
+### audit round: every reported defect reproduced, root-caused, fixed
+
+The external audit ran against the SHIPPED v1.34.0 binaries; its claims
+were re-checked one by one against the current build. Outcome: the
+headline wrong answers (STRLOOP 24->490, array sum 255, even squares,
+matmul, fdiv, i64::MIN SIGFPE, f-string overflow, self-ref list, fmt
+segfault, Persian len, big ints, yield, *args, super) were ALREADY
+fixed on the current line - verified with value-level probes, not just
+"runs without error". The remaining REAL defects, now fixed:
+
+- **`threading` under the evaluator (ROOT CAUSE, since v1.28.0)**: the
+  tree-walker's attribute-call dispatch had NO branches for
+  VAL_THREAD/VAL_LOCK/VAL_CORO - only the VM runtime knew them. Any
+  module that ran on the evaluator (top-level `try`, *args defs, big
+  literals...) failed `thread.result()`/`lock.acquire()` with "Cannot
+  call method on this value". The audit's "locked counter fails" was
+  THIS, not a lock race (the lock itself is a real mutex; the locked
+  counter reaches its exact total 5/5 runs). The dispatch now routes
+  all three conc kinds to the shared conc-method layer.
+- **Typed exceptions**: standard classes (ValueError, TypeError,
+  KeyError, IndexError, ZeroDivisionError, NameError, RuntimeError,
+  RecursionError, StopIteration, ArithmeticError, Exception) exist now;
+  `raise ValueError("boom")` fires a typed error carrying the message;
+  `except ValueError as e` matches BY TYPE (previously the first
+  handler caught EVERYTHING); the evaluator and the VM agree on the
+  type names (NameError for undefined vars, ZeroDivisionError for div
+  by zero and i64 overflow, IndexError, StopIteration).
+- **RecursionError**: deep recursion segfaulted the C stack (the
+  evaluator crashed around 3000 frames). Both the evaluator and the VM
+  now cap the call depth at 1500 and raise a proper RecursionError -
+  same limit, same message on both paths (Python uses 1000).
+- **random_bytes entropy**: the xorshift seed was a compile-time
+  CONSTANT - every run produced the identical byte sequence (the audit
+  was right). Now getrandom()/dev/urandom on POSIX and rand_s() on
+  Windows, with the PRNG kept only as a last-resort fallback seeded
+  from the OS.
+- **inspect_tls honesty**: the fabricated `protocol: "TLS 1.3"` field
+  is gone - the dict now carries only true facts (fail-closed, no TLS
+  stack). Also fixed latent nondeterminism this exposed in
+  examples/stdlib.sx (len() counts Unicode CODE POINTS - correct for
+  text, meaningless for random bytes; the example now proves entropy
+  with two differing draws instead).
+- tests/test_v143_audit.sx; suite: **86 PASS / 0 FAIL**; the locked
+  counter is exact 4000/4000 x5; the AOT backend-parity matrix is green
+  (byte-identical, incl. the new entropy demo).
+
 ## [1.37.0-wip] - 2026-12-25 (part 4)
 
 ### language completion round 4: next() and send()

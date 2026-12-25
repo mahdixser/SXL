@@ -5,7 +5,7 @@
 # only third-party API used at runtime is the platform socket API for the
 # `network` module, which is part of libc on Linux and ws2_32 on Windows.
 
-VERSION := 1.36.0-wip
+VERSION := 1.37.0
 
 CC      ?= gcc
 # v1.34.0 lightweight build (Rust-like footprint): section-level GC lets the
@@ -83,7 +83,7 @@ $(BIN): $(SRC) $(HDRS)
 # compiler/core/win_compat.h routes mmap/mprotect/munmap/sysconf to
 # VirtualAlloc/VirtualProtect; the network module already targets ws2_32.
 CC_WIN    ?= x86_64-w64-mingw32-gcc
-LDLIBS_WIN ?= -lm -lws2_32
+LDLIBS_WIN ?= -lm -lws2_32 -lbcrypt
 sxl.exe: $(SRC)
 	$(CC_WIN) $(CFLAGS) -o $@ $(SRC) $(LDFLAGS) $(LDLIBS_WIN)
 
@@ -146,6 +146,7 @@ test: $(BIN) $(BINRT)
 	./$(BIN) test tests/test_v140_gen.sx
 	./$(BIN) test tests/test_v141_biglit.sx
 	./$(BIN) test tests/test_v142_next_send.sx
+	./$(BIN) test tests/test_v143_audit.sx
 	@for f in tests/*.sx examples/*.sx benchmarks/speedtest/src/sxl/*.sx; do ./$(BIN) fmt "$$f" >/dev/null 2>&1 || { echo "[FAIL] fmt $$f"; exit 1; }; done; echo "[PASS] fmt sweep (all sources format)"
 	./$(BIN) run tests/test_v134_bugs.sx > /tmp/sxl_v134_eval.out
 	./$(BIN) run tests/test_v134_bugs.sx --no-vm > /tmp/sxl_v134_novm.out

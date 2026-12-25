@@ -35,7 +35,9 @@ print("stringified:", text)
 
 # Cryptography.
 print("sha256('Hello World') =", crypto.sha256("Hello World"))
-print("random bytes len:", len(crypto.random_bytes(16)))
+# v1.37.0: len() counts Unicode CODE POINTS (correct for text) - raw
+# random bytes are not UTF-8, so don't len() them; prove entropy instead
+print("random bytes differ:", crypto.random_bytes(16) != crypto.random_bytes(16))
 
 # OS.
 print("platform:", os.platform())
