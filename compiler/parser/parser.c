@@ -227,6 +227,28 @@ static AstNode *parse_for(Parser *p) {
 static void parse_params(Parser *p, AstNode *fn) {
     expect(p, T_LPAREN, "'('");
     while (!check(p, T_RPAREN) && !p->had_error) {
+        /* v1.37.0-wip: *rest - collects the extra positional arguments as
+         * a list. Must be the last parameter; annotations/defaults are not
+         * allowed on it (mirrors Python). */
+        if (check(p, T_STAR)) {
+            advance(p);
+            const SxlToken *st = expect(p, T_NAME, "parameter name after '*'");
+            char *vname = ast_strdup(p->arena, st->name, st->name_len);
+            if (fn->u.func.param_count >= fn->u.func.param_cap) {
+                fn->u.func.param_cap = fn->u.func.param_cap ? fn->u.func.param_cap * 2 : 4;
+                fn->u.func.params  = realloc(fn->u.func.params,  fn->u.func.param_cap * sizeof(char *));
+                fn->u.func.defaults = realloc(fn->u.func.defaults, fn->u.func.param_cap * sizeof(AstNode *));
+                fn->u.func.param_types = realloc(fn->u.func.param_types,
+                                                 fn->u.func.param_cap * sizeof(AstNode *));
+            }
+            fn->u.func.vararg_index = (int)fn->u.func.param_count;
+            fn->u.func.params[fn->u.func.param_count] = vname;
+            fn->u.func.defaults[fn->u.func.param_count] = NULL;
+            fn->u.func.param_types[fn->u.func.param_count] = NULL;
+            fn->u.func.param_count++;
+            if (!match(p, T_COMMA)) break;
+            continue;
+        }
         const SxlToken *t = expect(p, T_NAME, "parameter name");
         char *pname = ast_strdup(p->arena, t->name, t->name_len);
         AstNode *def = NULL;

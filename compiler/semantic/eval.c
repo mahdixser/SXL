@@ -1943,6 +1943,7 @@ static SxlValue eval_node(AstNode *n, SxlEnv *env, bool *ok) {
             fnode->kind = AST_FUNC;
             fnode->u.func.params = n->u.lambda.params;
             fnode->u.func.param_count = n->u.lambda.param_count;
+        fnode->u.func.vararg_index = -1;   /* lambdas have no *args (ast_alloc zeroes) */
             fnode->u.func.param_cap = n->u.lambda.param_cap;
             fnode->u.func.defaults = n->u.lambda.defaults;
             /* body is a single AST_RETURN wrapping the body expression */
@@ -3025,6 +3026,7 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
             }
         }
         for (size_t i = param_start; i < fnode->u.func.param_count; i++) {
+            if ((int)i == fnode->u.func.vararg_index) continue;  /* filled below */
             const char *pname = fnode->u.func.params[i];
             int idx = (int)i - (int)param_start;
             /* v1.34.0: numeric parameter annotations coerce int args to
@@ -3058,6 +3060,18 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
                     *ok = false;
                 }
             }
+        }
+        /* v1.37.0-wip: *args - every positional argument left over after the
+         * named parameters becomes a list on the vararg param */
+        if (*ok && fnode->u.func.vararg_index >= 0) {
+            size_t vi = (size_t)fnode->u.func.vararg_index;
+            SxlValue lst = make_list();
+            /* named non-vararg params = param_count - param_start - 1; the
+             * leftovers start at that index in argvals */
+            size_t nnamed = fnode->u.func.param_count - param_start - 1;
+            for (size_t k = nnamed; k < (size_t)n_args; k++)
+                list_push(lst, argvals[k]);
+            scope_set(callenv->locals, fnode->u.func.params[vi], lst);
         }
         if (*ok) {
             bool bkok;
@@ -3121,12 +3135,20 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
                 SxlEnv *callenv = env_new(env->globals);
                 callenv->locals = scope_new(init.u.obj->closure ? init.u.obj->closure->locals : NULL);
                 scope_set(callenv->locals, "self", inst);
-                for (int i = 0; i < n_args && i + 1 < (int)init.u.obj->func_node->u.func.param_count; i++) {
-                    scope_set(callenv->locals, init.u.obj->func_node->u.func.params[i+1], argvals[i]);
+                AstNode *ifn = init.u.obj->func_node;
+                for (int i = 0; i < n_args && i + 1 < (int)ifn->u.func.param_count; i++) {
+                    if (i + 1 == ifn->u.func.vararg_index) break;  /* the rest goes to *args */
+                    scope_set(callenv->locals, ifn->u.func.params[i+1], argvals[i]);
+                }
+                if (ifn->u.func.vararg_index >= 0) {
+                    SxlValue lst = make_list();
+                    for (int k = (int)ifn->u.func.param_count - 2; k < n_args; k++)
+                        list_push(lst, argvals[k]);
+                    scope_set(callenv->locals, ifn->u.func.params[ifn->u.func.vararg_index], lst);
                 }
                 bool bkok;
                 sxl_rt_arena_enter();
-                eval_block(init.u.obj->func_node->u.func.body, callenv, &bkok);
+                eval_block(ifn->u.func.body, callenv, &bkok);
                 sxl_rt_arena_leave();
                 if (!bkok) *ok = false;
                 env_free(callenv);
@@ -3150,6 +3172,7 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
             scope_set(callenv->locals, "self", recv);
             AstNode *fnode = method.u.obj->func_node;
             for (size_t i = 1; i < fnode->u.func.param_count; i++) {
+                if ((int)i == fnode->u.func.vararg_index) continue;  /* filled below */
                 int idx = (int)i - 1;
                 if (idx < n_args) scope_set(callenv->locals, fnode->u.func.params[i], argvals[idx]);
                 else if (fnode->u.func.defaults[i]) {
@@ -3157,6 +3180,13 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
                     scope_set(callenv->locals, fnode->u.func.params[i], dv);
                     value_release(dv);
                 }
+            }
+            /* v1.37.0-wip: *args on methods */
+            if (fnode->u.func.vararg_index >= 0) {
+                SxlValue lst = make_list();
+                for (size_t k = fnode->u.func.param_count - 2; k < (size_t)n_args; k++)
+                    list_push(lst, argvals[k]);
+                scope_set(callenv->locals, fnode->u.func.params[fnode->u.func.vararg_index], lst);
             }
             sxl_rt_arena_enter();
             Flow fl = eval_block(fnode->u.func.body, callenv, &bok);

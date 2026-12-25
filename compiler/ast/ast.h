@@ -150,6 +150,9 @@ struct AstNode {
 
         struct {
             char **params; size_t param_count, param_cap;
+            /* v1.37.0-wip: *args - index of the vararg param (the extra
+             * positional arguments arrive there as a list); -1 = none */
+            int vararg_index;
             AstNode **defaults; /* parallel to params; NULL when no default */
             AstBlock *body;
             char *name; size_t name_len;

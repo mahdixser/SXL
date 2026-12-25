@@ -1,0 +1,41 @@
+# v1.37.0-wip: *args (vararg parameters) - def-side splat collects the
+# extra positional arguments as a list. Plain functions, defaults mix,
+# methods and class __init__ all bind the leftovers; the IR bails to the
+# evaluator for vararg functions, so every backend must agree.
+def total(*vals):
+    s = 0
+    for v in vals:
+        s += v
+    return s
+expect("vararg only", total(1, 2, 3), 6)
+expect("vararg empty", total(), 0)
+
+def pick(a, b, *rest):
+    return [a, b, rest]
+expect("vararg rest", pick(1, 2, 3, 4, 5), [1, 2, [3, 4, 5]])
+expect("vararg none", pick(1, 2), [1, 2, []])
+
+def greet(g, *names):
+    out = g
+    for n in names:
+        out = out + " " + n
+    return out
+expect("vararg strings", greet("hi", "ali", "sara"), "hi ali sara")
+
+class A:
+    def m(self, a, *rest):
+        return [a, rest]
+expect("vararg method", A().m(1, 2, 3), [1, [2, 3]])
+expect("vararg method none", A().m(1), [1, []])
+
+class P:
+    def __init__(self, a, *rest):
+        self.a = a
+        self.rest = rest
+p = P(1, 2, 3)
+expect("vararg init", p.rest, [2, 3])
+expect("vararg init a", p.a, 1)
+
+# lambdas still bind normally (regression: manual func-node vararg_index)
+sq = lambda x: x * x
+expect("lambda ok", sq(6), 36)

@@ -199,6 +199,7 @@ AstNode *ast_func(AstArena *a, const char *name, size_t n, SxlLoc loc) {
     node->u.func.name = name ? ast_strdup(a, name, n) : NULL;
     node->u.func.name_len = n;
     node->u.func.body = ast_block_new(a);
+    node->u.func.vararg_index = -1;
     return node;
 }
 AstNode *ast_class(AstArena *a, const char *name, size_t n, SxlLoc loc) {

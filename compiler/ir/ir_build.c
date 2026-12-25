@@ -499,6 +499,7 @@ static AstNode *lambda_to_func(AstNode *lam) {
     fn->u.func.name_len = strlen(nm);
     fn->u.func.params = lam->u.lambda.params;
     fn->u.func.param_count = lam->u.lambda.param_count;
+    fn->u.func.vararg_index = -1;   /* lambdas have no *args */
     fn->u.func.param_cap = lam->u.lambda.param_cap;
     fn->u.func.defaults = lam->u.lambda.defaults;
     fn->u.func.is_async = false;
@@ -3057,6 +3058,15 @@ IrFunc *sxl_ir_build_func_caps(AstNode *func_node, char **caps_names, s32 n_caps
             b.fn->param_defaults[i] = v;
         }
     }
+    /* v1.37.0-wip: *args functions run on the evaluator for now - the IR
+     * prologue builds fixed-kind param windows with no list-builder for
+     * leftover positional arguments yet. Bailing keeps semantics exact. */
+    if (func_node->u.func.vararg_index >= 0) {
+        b.failed = true;
+        b.fail_why = "vararg (*args) functions run on the evaluator";
+        goto bail;
+    }
+
     /* collect locals (pass 1) */
     collect_block(&b, func_node->u.func.body);
     if (b.failed) goto bail;
