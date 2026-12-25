@@ -52,6 +52,10 @@ typedef enum {
 } ValKind;
 
 typedef struct SxlObject SxlObject;
+/* v1.38.0: immortal objects (the 1-char string cache) never die: retain
+ * and release are no-ops and the JIT's inline refcount arithmetic can
+ * never reach a free (dec from a negative refcount stays negative). */
+#define SXL_REF_IMMORTAL ((int)-1)
 typedef struct SxlScope SxlScope;
 typedef struct SxlEnv SxlEnv;
 
@@ -101,6 +105,17 @@ struct SxlObject {
     struct SxlObject *arena_prev, *arena_next;
     /* Only one of these is active depending on what the object holds. */
     char  *str; size_t str_len;
+    /* v1.38.0: memoized character facts. VAL_STRING payloads are immutable
+     * after creation, so these are computed once (at make_string or lazily
+     * on first use) and then every len()/index/slice on the string is O(1)
+     * instead of rescanning all bytes per call - the audit's httpparse
+     * timeout was exactly this O(n^2). */
+    unsigned char str_ascii;   /* 0=unknown, 1=pure ASCII, 2=has non-ASCII */
+    size_t str_nchars;         /* code point count, valid when str_ascii */
+    /* v1.38.0: memoized FNV-1a hash for dict keys - hot dict workloads
+     * (counters, maps) re-hash the same key strings on every lookup */
+    uint32_t str_hash_;
+    unsigned char str_hash_ok;
     SxlValue *list; size_t list_count, list_cap;
     /* v1.19.0-wip Phase D: flat i64 mirror of an int-only list - non-NULL
      * iff every element of list[0..list_count) is VAL_INT/VAL_BOOL and

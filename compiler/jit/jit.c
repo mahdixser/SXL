@@ -1088,13 +1088,13 @@ int sxl_jit_op(SxlVmFrame *f, IrInstr *in, IrFunc *fn, SxlScope *globals,
         return 0; }
 
     default:
-        /* v1.26.0 FIX: an op reaching the helper without a case used to
-         * return -1 with *ok untouched - the raise silently vanished
-         * (exit 0, no diagnostic). Any future op added to the native
-         * emitters without a matching case now fails LOUDLY. */
-        sxl_rt_error(*loc, "unhandled IR op %d in native fallback, line %d", in->op, in->line);
-        *ok = false;
-        return -1;
+        /* v1.26.0: an op reaching the helper without a case used to
+         * return -1 with *ok untouched - the raise silently vanished.
+         * v1.38.0: eager JIT is now the default, so ANY op can be punted
+         * here at runtime - delegate to sxl_jit_step (the interpreter's
+         * one-instruction executor, full opcode coverage) instead of
+         * failing the run. */
+        return sxl_jit_step(f, fn, globals, ok, loc, (int)(in - fn->code));
     }
 }
 

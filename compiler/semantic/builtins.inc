@@ -115,14 +115,9 @@ static SxlValue bi_len(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw
     SxlValue v = args[0];
     if (v.kind == VAL_STRING) {
         /* v1.34.0: len() counts Unicode code points like Python, not bytes
-         * ("سلام" is 4, not 8). Fast path: pure-ASCII strings keep the
-         * byte length (identical value, no scan). */
-        SxlObject *o = v.u.obj;
-        size_t cnt = 0;
-        for (size_t i = 0; i < o->str_len; i++) {
-            if (((unsigned char)o->str[i] & 0xC0) != 0x80) cnt++;
-        }
-        return make_int((sxl_i64)cnt);
+         * ("سلام" is 4, not 8). v1.38.0: the count is memoized on the
+         * string object at creation (see eval.h) - O(1) here. */
+        return make_int((sxl_i64)sxl_str_nchars(v.u.obj));
     }
     if (v.kind == VAL_LIST || v.kind == VAL_TUPLE || v.kind == VAL_SET)
         return make_int((sxl_i64)v.u.obj->list_count);
@@ -468,7 +463,9 @@ static SxlValue bi_ord(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw
 static SxlValue bi_chr(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
     (void)env; (void)kw; (void)nkw;
     if (n < 1 || args[0].kind != VAL_INT) { *ok = false; return make_none(); }
-    char c = (char)args[0].u.i;
+    sxl_i64 ci = args[0].u.i;
+    if (ci >= 0 && ci < 128) return sxl_char_cached((unsigned char)ci);   /* v1.38.0 */
+    char c = (char)ci;
     return make_string(&c, 1);
 }
 

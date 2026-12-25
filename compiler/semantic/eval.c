@@ -704,7 +704,7 @@ static void obj_maybe_arena(SxlObject *o) {
 }
 
 static void obj_retain(SxlObject *o) {
-    if (o) o->refcount++;
+    if (o && o->refcount != SXL_REF_IMMORTAL) o->refcount++;
 }
 
 static void obj_free_contents(SxlObject *o) {
@@ -740,6 +740,7 @@ static void obj_free_contents(SxlObject *o) {
 
 static void obj_release(SxlObject *o) {
     if (!o) return;
+    if (o->refcount == SXL_REF_IMMORTAL) return;   /* v1.38.0: char cache */
     o->refcount--;
     if (o->refcount > 0) return;
     obj_free_contents(o);
@@ -806,6 +807,64 @@ static SxlValue make_string(const char *s, size_t n) {
         memcpy(o->str, s, n);
         o->str[n] = 0;
     }
+    /* v1.38.0: pay the character scan ONCE at creation so every later
+     * len()/index/slice on this string is O(1) (see eval.h) */
+    {
+        bool ascii = true;
+        size_t cnt = 0;
+        const unsigned char *u = (const unsigned char *)s;
+        for (size_t q = 0; q < n; q++) {
+            unsigned char b = u[q];
+            if (b & 0x80) ascii = false;
+            if ((b & 0xC0) != 0x80) cnt++;
+        }
+        o->str_ascii = ascii ? 1 : 2;
+        o->str_nchars = cnt;
+    }
+    v.u.obj = o;
+    return v;
+}
+
+/* v1.38.0: lazily memoized code point count for strings built without
+ * make_string (flag stays "unknown") */
+static size_t sxl_str_nchars(SxlObject *o) {
+    if (o->str_ascii != 0) return o->str_nchars;
+    const char *s = o->str;
+    size_t n = o->str_len, cnt = 0;
+    bool ascii = true;
+    for (size_t q = 0; q < n; q++) {
+        unsigned char b = (unsigned char)s[q];
+        if (b & 0x80) ascii = false;
+        if ((b & 0xC0) != 0x80) cnt++;
+    }
+    o->str_ascii = ascii ? 1 : 2;
+    o->str_nchars = cnt;
+    return cnt;
+}
+
+static bool sxl_str_is_ascii(SxlObject *o) {
+    if (o->str_ascii == 0) (void)sxl_str_nchars(o);
+    return o->str_ascii == 1;
+}
+
+/* v1.38.0: immortal 1-char string cache - hot parse loops read millions
+ * of single characters; previously every read heap-allocated an object. */
+static SxlObject *g_char_cache[128];
+static SxlValue sxl_char_cached(unsigned char b) {
+    SxlObject *o = g_char_cache[b];
+    if (!o) {
+        o = obj_new(VAL_STRING);
+        o->in_str[0] = (char)b;
+        o->in_str[1] = 0;
+        o->str = o->in_str;
+        o->str_len = 1;
+        o->str_ascii = 1;
+        o->str_nchars = 1;
+        o->refcount = SXL_REF_IMMORTAL;
+        g_char_cache[b] = o;
+    }
+    SxlValue v = {0};
+    v.kind = VAL_STRING;
     v.u.obj = o;
     return v;
 }
@@ -882,6 +941,32 @@ static uint32_t dict_hash(const char *s, size_t n) {
     return h ? h : 1;
 }
 
+/* v1.38.0: memoized per-object hash - strings are immutable, the hash is
+ * computed once and dict lookups stop re-hashing hot keys */
+static uint32_t sxl_str_hash_memo(SxlObject *o) {
+    if (!o->str_hash_ok) {
+        o->str_hash_ = dict_hash(o->str, o->str_len);
+        o->str_hash_ok = 1;
+    }
+    return o->str_hash_;
+}
+
+/* dict_find variant that takes a pre-computed full hash */
+static void dict_index_build(SxlObject *o);
+static ptrdiff_t dict_find_h(SxlObject *o, const char *kstr, size_t kstrlen, uint32_t hv) {
+    if (o->key_count == 0) return -1;
+    if (!o->dbuckets) dict_index_build(o);
+    uint32_t h = hv & o->dmask;
+    for (uint32_t s = o->dbuckets[h]; s != DICT_EMPTY_SLOT; s = (uint32_t)o->dnext[s]) {
+        SxlValue k = o->keys[s];
+        if (k.kind == VAL_STRING &&
+            k.u.obj->str_len == kstrlen &&
+            memcmp(k.u.obj->str, kstr, kstrlen) == 0)
+            return (ptrdiff_t)s;
+    }
+    return -1;
+}
+
 static void dict_index_free(SxlObject *o) {
     free(o->dbuckets); free(o->dnext);
     o->dbuckets = NULL; o->dnext = NULL; o->dmask = 0;
@@ -905,7 +990,7 @@ static void dict_index_build(SxlObject *o) {
     memset(o->dbuckets, 0xFF, (size_t)want * sizeof(uint32_t));
     for (size_t i = 0; i < o->key_count; i++) {
         SxlValue k = o->keys[i];
-        uint32_t h = dict_hash(k.u.obj->str, k.u.obj->str_len) & o->dmask;
+        uint32_t h = sxl_str_hash_memo(k.u.obj) & o->dmask;   /* v1.38.0 */
         o->dnext[i] = (int32_t)o->dbuckets[h];
         o->dbuckets[h] = (uint32_t)i;
     }
@@ -933,7 +1018,7 @@ static void dict_index_add_last(SxlObject *o) {
     if (!o->dbuckets) return;                  /* lazy build later */
     size_t i = o->key_count - 1;
     SxlValue k = o->keys[i];
-    uint32_t h = dict_hash(k.u.obj->str, k.u.obj->str_len) & o->dmask;
+    uint32_t h = sxl_str_hash_memo(k.u.obj) & o->dmask;   /* v1.38.0 */
     o->dnext[i] = (int32_t)o->dbuckets[h];
     o->dbuckets[h] = (uint32_t)i;
 }
@@ -959,7 +1044,9 @@ static bool dict_set(SxlValue dict, SxlValue key, SxlValue val) {
         free(out);
     }
     SxlObject *o = dict.u.obj;
-    ptrdiff_t slot = dict_find(o, kstr, kstrlen);
+    ptrdiff_t slot = (key.kind == VAL_STRING)
+        ? dict_find_h(o, kstr, kstrlen, sxl_str_hash_memo(key.u.obj))   /* v1.38.0 */
+        : dict_find(o, kstr, kstrlen);
     if (slot >= 0) {
         value_release(o->vals[slot]);
         o->vals[slot] = value_retain(val);
@@ -998,7 +1085,9 @@ static bool dict_get(SxlValue dict, SxlValue key, SxlValue *out) {
         return false;
     }
     SxlObject *o = dict.u.obj;
-    ptrdiff_t slot = dict_find(o, kstr, kstrlen);
+    ptrdiff_t slot = (key.kind == VAL_STRING)
+        ? dict_find_h(o, kstr, kstrlen, sxl_str_hash_memo(key.u.obj))   /* v1.38.0 */
+        : dict_find(o, kstr, kstrlen);
     if (slot >= 0) {
         *out = o->vals[slot];
         return true;
@@ -1244,6 +1333,17 @@ static bool value_equals(SxlValue a, SxlValue b, bool *ok) {
         return sxl_big_cmp(a, b) == 0;
     }
     *ok = true;
+    /* v1.38.0: identity fast path - the same object is trivially equal to
+     * itself. Hot loops comparing single characters against literals hit
+     * the immortal char cache, so this collapses the whole strcmp. */
+    if (a.kind == b.kind && a.u.obj == b.u.obj) {
+        switch (a.kind) {
+            case VAL_NONE: case VAL_BOOL: case VAL_INT: case VAL_FLOAT:
+                break;   /* not pointers - fall through to real compare */
+            default:
+                return true;
+        }
+    }
     if (a.kind != b.kind) {
         /* int/float equality allowed */
         if ((a.kind == VAL_INT && b.kind == VAL_FLOAT) ||
@@ -1261,6 +1361,7 @@ static bool value_equals(SxlValue a, SxlValue b, bool *ok) {
         case VAL_INT:    return a.u.i == b.u.i;
         case VAL_FLOAT:  return a.u.f == b.u.f;
         case VAL_STRING:
+            if (a.u.obj == b.u.obj) return true;            /* v1.38.0 */
             return a.u.obj->str_len == b.u.obj->str_len &&
                    memcmp(a.u.obj->str, b.u.obj->str, a.u.obj->str_len) == 0;
         case VAL_LIST: case VAL_TUPLE: {
@@ -4831,11 +4932,25 @@ SxlValue sxl_rt_index(SxlValue obj, SxlValue idx, SxlLoc loc, bool *ok) {
     if (obj.kind == VAL_STRING && idx.kind == VAL_INT) {
         /* v1.34.0: string indexing counts Unicode CODE POINTS like Python
          * (len("سلام") == 4 and w[0] is "س") - the shared sxl_rt_index is
-         * used by the evaluator, the VM's INDEX_DYN and the JIT. */
-        const char *s = obj.u.obj->str;
-        size_t n = obj.u.obj->str_len;
-        size_t nchars = 0;
-        for (size_t q = 0; q < n; q++) if (((unsigned char)s[q] & 0xC0) != 0x80) nchars++;
+         * used by the evaluator, the VM's INDEX_DYN and the JIT.
+         * v1.38.0: O(1) reads. Pure-ASCII strings (the hot case: parser
+         * and text-scanning loops) index bytes directly and return an
+         * immortal cached 1-char object - zero scans, zero allocations.
+         * Non-ASCII does ONE scan until the index is found. */
+        SxlObject *o = obj.u.obj;
+        size_t n = o->str_len;
+        if (sxl_str_is_ascii(o)) {
+            sxl_i64 i = idx.u.i;
+            if (i < 0) i += (sxl_i64)n;
+            if (i < 0 || (size_t)i >= n) {
+                sxl_rt_error(loc, "String index out of range");
+                *ok = false;
+                return make_none();
+            }
+            unsigned char b = (unsigned char)o->str[i];
+            return (b < 128) ? sxl_char_cached(b) : make_string(o->str + i, 1);
+        }
+        size_t nchars = sxl_str_nchars(o);
         sxl_i64 i = idx.u.i;
         if (i < 0) i += (sxl_i64)nchars;
         if (i < 0 || (size_t)i >= nchars) {
@@ -4843,18 +4958,27 @@ SxlValue sxl_rt_index(SxlValue obj, SxlValue idx, SxlLoc loc, bool *ok) {
             *ok = false;
             return make_none();
         }
+        const char *s = o->str;
         size_t off = 0, cnt = 0;
-        for (size_t q = 0; q < n; q++) {
-            if (((unsigned char)s[q] & 0xC0) != 0x80) {
-                if (cnt == (size_t)i) { off = q; break; }
-                cnt++;
+        if (i >= 0) {
+            for (size_t q = 0; q < n; q++) {
+                if (((unsigned char)s[q] & 0xC0) != 0x80) {
+                    if (cnt == (size_t)i) { off = q; break; }
+                    cnt++;
+                }
+            }
+        } else {
+            for (size_t q = n; q-- > 0;) {
+                if (((unsigned char)s[q] & 0xC0) != 0x80) {
+                    if (cnt == (size_t)(-i - 1)) { off = q; break; }
+                    cnt++;
+                }
             }
         }
         size_t clen = 1;
         while (off + clen < n && (((unsigned char)s[off + clen] & 0xC0) == 0x80)) clen++;
-        char buf[8] = {0};
-        memcpy(buf, s + off, clen < 8 ? clen : 8);
-        return make_string(buf, clen);
+        if (clen == 1 && (unsigned char)s[off] < 128) return sxl_char_cached((unsigned char)s[off]);
+        return make_string(s + off, clen);
     }
     if (obj.kind == VAL_DICT) {
         SxlValue out;
@@ -5033,10 +5157,7 @@ SxlValue sxl_rt_slice(SxlValue obj, sxl_i64 start, sxl_i64 stop, sxl_i64 step,
     else if (obj.kind == VAL_STRING) {
         /* v1.35.0: slices index Unicode CODE POINTS like Python - len("سلام")
          * is 4 and w[::-1] reverses characters, not bytes. */
-        len = 0;
-        const char *cs = obj.u.obj->str;
-        for (size_t q = 0; q < obj.u.obj->str_len; q++)
-            if (((unsigned char)cs[q] & 0xC0) != 0x80) len++;
+        len = (sxl_i64)sxl_str_nchars(obj.u.obj);   /* v1.38.0: memoized */
     }
     else {
         set_error(loc, "Cannot slice this value");
@@ -5061,9 +5182,7 @@ SxlValue sxl_rt_slice(SxlValue obj, sxl_i64 start, sxl_i64 stop, sxl_i64 step,
     if (obj.kind == VAL_STRING) {
         const char *s = obj.u.obj->str;
         size_t n = obj.u.obj->str_len;
-        bool ascii = true;
-        for (size_t q = 0; q < n; q++) if ((unsigned char)s[q] & 0x80) { ascii = false; break; }
-        if (ascii) {
+        if (sxl_str_is_ascii(obj.u.obj)) {   /* v1.38.0: cached flag */
             /* pure-ASCII: byte offsets == code point indexes, byte fast path */
             size_t cap = 16; char *buf = malloc(cap); size_t blen = 0;
             for (sxl_i64 i = start; step > 0 ? i < stop : i > stop; i += step) {

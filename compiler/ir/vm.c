@@ -52,7 +52,21 @@ void sxl_vm_registry_reset(void) {
      * is created on the next registry_add if --jit is still on. */
     if (g_jit_ctx) { sxl_jit_ctx_free(g_jit_ctx); g_jit_ctx = NULL; }
 }
+static const char *ir_opname(int op) {
+    static const char *n[] = {
+        "LDC_I", "LDC_F", "LDC_OBJ", "MOV", "BOX", "UNBOX", "BOX_RELEASE", "ADD_I", "SUB_I", "MUL_I", "DIV_I", "FLOORDIV_I", "MOD_I", "POW_I", "AND_I", "OR_I", "XOR_I", "SHL_I", "SHR_I", "NEG_I", "BITNOT_I", "ADD_F", "SUB_F", "MUL_F", "DIV_F", "FLOORDIV_F", "MOD_F", "POW_F", "NEG_F", "I2F", "F2I", "EQ_I", "NE_I", "LT_I", "GT_I", "LE_I", "GE_I", "EQ_F", "NE_F", "LT_F", "GT_F", "LE_F", "GE_F", "CMP_OBJ", "JMP", "JMPIF", "JMPIFNOT", "BIN_DYN", "UN_DYN", "TRUTHY", "CALL_METHOD", "CALL_USER", "CALL_BUILTIN", "CALL_GNAME", "CALL_DYN", "CALL_METHOD_2", "APPEND", "INDEX_DYN", "SET_INDEX_DYN", "RET", "GET_GLOBAL", "SET_GLOBAL", "GET_LIST_I", "GET_LIST_F", "GET_LIST_O", "SET_LIST_I", "SET_LIST_F", "SET_LIST_O", "GET_STRCHAR", "LEN", "BUILD_LIST", "PRINT", "GET_ATTR", "SET_ATTR", "GET_ATTR_2", "SET_ATTR_2", "ITER_SEQ", "BUILD_DICT", "BUILD_SET", "BUILD_DICT_2", "BUILD_SET_2", "SET_ADDV", "NEW_CELL", "CELL_GET", "CELL_SET", "MAKE_FUNC", "NEW_CELL_2", "CELL_GET_2", "CELL_SET_2", "MAKE_FUNC_2", "NEW_CLASS", "ADD_METHOD", "INHERIT", "NEW_CLASS_2", "ADD_METHOD_2", "INHERIT_2", "IN_OP", "BUILD_TUPLE", "IMPORT", "UNPACKCHK", "SLICE", "TRY_PUSH", "TRY_PUSH_2", "TRY_POP", "LIST_HDR", "GET_LIST_IC"
+    };
+    return (op >= 0 && op < (int)(sizeof(n)/sizeof(n[0]))) ? n[op] : "OP?";
+}
 int sxl_vm_registry_add(IrFunc *fn) {   /* v1.14.0: returns the registry index */
+    if (getenv("SXL_IRDUMP")) {
+        fprintf(stderr, "== IR fn[%d] %s n_code=%d ==\n", g_fn_count,
+                fn->name ? fn->name : "?", fn->n_code);
+        for (s32 q = 0; q < fn->n_code; q++)
+            fprintf(stderr, "  %3d %-14s k=%d a=%d b=%d c=%d imm=%lld\n", q,
+                    ir_opname(fn->code[q].op), fn->code[q].k, fn->code[q].a,
+                    fn->code[q].b, fn->code[q].c, (long long)fn->code[q].imm);
+    }
     if (g_fn_count >= g_fn_cap) {
         g_fn_cap = g_fn_cap ? g_fn_cap * 2 : 16;
         g_funcs = realloc(g_funcs, g_fn_cap * sizeof(IrFunc *));
@@ -78,15 +92,24 @@ int sxl_vm_registry_add(IrFunc *fn) {   /* v1.14.0: returns the registry index *
     /* v1.24.0-wip: lazy tiering - registration no longer compiles. A
      * function compiles when its call+back-edge heat crosses
      * SXL_JIT_HOT_CALLS (the promotion check in sxl_vm_call, or the OSR
-     * trigger in the interpreter loop). SXL_EAGER_JIT=1 restores the old
-     * compile-at-registration behavior. */
-    if (sxl_jit_enabled && getenv("SXL_EAGER_JIT")) {
+     * trigger in the interpreter loop).
+     * v1.38.0: EAGER COMPILATION IS THE DEFAULT. Scripts execute __top__
+     * exactly once, so call-count tier-up never fired for them and every
+     * heavy loop ran on the interpreter (~10ns/op). Compiling at
+     * registration costs microseconds per function and the produced
+     * native code is the same machine code the AOT ships byte-for-byte
+     * identical on the parity matrix. SXL_NO_EAGER_JIT=1 (or --no-jit)
+     * restores the interpreter-only behavior; a function the JIT cannot
+     * compile stays on the interpreter, so this is always safe. */
+    if (sxl_jit_enabled && !getenv("SXL_NO_EAGER_JIT")) {
         if (!g_jit_ctx) g_jit_ctx = sxl_jit_ctx_new();
         sxl_jit_compile(g_jit_ctx, fn);
     }
     return idx;
 }
 int sxl_vm_registry_last(void) { return g_fn_count - 1; }   /* v1.14.0 */
+
+
 
 IrFunc *sxl_vm_registry_lookup(const char *name) {
     for (int i = 0; i < g_fn_count; i++)
@@ -126,16 +149,7 @@ void sxl_ir_dump(IrFunc *fn) {
     fprintf(stderr, "=== %s (%d params, regs i%d f%d o%d) ===\n",
             fn->name, fn->n_params, fn->n_i64, fn->n_f64, fn->n_obj);
     static const char *names[] = {
-        "LDC_I","LDC_F","LDC_OBJ","MOV","BOX","UNBOX","BOX_REL",
-        "ADD_I","SUB_I","MUL_I","DIV_I","FDIV_I","MOD_I","POW_I","AND_I","OR_I","XOR_I","SHL_I","SHR_I","NEG_I","BNOT_I",
-        "ADD_F","SUB_F","MUL_F","DIV_F","FDIV_F","MOD_F","POW_F","NEG_F",
-        "I2F","F2I",
-        "EQ_I","NE_I","LT_I","GT_I","LE_I","GE_I","EQ_F","NE_F","LT_F","GT_F","LE_F","GE_F","CMP_OBJ",
-        "JMP","JMPIF","JMPIFNOT",
-        "BIN_DYN","UN_DYN","TRUTHY",
-        "CALL_U","CALL_B","CALL_G","CALL_D","CALL_M","APPEND","IDX_D","SIDX_D","RET",
-        "GETG","SETG",
-        "GLI","GLF","GLO","SLI","SLF","SLO","STRCH","LEN","BLD_L","PRINT",
+        "LDC_I", "LDC_F", "LDC_OBJ", "MOV", "BOX", "UNBOX", "BOX_RELEASE", "ADD_I", "SUB_I", "MUL_I", "DIV_I", "FLOORDIV_I", "MOD_I", "POW_I", "AND_I", "OR_I", "XOR_I", "SHL_I", "SHR_I", "NEG_I", "BITNOT_I", "ADD_F", "SUB_F", "MUL_F", "DIV_F", "FLOORDIV_F", "MOD_F", "POW_F", "NEG_F", "I2F", "F2I", "EQ_I", "NE_I", "LT_I", "GT_I", "LE_I", "GE_I", "EQ_F", "NE_F", "LT_F", "GT_F", "LE_F", "GE_F", "CMP_OBJ", "JMP", "JMPIF", "JMPIFNOT", "BIN_DYN", "UN_DYN", "TRUTHY", "CALL_METHOD", "CALL_USER", "CALL_BUILTIN", "CALL_GNAME", "CALL_DYN", "CALL_METHOD_2", "APPEND", "INDEX_DYN", "SET_INDEX_DYN", "RET", "GET_GLOBAL", "SET_GLOBAL", "GET_LIST_I", "GET_LIST_F", "GET_LIST_O", "SET_LIST_I", "SET_LIST_F", "SET_LIST_O", "GET_STRCHAR", "LEN", "BUILD_LIST", "PRINT", "GET_ATTR", "SET_ATTR", "GET_ATTR_2", "SET_ATTR_2", "ITER_SEQ", "BUILD_DICT", "BUILD_SET", "BUILD_DICT_2", "BUILD_SET_2", "SET_ADDV", "NEW_CELL", "CELL_GET", "CELL_SET", "MAKE_FUNC", "NEW_CELL_2", "CELL_GET_2", "CELL_SET_2", "MAKE_FUNC_2", "NEW_CLASS", "ADD_METHOD", "INHERIT", "NEW_CLASS_2", "ADD_METHOD_2", "INHERIT_2", "IN_OP", "BUILD_TUPLE", "IMPORT", "UNPACKCHK", "SLICE", "TRY_PUSH", "TRY_PUSH_2", "TRY_POP", "LIST_HDR", "GET_LIST_IC"
     };
     for (s32 pc = 0; pc < fn->n_code; pc++) {
         IrInstr *in = &fn->code[pc];
@@ -255,10 +269,52 @@ SxlEnv *sxl_vm_builtin_env(SxlScope *globals) {
  * both the interpreter loop below and the JIT's sxl_jit_step use it. */
 #define SXL_VM_DONE (-2)
 
+static unsigned long long g_opstats[256];
+static int g_opstats_on = -1;
+static void opstats_dump(void) {
+    static const char *names[] = {
+        "LDC_I","LDC_F","LDC_OBJ","MOV","BOX","UNBOX","BOX_RELEASE","?7",
+        "ADD_I","SUB_I","MUL_I","DIV_I","FLOORDIV_I","MOD_I","POW_I","AND_I",
+        "OR_I","XOR_I","SHL_I","SHR_I","NEG_I","BITNOT_I","?22","?23",
+        "ADD_F","SUB_F","MUL_F","DIV_F","FLOORDIV_F","MOD_F","POW_F","NEG_F",
+        "I2F","F2I","?34","?35","EQ_I","NE_I","LT_I","GT_I",
+        "LE_I","GE_I","EQ_F","NE_F","LT_F","GT_F","LE_F","GE_F",
+        "CMP_OBJ","?49","JMP","JMPIF","JMPIFNOT","?53","?54","?55",
+        "BIN_DYN","UN_DYN","TRUTHY","?59","?60","?61","?62","?63",
+        "CALL_USER","CALL_BUILTIN","CALL_GNAME","CALL_DYN","CALL_METHOD","?69","APPEND","?71",
+        "?72","?73","INDEX_DYN","SET_INDEX_DYN","?76","?77","?78","?79",
+        "GET_LIST_I","GET_LIST_F","GET_LIST_O","SET_LIST_I","SET_LIST_F","SET_LIST_O","GET_STRCHAR","LEN",
+        "BUILD_LIST","PRINT","?90","?91","GET_ATTR","SET_ATTR","?94","?95",
+        "ITER_SEQ","?97","BUILD_DICT","BUILD_SET","SET_ADDV","?101","?102","?103",
+        "NEW_CELL","CELL_GET","CELL_SET","MAKE_FUNC","?108","?109","?110","?111",
+        "NEW_CLASS","ADD_METHOD","INHERIT","IN_OP","BUILD_TUPLE","IMPORT","UNPACKCHK","SLICE",
+        "TRY_PUSH","TRY_POP","LIST_HDR","GET_LIST_IC","?124","?125","?126","?127",
+    };
+    unsigned long long total = 0;
+    for (int i = 0; i < 256; i++) total += g_opstats[i];
+    fprintf(stderr, "== opcode mix, total %llu ==\n", (unsigned long long)total);
+    for (int i = 0; i < (int)(sizeof(names)/sizeof(names[0])); i++) {
+        if (g_opstats[i]) {
+            const char *nm = (i < 128 && names[i]) ? names[i] : "?";
+            fprintf(stderr, "%-14s %12llu  %5.1f%%\n", nm, (unsigned long long)g_opstats[i],
+                    100.0 * g_opstats[i] / (double)(total ? total : 1));
+        }
+    }
+}
 static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
                    SxlEnv *benv, SxlValue **argbuf, int *argbuf_cap,
                    SxlLoc loc, bool *ok, SxlValue *result) {
     IrInstr *in = &fn->code[pc];
+    if (g_opstats_on < 0) {
+        g_opstats_on = getenv("SXL_OPSTATS") ? 1 : 0;
+        if (g_opstats_on) atexit(opstats_dump);
+    }
+    if (g_opstats_on) {
+        g_opstats[in->op & 255]++;
+        { static int trace_n = 0;
+          if (trace_n < 12 && in->op != 7 && in->op != 33 && in->op != 44 && in->op != 46) {
+            fprintf(stderr, "step[%d] pc=%d op=%d %s\n", trace_n++, pc, in->op, ir_opname(in->op)); } }
+    }
 
     #define ARGV(base, cnt) ((*argbuf_cap < (cnt) ? (*argbuf_cap = (cnt), \
         *argbuf = realloc(*argbuf, *argbuf_cap * sizeof(SxlValue))) : *argbuf, \
@@ -1047,3 +1103,4 @@ int sxl_jit_step(SxlVmFrame *frame, IrFunc *fn, SxlScope *globals,
     if (next == SXL_VM_DONE) return -1;
     return next;
 }
+

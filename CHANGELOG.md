@@ -4,6 +4,52 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.38.0] - 2026-12-25 (part 6 - the performance release)
+
+### goal: the heaviest computations run smooth - measured, byte-identical
+
+Every optimization below preserves the evaluator/VM x3/JIT/AOT
+byte-parity and the full 86-test suite.
+
+- **O(1) string indexing + immortal 1-char cache**: string reads
+  (`s[i]`) used to scan the whole string TWICE per read (code point
+  count + offset search) - quadratic on big text. The speedtest
+  httpparse benchmark (10MB, ~15M char reads) timed out at 600s; it now
+  runs in 0.48s (1250x). Pure-ASCII strings index bytes directly and
+  return an immortal cached 1-char object - zero scans, zero heap
+  allocations per read. Non-ASCII keeps exact Python semantics (code
+  points) with a single scan; negative indexing scans from the end.
+- **Memoized character facts**: len(), slices and the character cache
+  share the code point count + ASCII flag computed once at string
+  creation (SXL strings are immutable) - len() on a 10MB string went
+  from O(n) per call to O(1).
+- **Memoized dict-key hashing**: FNV-1a hashes of string keys are
+  computed once per string; hot dict workloads (counters, maps) stop
+  re-hashing the same keys on every lookup.
+- **Identity fast path in value_equals**: comparing an object to itself
+  short-circuits; hot char-scanning loops compare cached 1-char strings
+  without touching memcmp.
+- **Eager JIT by default**: scripts execute __top__ exactly once, so
+  call-count tier-up never fired and every heavy loop ran on the
+  interpreter (~10ns/op). Every function now compiles to native code at
+  registration (the same machine code the AOT ships; microseconds per
+  function, per-function interpreter fallback on bail). The native
+  fallback was made universal: ops the emitters punt delegate to the
+  interpreter's one-step executor instead of erroring (found by the
+  suite: method calls in eagerly compiled functions). SXL_NO_EAGER_JIT=1
+  or --no-jit restores interpreter-only.
+- **Diagnostics**: SXL_OPSTATS=1 dumps the executed opcode mix;
+  SXL_IRDUMP=1 dumps each function's IR.
+
+### speedtest matrix (default `sxl run`, before -> after, all checksums identical)
+- httpparse >600s (timeout) -> 0.48s   | matmul 0.95 -> 0.27 (3.5x)
+- mandel 0.28 -> 0.06 (4.7x)           | wordcount 2.33 -> 1.10 (2.1x)
+- hashmap 1.10 -> 0.91                 | fft 1.90 -> 1.53
+- nbody 2.15 -> 1.74                   | blur 0.35 -> 0.25
+- kmeans 0.48 -> 0.37                  | strbuild 0.57 -> 0.44
+- jsonparse 0.17 -> 0.13               | 30M-int loop 1.55 -> 1.4
+Suite: **86 PASS / 0 FAIL**; the 6-backend byte-parity matrix is green.
+
 ## [1.37.0] - 2026-12-25 (part 5 - external-audit fixes)
 
 ### audit round: every reported defect reproduced, root-caused, fixed
