@@ -2995,6 +2995,53 @@ void sxl_ir_program_scan(AstBlock *prog) {
     }
 }
 
+/* v1.37.0-wip: does this subtree contain a yield? (nested defs excluded) */
+static bool node_has_yield_ir(AstNode *n) {
+    if (!n) return false;
+    if (n->kind == AST_YIELD) return true;
+    if (n->kind == AST_FUNC || n->kind == AST_LAMBDA) return false;
+    switch (n->kind) {
+        case AST_BINOP: return node_has_yield_ir(n->u.binop.lhs) || node_has_yield_ir(n->u.binop.rhs);
+        case AST_LOGICAL: return node_has_yield_ir(n->u.logical.lhs) || node_has_yield_ir(n->u.logical.rhs);
+        case AST_UNARY: case AST_AWAIT: case AST_YIELD: return node_has_yield_ir(n->u.await_expr.expr);
+        case AST_CALL: {
+            if (node_has_yield_ir(n->u.call.callee)) return true;
+            for (size_t i = 0; i < n->u.call.arg_count; i++)
+                if (node_has_yield_ir(n->u.call.args[i])) return true;
+            return false;
+        }
+        case AST_ASSIGN: return node_has_yield_ir(n->u.assign.value);
+        case AST_AUGASSIGN: return node_has_yield_ir(n->u.augassign.value);
+        case AST_EXPR_STMT: {
+            AstBlock *bb = n->u.block.body;
+            return bb && bb->count > 0 && node_has_yield_ir(bb->items[0]);
+        }
+        case AST_FOR: {
+            if (node_has_yield_ir(n->u.for_stmt.iterable)) return true;
+            for (size_t i = 0; i < n->u.for_stmt.body->count; i++)
+                if (node_has_yield_ir(n->u.for_stmt.body->items[i])) return true;
+            if (n->u.for_stmt.else_branch)
+                for (size_t i = 0; i < n->u.for_stmt.else_branch->count; i++)
+                    if (node_has_yield_ir(n->u.for_stmt.else_branch->items[i])) return true;
+            return false;
+        }
+        case AST_WHILE: {
+            if (node_has_yield_ir(n->u.while_stmt.cond)) return true;
+            for (size_t i = 0; i < n->u.while_stmt.body->count; i++)
+                if (node_has_yield_ir(n->u.while_stmt.body->items[i])) return true;
+            return false;
+        }
+        default: return false;
+    }
+}
+
+static bool stmts_have_yield_ir(AstBlock *b) {
+    if (!b) return false;
+    for (size_t i = 0; i < b->count; i++)
+        if (node_has_yield_ir(b->items[i])) return true;
+    return false;
+}
+
 IrFunc *sxl_ir_build_func(AstNode *func_node) {
     return sxl_ir_build_func_caps(func_node, NULL, 0);
 }
@@ -3072,6 +3119,14 @@ IrFunc *sxl_ir_build_func_caps(AstNode *func_node, char **caps_names, s32 n_caps
             b.fn->param_defaults[i] = v;
         }
     }
+    /* v1.37.0-wip: generator functions run on the evaluator in a fiber -
+     * the IR has no suspension model */
+    if (stmts_have_yield_ir(func_node->u.func.body)) {
+        b.failed = true;
+        b.fail_why = "generator functions run on the evaluator";
+        goto bail;
+    }
+
     /* v1.37.0-wip: *args functions run on the evaluator for now - the IR
      * prologue builds fixed-kind param windows with no list-builder for
      * leftover positional arguments yet. Bailing keeps semantics exact. */

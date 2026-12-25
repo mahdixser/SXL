@@ -187,6 +187,7 @@ void sxl_value_str(SxlValue v, char **out, size_t *out_len, size_t *out_cap, boo
 #define SXL_CONC_THREAD 1
 #define SXL_CONC_LOCK   2
 #define SXL_CONC_CORO   3
+#define SXL_CONC_GEN    4   /* v1.37.0-wip: generator (fiber-driven) */
 
 /* Free the concurrency record behind an object being destroyed. Defined
  * in eval.c; called from obj_free_contents when refcount reaches zero. */

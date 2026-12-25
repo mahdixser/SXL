@@ -82,7 +82,7 @@ static SxlTokKind keyword_lookup(const char *s, size_t n) {
         {"def", T_DEF}, {"return", T_RETURN}, {"class", T_CLASS},
         {"import", T_IMPORT}, {"from", T_FROM}, {"as", T_AS},
         {"pass", T_PASS}, {"break", T_BREAK}, {"continue", T_CONTINUE},
-        {"async", T_ASYNC}, {"await", T_AWAIT},
+        {"async", T_ASYNC}, {"await", T_AWAIT}, {"yield", T_YIELD},
         {"try", T_TRY}, {"except", T_EXCEPT}, {"finally", T_FINALLY},
         {"raise", T_RAISE}, {"with", T_WITH}, {"is", T_IS},
         {"global", T_GLOBAL}, {"nonlocal", T_NONLOCAL},

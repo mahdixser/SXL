@@ -216,6 +216,24 @@ static SxlValue fs_import_module(const char *name, SxlEnv *env, bool *ok);
 /* also declared in eval.h: void sxl_conc_release_object(void *conc, int kind); */
 static SxlCoro *g_cur_coro;   /* coro currently running (defined below) */
 
+/* v1.37.0-wip: generators - forward declarations (the definitions sit next
+ * to the coroutine runtime at the bottom of this file) */
+typedef struct SxlGen SxlGen;
+static bool gen_resume(SxlGen *g, SxlValue *out, SxlLoc loc, bool *ok);
+static bool stmts_have_yield(AstBlock *b);
+static SxlValue make_gen_value(AstNode *fnode, SxlEnv *callenv);
+static void gen_entry(void *arg);
+struct SxlGen {
+    sxl_fiber *fiber;
+    AstNode   *fnode;
+    SxlEnv    *callenv;      /* owns the bound arguments */
+    SxlValue   current;      /* last yielded value */
+    bool       started, done, failed;
+    char      *error_msg;
+};
+static SxlGen *g_cur_gen = NULL;      /* generator fiber currently running */
+static sxl_fiber *g_gen_driver = NULL; /* context to switch back to on yield */
+
 #ifdef _WIN32
 /* memmem is a glibc extension; provide a portable equivalent. */
 static void *sxl_memmem(const void *haystack, size_t haystack_len,
@@ -1813,6 +1831,7 @@ typedef struct {
     size_t   index;        /* for list/tuple/string/dict */
     sxl_i64  range_pos;    /* for ranges */
     bool     exhausted;
+    bool     gen_failed;   /* v1.37.0-wip: a generator resume raised */
 } IterState;
 
 static bool iter_init(SxlValue src, IterState *st) {
@@ -1820,10 +1839,16 @@ static bool iter_init(SxlValue src, IterState *st) {
     st->index = 0;
     st->range_pos = 0;
     st->exhausted = false;
+    st->gen_failed = false;
     if (src.kind == VAL_LIST || src.kind == VAL_TUPLE || src.kind == VAL_STRING ||
         src.kind == VAL_DICT || src.kind == VAL_SET) return true;
     if (src.kind == VAL_RANGE) {
         st->range_pos = src.u.obj->range_start;
+        return true;
+    }
+    /* v1.37.0-wip: generators iterate lazily, one resume per next() */
+    if (src.kind == VAL_CORO && src.u.obj->conc && src.u.obj->conc_kind == SXL_CONC_GEN) {
+        st->gen_failed = false;
         return true;
     }
     return false;
@@ -1848,6 +1873,19 @@ static bool iter_next(IterState *st, SxlValue *out) {
     if (s.kind == VAL_DICT) {
         if (st->index >= s.u.obj->key_count) { st->exhausted = true; return false; }
         *out = value_retain(s.u.obj->keys[st->index++]);
+        return true;
+    }
+    if (s.kind == VAL_CORO && s.u.obj->conc && s.u.obj->conc_kind == SXL_CONC_GEN) {
+        SxlGen *g = s.u.obj->conc;
+        SxlValue gitem = make_none();
+        bool gok = true;
+        SxlLoc gloc = {0};
+        if (!gen_resume(g, &gitem, gloc, &gok)) {
+            if (!gok) st->gen_failed = true;
+            st->exhausted = true;
+            return false;
+        }
+        *out = gitem;
         return true;
     }
     if (s.kind == VAL_RANGE) {
@@ -2164,6 +2202,24 @@ static SxlValue eval_node(AstNode *n, SxlEnv *env, bool *ok) {
                              n->u.call.kwargs, (int)n->u.call.kw_count, env, n->loc, ok);
         }
 
+        case AST_YIELD: {
+            /* v1.37.0-wip: suspend the generator fiber with the value */
+            if (!g_cur_gen) {
+                set_error(n->loc, "yield outside a generator");
+                *ok = false;
+                return make_none();
+            }
+            SxlValue yval = make_none();
+            if (n->u.await_expr.expr) {
+                yval = eval_node(n->u.await_expr.expr, env, ok);
+                if (!*ok) return make_none();
+            }
+            value_release(g_cur_gen->current);
+            g_cur_gen->current = yval;   /* ownership moves */
+            sxl_fiber_switch(g_gen_driver);
+            /* resumed by the next gen_resume() */
+            return make_none();
+        }
         case AST_AWAIT: {
             /* v1.28.0: await a coroutine - only meaningful inside an async
              * function body running under asyncio.run() (the body only
@@ -3438,6 +3494,33 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
         }
         /* v1.28.0: calling an async def produces a coroutine object - the
          * body runs only when awaited under asyncio.run() */
+        /* v1.37.0-wip: a generator function call returns a lazy generator */
+        if (fnode && stmts_have_yield(fnode->u.func.body)) {
+            SxlEnv *genv = env_new(env->globals);
+            genv->locals = scope_new(fn.u.obj->closure ? fn.u.obj->closure->locals : NULL);
+            size_t gstart = has_self ? 1 : 0;
+            if (has_self && fnode->u.func.param_count > 0)
+                scope_set(genv->locals, fnode->u.func.params[0], bound_self);
+            for (size_t gi = gstart; gi < fnode->u.func.param_count; gi++) {
+                if ((int)gi == fnode->u.func.vararg_index) continue;
+                int gidx = (int)gi - (int)gstart;
+                if (gidx < n_args) scope_set(genv->locals, fnode->u.func.params[gi], argvals[gidx]);
+                else if (fnode->u.func.defaults[gi]) {
+                    bool gdok;
+                    SxlValue gdv = eval_node(fnode->u.func.defaults[gi], fn.u.obj->closure ? fn.u.obj->closure : env, &gdok);
+                    scope_set(genv->locals, fnode->u.func.params[gi], gdv);
+                    value_release(gdv);
+                }
+            }
+            if (fnode->u.func.vararg_index >= 0) {
+                SxlValue lst = make_list();
+                size_t nnamed = fnode->u.func.param_count - gstart - 1;
+                for (size_t k = nnamed; k < (size_t)n_args; k++)
+                    list_push(lst, argvals[k]);
+                scope_set(genv->locals, fnode->u.func.params[fnode->u.func.vararg_index], lst);
+            }
+            return make_gen_value(fnode, genv);
+        }
         if (fnode && fnode->u.func.is_async) {
             SxlValue coro = sxl_conc_coro_from_call(fn, bound_self, has_self,
                                                     argvals, n_args,
@@ -3982,6 +4065,7 @@ static Flow eval_block(AstBlock *b, SxlEnv *env, bool *ok) {
                 iter_free(&st);
                 value_release(iter);
                 if (!*ok) return flow;
+                if (st.gen_failed) { *ok = false; return flow; }
                 if (s->u.for_stmt.else_branch) {
                     flow = eval_block(s->u.for_stmt.else_branch, env, ok);
                     if (!*ok || flow.kind != FLOW_NORMAL) return flow;
@@ -4465,7 +4549,11 @@ int sxl_eval_program(AstBlock *program, const char *file, SxlEvalResult *err) {
         bool has_vararg_def = false;
         for (size_t di = 0; di < program->count; di++) {
             AstNode *ds = program->items[di];
-            if (ds && ds->kind == AST_FUNC && ds->u.func.vararg_index >= 0) { has_vararg_def = true; break; }
+            if (ds && ds->kind == AST_FUNC &&
+                (ds->u.func.vararg_index >= 0 || stmts_have_yield(ds->u.func.body))) {
+                has_vararg_def = true;
+                break;
+            }
         }
         IrFunc *topfn = has_vararg_def ? NULL : sxl_ir_build_top(program);
         if (topfn && !sxl_ir_last_bail_why) {
@@ -6115,6 +6203,139 @@ static void coro_rec_free(SxlCoro *c) {
     free(c);
 }
 
+/* ============ v1.37.0-wip: generators (fiber-driven) ============
+ * Calling a function whose body contains `yield` returns a lazy generator
+ * value instead of running the body. Each resume enters the body's fiber
+ * (ucontext, shared with the coroutine runtime); `yield expr` stores the
+ * value and switches back to the driver fiber. The C recursion inside the
+ * fiber is preserved across switches, so loops/call state genuinely
+ * suspend. For-in drives it through IterState (lazy, Python-like). */
+static bool node_has_yield(AstNode *n);
+static bool stmts_have_yield(AstBlock *b);
+
+static void gen_entry(void *arg) {
+    SxlGen *g = arg;
+    bool ok = true;
+    sxl_rt_arena_enter();
+    Flow fl = eval_block(g->fnode->u.func.body, g->callenv, &ok);
+    sxl_rt_arena_leave();
+    (void)fl;
+    g->done = true;
+    if (!ok) {
+        if (!sxl_error_take(&g_err.loc, &g->error_msg))
+            g->error_msg = strdup("generator failed");
+        g->failed = true;
+        g_err.set = false;
+        free(g_err.msg);
+        g_err.msg = NULL;
+    }
+    sxl_fiber_switch(g_gen_driver);
+    /* not reached */
+}
+
+static bool gen_resume(SxlGen *g, SxlValue *out, SxlLoc loc, bool *ok) {
+    *ok = true;
+    if (g->done) return false;
+    if (g->failed) {
+        set_error(loc, "%s", g->error_msg ? g->error_msg : "generator failed");
+        *ok = false;
+        return false;
+    }
+    if (!g->started) {
+        g->started = true;
+        g->fiber = sxl_fiber_new(SXL_CORO_STACK_BYTES, gen_entry, g);
+        if (!g->fiber) {
+            set_error(loc, "cannot allocate generator stack");
+            *ok = false;
+            return false;
+        }
+    }
+    SxlGen *prev = g_cur_gen;
+    sxl_fiber *prevdrv = g_gen_driver;
+    g_cur_gen = g;
+    g_gen_driver = sxl_fiber_current();
+    if (!g_gen_driver) g_gen_driver = sxl_fiber_root();
+    sxl_fiber_switch(g->fiber);
+    g_cur_gen = prev;
+    g_gen_driver = prevdrv;
+    if (g->failed) {
+        set_error(loc, "%s", g->error_msg ? g->error_msg : "generator failed");
+        *ok = false;
+        return false;
+    }
+    if (g->done) return false;   /* body finished */
+    *out = value_retain(g->current);
+    return true;
+}
+
+static SxlValue make_gen_value(AstNode *fnode, SxlEnv *callenv) {
+    SxlGen *g = calloc(1, sizeof(SxlGen));
+    g->fnode = fnode;
+    g->callenv = callenv;
+    g->current = make_none();
+    SxlValue v = {0};
+    v.kind = VAL_CORO;
+    SxlObject *o = obj_new(VAL_CORO);
+    o->conc = g;
+    o->conc_kind = SXL_CONC_GEN;
+    v.u.obj = o;
+    return v;
+}
+
+/* scan a node tree for `yield` (nested defs own their own yields) */
+static bool node_has_yield(AstNode *n) {
+    if (!n) return false;
+    if (n->kind == AST_YIELD) return true;
+    if (n->kind == AST_FUNC || n->kind == AST_LAMBDA) return false;
+    switch (n->kind) {
+        case AST_BINOP: return node_has_yield(n->u.binop.lhs) || node_has_yield(n->u.binop.rhs);
+        case AST_LOGICAL: return node_has_yield(n->u.logical.lhs) || node_has_yield(n->u.logical.rhs);
+        case AST_UNARY: case AST_AWAIT: case AST_YIELD: return node_has_yield(n->u.await_expr.expr);
+        case AST_CALL: {
+            if (node_has_yield(n->u.call.callee)) return true;
+            for (size_t i = 0; i < n->u.call.arg_count; i++)
+                if (node_has_yield(n->u.call.args[i])) return true;
+            return false;
+        }
+        case AST_ASSIGN: return node_has_yield(n->u.assign.value);
+        case AST_AUGASSIGN: return node_has_yield(n->u.augassign.value);
+        case AST_EXPR_STMT: {
+            /* the wrapper holds the expression in u.block.body->items[0] */
+            AstBlock *bb = n->u.block.body;
+            return bb && bb->count > 0 && node_has_yield(bb->items[0]);
+        }
+        case AST_FOR: {
+            if (node_has_yield(n->u.for_stmt.iterable)) return true;
+            if (stmts_have_yield(n->u.for_stmt.body)) return true;
+            return stmts_have_yield(n->u.for_stmt.else_branch);
+        }
+        case AST_WHILE: {
+            if (node_has_yield(n->u.while_stmt.cond)) return true;
+            return stmts_have_yield(n->u.while_stmt.body);
+        }
+        case AST_IF: {
+            /* v1.37.0-wip: if/elif chains live in clauses[] (each clause is
+             * an AST_IF carrying u.ternary.cond + u.ternary.then_branch) */
+            for (size_t ci = 0; ci < n->u.if_stmt.clause_count; ci++) {
+                AstNode *cl = n->u.if_stmt.clauses[ci];
+                if (!cl) continue;
+                if (cl->u.ternary.cond && node_has_yield(cl->u.ternary.cond)) return true;
+                if (cl->u.ternary.then_branch &&
+                    stmts_have_yield((AstBlock *)cl->u.ternary.then_branch)) return true;
+            }
+            return stmts_have_yield(n->u.if_stmt.else_branch);
+        }
+        default: return false;
+    }
+}
+
+static bool stmts_have_yield(AstBlock *b) {
+    if (!b) return false;
+    for (size_t i = 0; i < b->count; i++)
+        if (node_has_yield(b->items[i])) return true;
+    return false;
+}
+
 static SxlValue make_coro_value(SxlCoro *c) {
     SxlValue v = {0};
     v.kind = VAL_CORO;
@@ -6352,7 +6573,7 @@ static void sched_run_ready(void) {
  * the scheduler and back. */
 static SxlValue sxl_conc_await_value(SxlValue x, SxlLoc loc, bool *ok) {
     *ok = true;
-    if (x.kind != VAL_CORO || !x.u.obj->conc) {
+    if (x.kind != VAL_CORO || !x.u.obj->conc || x.u.obj->conc_kind != SXL_CONC_CORO) {
         set_error(loc, "await expects a coroutine (async def call, asyncio.sleep or asyncio.gather)");
         *ok = false;
         return make_none();
@@ -6829,6 +7050,15 @@ void sxl_conc_threads_wait_all(void) {
 
 void sxl_conc_release_object(void *conc, int kind) {
     if (!conc) return;
+    if (kind == SXL_CONC_GEN) {
+        SxlGen *g = conc;
+        if (g->fiber) sxl_fiber_destroy(g->fiber);
+        value_release(g->current);
+        if (g->callenv) env_free(g->callenv);
+        free(g->error_msg);
+        free(g);
+        return;
+    }
     if (kind == SXL_CONC_LOCK) {
         SxlLockRec *l = conc;
         sxl_smutex_free(l->mu);

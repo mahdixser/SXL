@@ -1272,6 +1272,18 @@ static AstNode *parse_postfix(Parser *p) {
 
 static AstNode *parse_unary(Parser *p) {
     const SxlToken *t = peek(p);
+    if (t->kind == T_YIELD) {
+        /* v1.37.0-wip: `yield <expr>` / bare `yield` - suspends the
+         * generator fiber with the value; resumes with None */
+        advance(p);
+        AstNode *yv = NULL;
+        if (!check(p, T_NEWLINE) && !check(p, T_RPAREN) && !check(p, T_RBRACKET) &&
+            !check(p, T_COMMA) && !check(p, T_SEMI) && !check(p, T_COLON) && !check(p, T_EOF))
+            yv = parse_expr(p);
+        AstNode *yn = ast_alloc(p->arena, AST_YIELD, t->loc);
+        yn->u.await_expr.expr = yv;   /* single-expression field, like await */
+        return yn;
+    }
     if (t->kind == T_AWAIT) {
         /* v1.28.0: `await <expr>` - binds like the other unary prefixes */
         advance(p);

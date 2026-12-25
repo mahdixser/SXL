@@ -1,0 +1,75 @@
+# v1.37.0-wip: generators - `yield` suspends the body in a fiber and for-in
+# resumes it lazily. Loops/call state genuinely suspend (the C stack inside
+# the fiber is preserved), so a generator can yield mid-loop and continue.
+# The IR bails for generator functions; modules containing one run on the
+# evaluator, so every backend sees the same semantics.
+
+results = [0, 0]
+
+def expect(name, actual, expected):
+    if actual == expected:
+        results[0] = results[0] + 1
+    else:
+        print("FAIL:", name, "expected", expected, "got", actual)
+        results[1] = results[1] + 1
+
+def counter(n):
+    i = 0
+    while i < n:
+        yield i
+        i += 1
+total = 0
+for x in counter(5):
+    total += x
+expect("counter sum", total, 10)
+
+def fib(n):
+    a, b = 0, 1
+    k = 0
+    while k < n:
+        yield a
+        a, b = b, a + b
+        k += 1
+out = []
+for v in fib(8):
+    out.append(v)
+expect("fib lazy", out, [0, 1, 1, 2, 3, 5, 8, 13])
+
+def g3():
+    yield 1
+    yield 2
+    yield 3
+s = 0
+for y in g3():
+    s += y
+expect("bare yields", s, 6)
+
+def hello():
+    yield "salam"
+    yield "dunya"
+w = []
+for t in hello():
+    w.append(t)
+expect("strings", w, ["salam", "dunya"])
+
+def iff(a):
+    if a > 0:
+        yield "pos"
+    else:
+        yield "neg"
+expect("yield in if", [v for v in iff(3)][0], "pos")
+expect("yield in if neg", [v for v in iff(-1)][0], "neg")
+
+def with_args(a, b):
+    yield a * 10 + b
+expect("gen args", [v for v in with_args(2, 3)][0], 23)
+
+def once():
+    if True:
+        yield 99
+expect("nested if yield", [v for v in once()][0], 99)
+
+if results[1] == 0:
+    print("PASS")
+else:
+    print("FAILED", results[1])

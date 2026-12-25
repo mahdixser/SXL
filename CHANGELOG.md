@@ -4,6 +4,23 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.37.0-wip] - 2026-12-25 (part 2)
+
+### language completion round 2: generators (yield)
+
+- **`yield` / generators**: calling a function whose body contains `yield`
+  returns a lazy generator value. Each resume enters the body's ucontext
+  fiber (shared with the coroutine runtime); `yield expr` stores the value
+  and switches back to the driver fiber, so loops and call state genuinely
+  suspend mid-body (Fibonacci generators, yield inside if/while, generator
+  arguments all work). for-in drives it lazily through IterState; a resume
+  failure surfaces as a for-loop error. Generator functions (and modules
+  containing one) run on the evaluator; the IR bails explicitly.
+  Known v1 limits: bare `yield` yields None, no `send()`, no generator
+  expressions, `next(g)` comes with the builtin round. tests/
+  test_v140_gen.sx.
+- Suite: 83 PASS / 0 FAIL.
+
 ## [1.37.0-wip] - 2026-12-25
 
 ### language completion round 1: *args, super(), arbitrary-precision integers

@@ -55,6 +55,7 @@ typedef enum {
     T_PASS,         /* keyword pass                                 */
     T_BREAK,        /* keyword break                                */
     T_CONTINUE,     /* keyword continue                             */
+    T_YIELD,        /* keyword yield (generator suspension)         */
     T_ASYNC,        /* keyword async                                */
     T_AWAIT,        /* keyword await                                */
     T_TRY,          /* keyword try                                  */
