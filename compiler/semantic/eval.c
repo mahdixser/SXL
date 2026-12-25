@@ -1018,6 +1018,13 @@ void sxl_value_str(SxlValue v, char **out, size_t *out_len, size_t *out_cap, boo
 static void sxl_value_str_inner(SxlValue v, char **out, size_t *out_len, size_t *out_cap, bool repr) {
     switch (v.kind) {
         case VAL_NONE:    str_append_c(out, out_len, out_cap, "None"); return;
+        case VAL_BIG: {
+            /* sign marker '+' is internal - only a real minus prints */
+            const char *s = v.u.obj->str;
+            size_t st = s[0] == '-' ? 0 : 1;
+            str_append(out, out_len, out_cap, s + st, v.u.obj->str_len - st);
+            return;
+        }
         case VAL_BOOL:    str_append_c(out, out_len, out_cap, v.u.b ? "True" : "False"); return;
         case VAL_INT:     str_append_int(out, out_len, out_cap, v.u.i); return;
         case VAL_FLOAT:   str_append_float(out, out_len, out_cap, v.u.f); return;
@@ -1172,6 +1179,12 @@ static bool is_truthy(SxlValue v) {
         case VAL_NONE:    return false;
         case VAL_BOOL:    return v.u.b;
         case VAL_INT:     return v.u.i != 0;
+        case VAL_BIG: {
+            const char *s = v.u.obj->str;
+            for (size_t k = 1; k < v.u.obj->str_len; k++)
+                if (s[k] != '0') return true;
+            return false;
+        }
         case VAL_FLOAT:   return v.u.f != 0.0;
         case VAL_STRING:  return v.u.obj->str_len > 0;
         case VAL_LIST: case VAL_TUPLE: return v.u.obj->list_count > 0;
@@ -1182,6 +1195,11 @@ static bool is_truthy(SxlValue v) {
 }
 
 static bool value_equals(SxlValue a, SxlValue b, bool *ok) {
+    /* v1.37.0-wip: bigints compare equal to ints by value */
+    if (a.kind == VAL_BIG || b.kind == VAL_BIG) {
+        *ok = true;
+        return sxl_big_cmp(a, b) == 0;
+    }
     *ok = true;
     if (a.kind != b.kind) {
         /* int/float equality allowed */
@@ -1259,6 +1277,9 @@ static bool value_equals(SxlValue a, SxlValue b, bool *ok) {
 
 static int value_cmp(SxlValue a, SxlValue b, bool *ok) {
     *ok = true;
+    /* v1.37.0-wip: bigints order correctly against ints and bigints */
+    if (a.kind == VAL_BIG || b.kind == VAL_BIG)
+        return sxl_big_cmp(a, b);
     if (a.kind == VAL_INT && b.kind == VAL_INT) {
         if (a.u.i < b.u.i) return -1; if (a.u.i > b.u.i) return 1; return 0;
     }
@@ -1282,6 +1303,341 @@ static int value_cmp(SxlValue a, SxlValue b, bool *ok) {
 }
 
 /* ---------- arithmetic ---------- */
+
+/* ============ v1.37.0-wip: VAL_BIG - arbitrary-precision integers ============
+ * Decimal sign-magnitude on the object's string storage: str[0] is the sign
+ * ('+' or '-') followed by the magnitude digits, no leading zeros. Produced
+ * by integer ** on i64 overflow (Python-style exact bigints); supports
+ * + - * // % ** equality ordering and printing. Division mirrors the typed
+ * ops: // truncates like OP_FLOORDIV_I, % is floor-corrected like OP_MOD_I. */
+static SxlValue big_from_parts(const char *mag, size_t n, bool neg) {
+    size_t start = 0;
+    while (start + 1 < n && mag[start] == '0') start++;
+    size_t dn = n - start;
+    if (dn == 1 && mag[start] == '0') neg = false;
+    SxlValue v = {0};
+    v.kind = VAL_BIG;
+    v.u.obj = obj_new(VAL_BIG);
+    char *s = malloc(dn + 2);
+    s[0] = neg ? '-' : '+';
+    memcpy(s + 1, mag + start, dn);
+    s[dn + 1] = 0;
+    v.u.obj->str = s;
+    v.u.obj->str_len = dn + 1;
+    return v;
+}
+
+static SxlValue big_from_i64(sxl_i64 x) {
+    bool neg = x < 0;
+    unsigned long long m = neg ? (unsigned long long)(-(x + 1)) + 1ULL : (unsigned long long)x;
+    char buf[24];
+    int n = 0;
+    if (!m) buf[n++] = '0';
+    while (m) { buf[n++] = (char)('0' + (int)(m % 10)); m /= 10; }
+    char mag[24];
+    for (int i = 0; i < n; i++) mag[i] = buf[n - 1 - i];
+    return big_from_parts(mag, (size_t)n, neg);
+}
+
+static SxlValue big_neg(SxlValue v) {
+    const char *s = v.u.obj->str;
+    bool zero = v.u.obj->str_len == 2 && s[1] == '0';
+    SxlValue r = {0};
+    r.kind = VAL_BIG;
+    r.u.obj = obj_new(VAL_BIG);
+    char *ns = malloc(v.u.obj->str_len + 1);
+    ns[0] = (s[0] == '-') ? '+' : (zero ? '+' : '-');
+    memcpy(ns + 1, s + 1, v.u.obj->str_len - 1);
+    ns[v.u.obj->str_len] = 0;
+    r.u.obj->str = ns;
+    r.u.obj->str_len = v.u.obj->str_len;
+    return r;
+}
+
+static void big_parts(SxlValue v, const char **mag, size_t *n, bool *neg) {
+    const char *s = v.u.obj->str;
+    *neg = s[0] == '-';
+    *mag = s + 1;
+    *n = v.u.obj->str_len - 1;
+}
+
+static int cmp_mag(const char *x, size_t nx, const char *y, size_t ny) {
+    while (nx > 1 && *x == '0') { x++; nx--; }
+    while (ny > 1 && *y == '0') { y++; ny--; }
+    if (nx != ny) return nx < ny ? -1 : 1;
+    int c = memcmp(x, y, nx);
+    return c < 0 ? -1 : (c > 0 ? 1 : 0);
+}
+
+static char *add_mag(const char *x, size_t nx, const char *y, size_t ny, size_t *outn) {
+    size_t n = (nx > ny ? nx : ny) + 1;
+    char *z = calloc(n + 1, 1);
+    int carry = 0;
+    for (size_t k = 0; k < n; k++) {
+        int d = carry;
+        if (k < nx) d += x[nx - 1 - k] - '0';
+        if (k < ny) d += y[ny - 1 - k] - '0';
+        z[n - 1 - k] = (char)('0' + d % 10);
+        carry = d / 10;
+    }
+    size_t lead = 0;
+    while (lead + 1 < n && z[lead] == '0') lead++;
+    *outn = n - lead;
+    memmove(z, z + lead, *outn + 1);
+    return z;
+}
+
+/* z = x - y; requires |x| >= |y| */
+static char *sub_mag(const char *x, size_t nx, const char *y, size_t ny, size_t *outn) {
+    char *z = calloc(nx + 1, 1);
+    int borrow = 0;
+    for (size_t k = 0; k < nx; k++) {
+        int d = x[nx - 1 - k] - '0' - borrow;
+        if (k < ny) d -= y[ny - 1 - k] - '0';
+        if (d < 0) { d += 10; borrow = 1; } else borrow = 0;
+        z[nx - 1 - k] = (char)('0' + d);
+    }
+    size_t lead = 0;
+    while (lead + 1 < nx && z[lead] == '0') lead++;
+    *outn = nx - lead;
+    memmove(z, z + lead, *outn + 1);
+    return z;
+}
+
+static char *mul_mag(const char *x, size_t nx, const char *y, size_t ny, size_t *outn) {
+    size_t n = nx + ny;
+    int *acc = calloc(n, sizeof(int));
+    for (size_t i = 0; i < nx; i++) {
+        int xi = x[nx - 1 - i] - '0';
+        for (size_t j = 0; j < ny; j++)
+            acc[i + j] += xi * (y[ny - 1 - j] - '0');
+    }
+    for (size_t k = 0; k + 1 < n; k++) {
+        acc[k + 1] += acc[k] / 10;
+        acc[k] %= 10;
+    }
+    char *z = malloc(n + 1);
+    for (size_t k = 0; k < n; k++) z[k] = (char)('0' + acc[n - 1 - k]);
+    z[n] = 0;
+    free(acc);
+    size_t lead = 0;
+    while (lead + 1 < n && z[lead] == '0') lead++;
+    *outn = n - lead;
+    memmove(z, z + lead, *outn + 1);
+    return z;
+}
+
+/* truncating long division: |x| = q*|y| + r, 0 <= r < |y| */
+static void divmod_mag(const char *x, size_t nx, const char *y, size_t ny,
+                       char **qout, size_t *qn, char **rout, size_t *rn) {
+    char *q = calloc(nx + 2, 1);
+    size_t qi = 0;
+    char *rem = malloc(2);
+    rem[0] = '0';
+    size_t rn2 = 1;
+    for (size_t k = 0; k < nx; k++) {
+        char *t = malloc(rn2 + 2);
+        memcpy(t, rem, rn2);
+        t[rn2] = x[k];
+        t[rn2 + 1] = 0;
+        free(rem);
+        rem = t;
+        rn2++;
+        size_t ls = 0;
+        while (ls + 1 < rn2 && rem[ls] == '0') ls++;
+        if (ls) { memmove(rem, rem + ls, rn2 - ls + 1); rn2 -= ls; }
+        int d = 0;
+        while (d < 9 && cmp_mag(rem, rn2, y, ny) >= 0) {
+            size_t nn;
+            char *ns = sub_mag(rem, rn2, y, ny, &nn);
+            free(rem);
+            rem = ns;
+            rn2 = nn;
+            d++;
+        }
+        q[qi++] = (char)('0' + d);
+    }
+    size_t ql = 0;
+    while (ql + 1 < qi && q[ql] == '0') ql++;
+    memmove(q, q + ql, qi - ql + 1);
+    *qout = q;
+    *qn = qi - ql;
+    *rout = rem;
+    *rn = rn2;
+}
+
+static SxlValue big_addsub(SxlValue a, SxlValue b, bool add) {
+    const char *am, *bm;
+    size_t an, bn;
+    bool aneg, bneg;
+    big_parts(a, &am, &an, &aneg);
+    big_parts(b, &bm, &bn, &bneg);
+    bool bsign = add ? bneg : !bneg;
+    char *z;
+    size_t zn;
+    bool neg;
+    if (aneg == bsign) {
+        z = add_mag(am, an, bm, bn, &zn);
+        neg = aneg;
+    } else {
+        int c = cmp_mag(am, an, bm, bn);
+        if (c == 0) return big_from_i64(0);
+        if (c > 0) { z = sub_mag(am, an, bm, bn, &zn); neg = aneg; }
+        else { z = sub_mag(bm, bn, am, an, &zn); neg = bsign; }
+    }
+    SxlValue r = big_from_parts(z, zn, neg);
+    free(z);
+    return r;
+}
+
+static SxlValue big_mul_val(SxlValue a, SxlValue b) {
+    const char *am, *bm;
+    size_t an, bn;
+    bool aneg, bneg;
+    big_parts(a, &am, &an, &aneg);
+    big_parts(b, &bm, &bn, &bneg);
+    if ((an == 1 && am[0] == '0') || (bn == 1 && bm[0] == '0')) return big_from_i64(0);
+    size_t zn;
+    char *z = mul_mag(am, an, bm, bn, &zn);
+    SxlValue r = big_from_parts(z, zn, aneg != bneg);
+    free(z);
+    return r;
+}
+
+static SxlValue big_divmod_val(SxlValue a, SxlValue b, bool want_mod, SxlLoc loc, bool *ok) {
+    const char *am, *bm;
+    size_t an, bn;
+    bool aneg, bneg;
+    big_parts(a, &am, &an, &aneg);
+    big_parts(b, &bm, &bn, &bneg);
+    if (bn == 1 && bm[0] == '0') {
+        set_error(loc, "Division by zero");
+        *ok = false;
+        return make_none();
+    }
+    char *qm, *rm;
+    size_t qn, rn;
+    divmod_mag(am, an, bm, bn, &qm, &qn, &rm, &rn);
+    SxlValue r;
+    if (want_mod) {
+        /* mirror OP_MOD_I: truncating remainder with sign of a, then
+         * floor-corrected so the result carries the sign of b */
+        bool rzero = rn == 1 && rm[0] == '0';
+        bool rneg = aneg && !rzero;
+        if (rneg && !bneg) {
+            size_t nn;
+            char *z = sub_mag(bm, bn, rm, rn, &nn);
+            free(rm);
+            rm = z;
+            rn = nn;
+            rneg = false;
+        } else if (!rneg && bneg && !rzero) {
+            size_t nn;
+            char *z = sub_mag(bm, bn, rm, rn, &nn);
+            free(rm);
+            rm = z;
+            rn = nn;
+            rneg = true;
+        }
+        r = big_from_parts(rm, rn, rneg);
+    } else {
+        r = big_from_parts(qm, qn, aneg != bneg);
+    }
+    free(qm);
+    free(rm);
+    return r;
+}
+
+int sxl_big_cmp(SxlValue a, SxlValue b) {
+    SxlValue A = a.kind == VAL_BIG ? a : big_from_i64(a.kind == VAL_BOOL ? (sxl_i64)a.u.b : a.u.i);
+    SxlValue B = b.kind == VAL_BIG ? b : big_from_i64(b.kind == VAL_BOOL ? (sxl_i64)b.u.b : b.u.i);
+    const char *am, *bm;
+    size_t an, bn;
+    bool aneg, bneg;
+    big_parts(A, &am, &an, &aneg);
+    big_parts(B, &bm, &bn, &bneg);
+    int r;
+    if (aneg != bneg) r = aneg ? -1 : 1;
+    else {
+        int c = cmp_mag(am, an, bm, bn);
+        r = aneg ? -c : c;
+    }
+    if (a.kind != VAL_BIG) value_release(A);
+    if (b.kind != VAL_BIG) value_release(B);
+    return r;
+}
+
+SxlValue sxl_big_pow_i64(sxl_i64 base, sxl_i64 ey) {
+    SxlValue acc = big_from_i64(1);
+    SxlValue b = big_from_i64(base);
+    while (ey > 0) {
+        if (ey & 1) { SxlValue t = big_mul_val(acc, b); value_release(acc); acc = t; }
+        ey >>= 1;
+        if (ey > 0) { SxlValue t = big_mul_val(b, b); value_release(b); b = t; }
+    }
+    value_release(b);
+    return acc;
+}
+
+SxlValue sxl_big_arith(BinOpKind op, SxlValue a, SxlValue b, SxlLoc loc, bool *ok) {
+    *ok = true;
+    SxlValue A = a.kind == VAL_BIG ? a : big_from_i64(a.kind == VAL_BOOL ? (sxl_i64)a.u.b : a.u.i);
+    SxlValue B = b.kind == VAL_BIG ? b : big_from_i64(b.kind == VAL_BOOL ? (sxl_i64)b.u.b : b.u.i);
+    bool tmpA = a.kind != VAL_BIG, tmpB = b.kind != VAL_BIG;
+    SxlValue r;
+    switch (op) {
+        case BIN_ADD: r = big_addsub(A, B, true); break;
+        case BIN_SUB: r = big_addsub(A, B, false); break;
+        case BIN_MUL: r = big_mul_val(A, B); break;
+        case BIN_FLOORDIV: r = big_divmod_val(A, B, false, loc, ok); break;
+        case BIN_MOD: r = big_divmod_val(A, B, true, loc, ok); break;
+        case BIN_POW: {
+            /* exponent must fit i64 and be non-negative */
+            const char *bm;
+            size_t bn;
+            bool bneg;
+            big_parts(B, &bm, &bn, &bneg);
+            if (bneg || bn > 18) {
+                set_error(loc, "Integer ** exponent too large");
+                *ok = false;
+                r = make_none();
+                break;
+            }
+            sxl_i64 ey = 0;
+            for (size_t k = 0; k < bn; k++) ey = ey * 10 + (bm[k] - '0');
+            /* square-and-multiply with a BIG base */
+            SxlValue acc = big_from_i64(1);
+            SxlValue bas = big_from_i64(0);
+            const char *am2;
+            size_t an2;
+            bool aneg2;
+            big_parts(A, &am2, &an2, &aneg2);
+            value_release(bas);
+            {
+                char *mcopy = malloc(an2 + 1);
+                memcpy(mcopy, am2, an2);
+                mcopy[an2] = 0;
+                bas = big_from_parts(mcopy, an2, aneg2);
+                free(mcopy);
+            }
+            while (ey > 0) {
+                if (ey & 1) { SxlValue t = big_mul_val(acc, bas); value_release(acc); acc = t; }
+                ey >>= 1;
+                if (ey > 0) { SxlValue t = big_mul_val(bas, bas); value_release(bas); bas = t; }
+            }
+            value_release(bas);
+            r = acc;
+            break;
+        }
+        default:
+            set_error(loc, "Unsupported operator on big integers");
+            *ok = false;
+            r = make_none();
+    }
+    if (tmpA) value_release(A);
+    if (tmpB) value_release(B);
+    return r;
+}
 
 static SxlValue arith(BinOpKind op, SxlValue a, SxlValue b, SxlLoc loc, bool *ok) {
     *ok = true;
@@ -1360,6 +1716,11 @@ static SxlValue arith(BinOpKind op, SxlValue a, SxlValue b, SxlLoc loc, bool *ok
         return out;
     }
 
+    /* v1.37.0-wip: arbitrary-precision integers take over when either side
+     * is a VAL_BIG (produced by ** overflow) */
+    if (a.kind == VAL_BIG || b.kind == VAL_BIG)
+        return sxl_big_arith(op, a, b, loc, ok);
+
     /* Numeric ops. Promote bool->int, int->float as needed. */
     bool both_int = (a.kind == VAL_INT || a.kind == VAL_BOOL) &&
                     (b.kind == VAL_INT || b.kind == VAL_BOOL);
@@ -1387,15 +1748,15 @@ static SxlValue arith(BinOpKind op, SxlValue a, SxlValue b, SxlLoc loc, bool *ok
                 /* v1.34.0: exact integer pow - double pow() rounded 2**100
                  * silently; now multiplies in u64 with overflow detection */
                 if (y < 0) return make_float(pow((double)x, (double)y));
-                if (y > 64) { set_error(loc, "Integer ** overflow (exponent %lld)", (long long)y); *ok = false; return make_none(); }
+                if (y > 64) { return sxl_big_pow_i64(x, y); }   /* v1.37.0-wip: exact bigint instead of an error */
                 unsigned long long acc = 1, base = (unsigned long long)(x < 0 ? -(unsigned long long)x : (unsigned long long)x);
                 bool neg = (x < 0) && (y % 2 == 1);
                 for (sxl_i64 k = 0; k < y; k++) {
                     unsigned long long ov = 0;
-                    if (__builtin_mul_overflow(acc, base, &ov)) { set_error(loc, "Integer ** overflow (i64 range)"); *ok = false; return make_none(); }
+                    if (__builtin_mul_overflow(acc, base, &ov)) { return sxl_big_pow_i64(x, y); }
                     acc = ov;
                 }
-                if (acc > 0x7fffffffffffffffULL && !(neg && acc == 0x8000000000000000ULL)) { set_error(loc, "Integer ** overflow (i64 range)"); *ok = false; return make_none(); }
+                if (acc > 0x7fffffffffffffffULL && !(neg && acc == 0x8000000000000000ULL)) { return sxl_big_pow_i64(x, y); }
                 sxl_i64 r = neg ? -(sxl_i64)acc : (sxl_i64)acc;
                 return make_int(r);
             }
@@ -1702,6 +2063,7 @@ static SxlValue eval_node(AstNode *n, SxlEnv *env, bool *ok) {
             switch (n->u.unary.op) {
                 case UN_NEG:
                     if (v.kind == VAL_INT) out = make_int(-v.u.i);
+                    else if (v.kind == VAL_BIG) out = big_neg(v);
                     else if (v.kind == VAL_FLOAT) out = make_float(-v.u.f);
                     else if (v.kind == VAL_BOOL) out = make_int(-(sxl_i64)v.u.b);
                     else { set_error(n->loc, "Cannot negate value"); *ok = false; out = make_none(); }
@@ -4253,6 +4615,7 @@ SxlValue sxl_rt_unary(int op, SxlValue v, SxlLoc loc, bool *ok) {
     switch ((UnaryOpKind)op) {
         case UN_NEG:
             if (v.kind == VAL_INT) return make_int(-v.u.i);
+            if (v.kind == VAL_BIG) return big_neg(v);
             if (v.kind == VAL_FLOAT) return make_float(-v.u.f);
             if (v.kind == VAL_BOOL) return make_int(-(sxl_i64)v.u.b);
             *ok = false; return make_none();
@@ -6627,6 +6990,7 @@ static const char *sxl_val_kind_name(SxlValue v) {
         case VAL_DICT:    return "dict";
         case VAL_SET:     return "set";
         case VAL_RANGE:   return "range";
+        case VAL_BIG:     return "int";   /* Python: 2**100 is still an int */
         case VAL_INSTANCE: {
             if (v.u.obj->cls) {
                 SxlValue tag;

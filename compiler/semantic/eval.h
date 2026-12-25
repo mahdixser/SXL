@@ -42,6 +42,7 @@ typedef enum {
     VAL_CLASS,      /* class object */
     VAL_INSTANCE,   /* instance of a class */
     VAL_RANGE,      /* lazy range iterable */
+    VAL_BIG,        /* v1.37.0-wip: arbitrary-precision integer (decimal string) */
     VAL_MODULE,     /* imported module namespace */
     VAL_ITER,       /* generic iterator wrapper */
     /* v1.28.0 concurrency */
@@ -192,3 +193,10 @@ void sxl_value_str(SxlValue v, char **out, size_t *out_len, size_t *out_cap, boo
 void sxl_conc_release_object(void *conc, int kind);
 
 #endif /* SXL_EVAL_H */
+
+/* v1.37.0-wip: arbitrary-precision integers (VAL_BIG) - decimal
+ * sign-magnitude. Produced by integer ** on i64 overflow; supports
+ * + - * // % ** equality ordering and printing. */
+SxlValue sxl_big_arith(BinOpKind op, SxlValue a, SxlValue b, SxlLoc loc, bool *ok);
+SxlValue sxl_big_pow_i64(sxl_i64 base, sxl_i64 ey);
+int sxl_big_cmp(SxlValue a, SxlValue b);   /* -1/0/1, mixes BIG and INT/BOOL */

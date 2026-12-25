@@ -4,6 +4,33 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.37.0-wip] - 2026-12-25
+
+### language completion round 1: *args, super(), arbitrary-precision integers
+
+- **`*args` (vararg parameters)**: `def f(a, *rest)` collects the extra
+  positional arguments as a list - in plain functions, methods and class
+  `__init__`, mixed with defaults. The IR bails to the evaluator for
+  vararg functions (and for any module containing one), keeping semantics
+  exact on every backend. tests/test_v137_args.sx.
+- **`super().method(args)`**: lexical-class base-chain resolution - the
+  method object carries its DEFINING class (tagged at class creation,
+  inherited copies keep the base's tag), so an inherited method's super()
+  resolves against its own class exactly like Python; super() inside
+  `__init__` chains construction; chained A->B->C super calls work. The
+  IR bails to the evaluator for functions calling super(). tests/
+  test_v138_super.sx.
+- **arbitrary-precision integers (VAL_BIG)**: integer `**` overflowing the
+  i64 range now produces an exact bigint (decimal sign-magnitude) instead
+  of an error - `2 ** 100` is exactly 1267650600228229401496703205376 on
+  the evaluator, the VM and the JIT (`**` always lowers to the shared
+  dynamic binop). Arithmetic (+ - * // % **), unary minus, equality,
+  ordering and printing all work; // mirrors OP_FLOORDIV_I (truncating)
+  and % mirrors OP_MOD_I (floor-corrected). Known limitation: big integer
+  LITERALS in source are still i64 (build bigs arithmetically).
+  tests/test_v139_bigint.sx.
+- Suite: 82 PASS / 0 FAIL.
+
 ## [1.36.0-wip] - 2026-12-24
 
 ### second audit round: formatter stack overflow, DCE vs OP_SLICE, parity, fail-closed security

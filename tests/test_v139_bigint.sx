@@ -1,0 +1,38 @@
+# v1.37.0-wip: arbitrary-precision integers - integer ** overflowing the
+# i64 range now produces an exact VAL_BIG on every backend (evaluator, VM
+# and JIT all route ** through the shared sxl_rt_arith) instead of an
+# error. Arithmetic (+ - * // % **), equality and ordering work; values
+# print exactly. Big integer LITERALS in source are not supported yet
+# (the lexer stores i64) - tests build bigs arithmetically, like
+# p == 2 ** 100 rather than comparing against a 31-digit literal.
+
+results = [0, 0]
+
+def expect(name, actual, expected):
+    if actual == expected:
+        results[0] = results[0] + 1
+    else:
+        print("FAIL:", name, "expected", expected, "got", actual)
+        results[1] = results[1] + 1
+
+p = 2 ** 100
+expect("pow exact", p == 2 ** 100, True)
+expect("pow times", p * 2, 2 ** 101)
+expect("pow plus", p + 1, 2 ** 100 + 1)
+expect("pow minus", p - 1, 2 ** 100 - 1)
+expect("pow floordiv", p // 3, 2 ** 100 // 3)
+expect("pow mod", p % 7, 2)
+expect("pow neg base", (-2) ** 101, -(2 ** 101))
+expect("pow cmp gt", p > 2, True)
+expect("pow cmp lt", p < 2 ** 101, True)
+expect("small pow stays int", 2 ** 10, 1024)
+expect("mixed big int", 2 ** 100 + 1 == 2 ** 100 + 1, True)
+expect("big vs int lt", 2 ** 100 > 10 ** 18, True)
+expect("chained", (10 ** 30 // 3) * 3 + 10 ** 30 % 3, 10 ** 30)
+expect("neg floordiv big", (-(2 ** 101)) // 4, -(2 ** 99))
+expect("func returns big", (lambda: 3 ** 41)(), 3 ** 41)
+
+if results[1] == 0:
+    print("PASS")
+else:
+    print("FAILED", results[1])

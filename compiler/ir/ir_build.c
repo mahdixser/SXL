@@ -235,6 +235,9 @@ static IrRegKind infer_expr(Builder *b, AstNode *e, s8 *elem_out) {
         }
         case AST_BINOP: {
             if (e->u.binop.op == BIN_DIV) return RK_F64;   /* int/int -> float, matches evaluator */
+            /* v1.37.0-wip: ** can overflow to an exact bigint (VAL_BIG) -
+             * its result is a dynamic OBJ on every path */
+            if (e->u.binop.op == BIN_POW) return RK_OBJ;
             IrRegKind l = infer_expr(b, e->u.binop.lhs, NULL);
             IrRegKind r = infer_expr(b, e->u.binop.rhs, NULL);
             return merge_kind(l, r);
@@ -1461,6 +1464,7 @@ static V emit_expr(Builder *b, AstNode *e) {
             V r = emit_expr(b, e->u.binop.rhs);
             /* dynamic fallback when either side is OBJ */
             if (l.k == RK_OBJ || r.k == RK_OBJ || want == RK_OBJ) {
+            bin_dyn_fallback:;
                 s32 lo = l.k == RK_OBJ ? l.r : -1, ro = r.k == RK_OBJ ? r.r : -1;
                 if (lo < 0) { V t = tempv(b, RK_OBJ); emit(b, OP_BOX, l.k, t.r, l.r, 0, 0, 0, e->loc.line); lo = t.r; }
                 if (ro < 0) { V t = tempv(b, RK_OBJ); emit(b, OP_BOX, r.k, t.r, r.r, 0, 0, 0, e->loc.line); ro = t.r; }
@@ -1482,6 +1486,10 @@ static V emit_expr(Builder *b, AstNode *e) {
                 emit(b, OP_DIV_F, RK_F64, out.r, lf, rf, 0, 0, e->loc.line);
                 return out;
             }
+            /* v1.37.0-wip: ** always lowers to the dynamic binop so an
+             * i64 overflow can promote to an exact bigint (VAL_BIG) on
+             * every backend through the shared sxl_rt_arith */
+            if (op == BIN_POW) goto bin_dyn_fallback;
             if (l.k == RK_I64 && r.k == RK_I64) {
                 IrOp table[] = { OP_ADD_I, OP_SUB_I, OP_MUL_I, OP_FLOORDIV_I, OP_MOD_I, OP_POW_I,
                                  OP_AND_I, OP_OR_I, OP_XOR_I, OP_SHL_I, OP_SHR_I };
