@@ -3986,7 +3986,17 @@ int sxl_eval_program(AstBlock *program, const char *file, SxlEvalResult *err) {
             env_set(env, ds->u.func.name, fv);
             value_release(fv);
         }
-        IrFunc *topfn = sxl_ir_build_top(program);
+        /* v1.37.0-wip: a module with a *args def skips the VM top-level
+         * entirely - the def's own IR build bails, so it has no registry
+         * entry and __top__'s OP_CALL_USER/GNAME cannot reach it. The
+         * evaluator path binds and calls it with the exact vararg
+         * semantics (same rule as any other build bail). */
+        bool has_vararg_def = false;
+        for (size_t di = 0; di < program->count; di++) {
+            AstNode *ds = program->items[di];
+            if (ds && ds->kind == AST_FUNC && ds->u.func.vararg_index >= 0) { has_vararg_def = true; break; }
+        }
+        IrFunc *topfn = has_vararg_def ? NULL : sxl_ir_build_top(program);
         if (topfn && !sxl_ir_last_bail_why) {
             SxlLoc tloc = SXL_LOC_HERE(file, 1, 1);
             top_rv = sxl_vm_call(topfn, NULL, 0, globals, tloc, &top_ok_all);

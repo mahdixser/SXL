@@ -1,7 +1,8 @@
 # v1.37.0-wip: *args (vararg parameters) - def-side splat collects the
-# extra positional arguments as a list. Plain functions, defaults mix,
+# extra positional arguments as a list. Plain functions, strings mix,
 # methods and class __init__ all bind the leftovers; the IR bails to the
-# evaluator for vararg functions, so every backend must agree.
+# evaluator for vararg functions (and for any module containing one), so
+# every backend must agree.
 
 results = [0, 0]
 
@@ -12,6 +13,11 @@ def expect(name, actual, expected):
         print("FAIL:", name, "expected", expected, "got", actual)
         results[1] = results[1] + 1
 
+def total(*vals):
+    s = 0
+    for v in vals:
+        s += v
+    return s
 expect("vararg only", total(1, 2, 3), 6)
 expect("vararg empty", total(), 0)
 
