@@ -221,6 +221,7 @@ static SxlCoro *g_cur_coro;   /* coro currently running (defined below) */
 typedef struct SxlGen SxlGen;
 static bool gen_resume(SxlGen *g, SxlValue *out, SxlLoc loc, bool *ok);
 static bool stmts_have_yield(AstBlock *b);
+static bool stmts_have_biglit(AstBlock *b);
 static SxlValue make_gen_value(AstNode *fnode, SxlEnv *callenv);
 static void gen_entry(void *arg);
 struct SxlGen {
@@ -2016,7 +2017,11 @@ static SxlValue eval_node(AstNode *n, SxlEnv *env, bool *ok) {
     *ok = true;
     if (!n) return make_none();
     switch (n->kind) {
-        case AST_INT:    return make_int(n->u.integer.v);
+        case AST_INT:
+            /* v1.37.0-wip: a big literal is an exact VAL_BIG */
+            if (n->u.integer.is_big)
+                return big_from_parts(n->u.integer.digits, strlen(n->u.integer.digits), false);
+            return make_int(n->u.integer.v);
         case AST_FLOAT:  return make_float(n->u.floating.v);
         case AST_STRING: return make_string(n->u.string.v, n->u.string.len);
         case AST_BOOL:   return make_bool(n->u.boolean.v);
@@ -4550,7 +4555,8 @@ int sxl_eval_program(AstBlock *program, const char *file, SxlEvalResult *err) {
         for (size_t di = 0; di < program->count; di++) {
             AstNode *ds = program->items[di];
             if (ds && ds->kind == AST_FUNC &&
-                (ds->u.func.vararg_index >= 0 || stmts_have_yield(ds->u.func.body))) {
+                (ds->u.func.vararg_index >= 0 || stmts_have_yield(ds->u.func.body) ||
+                 stmts_have_biglit(ds->u.func.body))) {
                 has_vararg_def = true;
                 break;
             }
@@ -6327,6 +6333,61 @@ static bool node_has_yield(AstNode *n) {
         }
         default: return false;
     }
+}
+
+/* v1.37.0-wip: does this subtree contain a big integer literal? (nested
+ * defs excluded) - used by the module guard so a def whose IR bails on a
+ * big literal still gets called from the evaluator path */
+static bool node_has_biglit(AstNode *n);
+static bool stmts_have_biglit(AstBlock *b);
+
+static bool node_has_biglit(AstNode *n) {
+    if (!n) return false;
+    if (n->kind == AST_INT && n->u.integer.is_big) return true;
+    if (n->kind == AST_FUNC || n->kind == AST_LAMBDA) return false;
+    switch (n->kind) {
+        case AST_BINOP: return node_has_biglit(n->u.binop.lhs) || node_has_biglit(n->u.binop.rhs);
+        case AST_LOGICAL: return node_has_biglit(n->u.logical.lhs) || node_has_biglit(n->u.logical.rhs);
+        case AST_UNARY: case AST_AWAIT: case AST_YIELD: return node_has_biglit(n->u.await_expr.expr);
+        case AST_CALL: {
+            if (node_has_biglit(n->u.call.callee)) return true;
+            for (size_t i = 0; i < n->u.call.arg_count; i++)
+                if (node_has_biglit(n->u.call.args[i])) return true;
+            return false;
+        }
+        case AST_ASSIGN: return node_has_biglit(n->u.assign.value);
+        case AST_AUGASSIGN: return node_has_biglit(n->u.augassign.value);
+        case AST_EXPR_STMT: {
+            AstBlock *bb = n->u.block.body;
+            return bb && bb->count > 0 && node_has_biglit(bb->items[0]);
+        }
+        case AST_FOR: {
+            if (node_has_biglit(n->u.for_stmt.iterable)) return true;
+            return stmts_have_biglit(n->u.for_stmt.body);
+        }
+        case AST_WHILE: {
+            if (node_has_biglit(n->u.while_stmt.cond)) return true;
+            return stmts_have_biglit(n->u.while_stmt.body);
+        }
+        case AST_IF: {
+            for (size_t ci = 0; ci < n->u.if_stmt.clause_count; ci++) {
+                AstNode *cl = n->u.if_stmt.clauses[ci];
+                if (!cl) continue;
+                if (cl->u.ternary.cond && node_has_biglit(cl->u.ternary.cond)) return true;
+                if (cl->u.ternary.then_branch &&
+                    stmts_have_biglit((AstBlock *)cl->u.ternary.then_branch)) return true;
+            }
+            return stmts_have_biglit(n->u.if_stmt.else_branch);
+        }
+        default: return false;
+    }
+}
+
+static bool stmts_have_biglit(AstBlock *b) {
+    if (!b) return false;
+    for (size_t i = 0; i < b->count; i++)
+        if (node_has_biglit(b->items[i])) return true;
+    return false;
 }
 
 static bool stmts_have_yield(AstBlock *b) {

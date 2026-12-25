@@ -4,6 +4,23 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.37.0-wip] - 2026-12-25 (part 3)
+
+### language completion round 3: big integer literals
+
+- **Big integer LITERALS**: a decimal literal that does not fit i64 no
+  longer wraps silently through strtoll - the lexer emits an exact
+  big-integer token (digit text in the token stream), the parser stores
+  it verbatim and the evaluator produces the exact VAL_BIG. The v1.37
+  part-1 limitation is closed: `1267650600228229401496703205376` in
+  source is now the exact 2**100, comparisons/arithmetic against
+  computed bigs agree, 40-digit literals work. Functions containing big
+  literals run on the evaluator; the AOT compiler rejects them
+  explicitly by policy (the 6-way backend matrix now runs its AOT leg on
+  an AOT-clean file with its own eval reference). tests/
+  test_v141_biglit.sx.
+- Suite: 84 PASS / 0 FAIL.
+
 ## [1.37.0-wip] - 2026-12-25 (part 2)
 
 ### language completion round 2: generators (yield)

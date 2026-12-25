@@ -144,6 +144,7 @@ test: $(BIN) $(BINRT)
 	./$(BIN) test tests/test_v138_super.sx
 	./$(BIN) test tests/test_v139_bigint.sx
 	./$(BIN) test tests/test_v140_gen.sx
+	./$(BIN) test tests/test_v141_biglit.sx
 	@for f in tests/*.sx examples/*.sx benchmarks/speedtest/src/sxl/*.sx; do ./$(BIN) fmt "$$f" >/dev/null 2>&1 || { echo "[FAIL] fmt $$f"; exit 1; }; done; echo "[PASS] fmt sweep (all sources format)"
 	./$(BIN) run tests/test_v134_bugs.sx > /tmp/sxl_v134_eval.out
 	./$(BIN) run tests/test_v134_bugs.sx --no-vm > /tmp/sxl_v134_novm.out
@@ -154,9 +155,14 @@ test: $(BIN) $(BINRT)
 	diff -q /tmp/sxl_v134_eval.out /tmp/sxl_v134_opt0.out
 	diff -q /tmp/sxl_v134_eval.out /tmp/sxl_v134_opt2.out
 	diff -q /tmp/sxl_v134_eval.out /tmp/sxl_v134_jit.out
-	./$(BIN) build tests/test_v134_bugs.sx --no-cache -o /tmp/sxl_v134_bin >/dev/null
-	/tmp/sxl_v134_bin > /tmp/sxl_v134_aot.out
-	diff -q /tmp/sxl_v134_eval.out /tmp/sxl_v134_aot.out
+	@# v1.37.0-wip: test_v134_bugs holds a 20-digit big integer literal
+	@# (exact bigint now) whose function runs on the evaluator - the AOT
+	@# policy rejects bail functions, so the AOT leg runs on test_v135
+	@# (AOT-clean) with its own eval reference for the byte-parity diff.
+	./$(BIN) run tests/test_v135_bugs.sx > /tmp/sxl_v135_eval.out
+	./$(BIN) build tests/test_v135_bugs.sx --no-cache -o /tmp/sxl_v135_bin >/dev/null
+	/tmp/sxl_v135_bin > /tmp/sxl_v135_aot.out
+	diff -q /tmp/sxl_v135_eval.out /tmp/sxl_v135_aot.out
 	@echo "[PASS] backend agreement (evaluator/VM x3/JIT/AOT) on tests/test_v134_bugs.sx"
 	# v1.18.0: module-scope typed locals - the observer-free shape (typed
 	# top-level loop, unannotated globals, del) and the def-observer shape.

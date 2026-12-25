@@ -1,0 +1,30 @@
+# v1.37.0-wip: big integer LITERALS - the lexer now produces an exact
+# VAL_BIG when a decimal literal overflows i64 (previously strtoll wrapped
+# it silently). The full pipeline agrees: evaluator, VM, JIT; functions
+# containing big literals run on the evaluator (the AOT policy rejects
+# them explicitly, as designed).
+
+results = [0, 0]
+
+def expect(name, actual, expected):
+    if actual == expected:
+        results[0] = results[0] + 1
+    else:
+        print("FAIL:", name, "expected", expected, "got", actual)
+        results[1] = results[1] + 1
+
+expect("literal exact", 1267650600228229401496703205376, 2 ** 100)
+expect("literal print", 1267650600228229401496703205376 % 7, 2)
+expect("literal neg", -(1267650600228229401496703205376), -(2 ** 100))
+expect("literal plus", 1267650600228229401496703205376 + 1, 2 ** 100 + 1)
+expect("literal mul", 1267650600228229401496703205376 * 2, 2 ** 101)
+expect("literal 40 digits", 9999999999999999999999999999999999999999 > 10 ** 39, False)
+expect("literal compare", 12345678901234567890123456789 > 10 ** 28, True)
+expect("small literal int", 123456789, 123456789)
+expect("literal in func", (lambda: 12345678901234567890123456789 // 3)(), 4115226300411522630041152263)
+expect("literal bound to var", (lambda x: x)(12345678901234567890123456789) == 12345678901234567890123456789 // 3 * 3 + 0, True)
+
+if results[1] == 0:
+    print("PASS")
+else:
+    print("FAILED", results[1])

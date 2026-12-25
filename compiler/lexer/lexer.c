@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <ctype.h>
 
 typedef struct {
@@ -296,8 +297,21 @@ static void lex_number(Lexer *lx) {
         t.kind = T_FLOAT;
         t.fval = strtod(tmp, NULL);
     } else {
-        t.kind = T_INT;
-        t.ival = strtoll(tmp, NULL, 10);
+        /* v1.37.0-wip: an integer literal that does not fit i64 becomes a
+         * big-integer token - the digit text rides in str (like T_STRING,
+         * owned by the token array) and the parser stores it verbatim.
+         * Python-parity: 1267650600228229401496703205376 is an exact int. */
+        errno = 0;
+        sxl_i64 v = strtoll(tmp, NULL, 10);
+        if (errno == ERANGE) {
+            t.kind = T_INT;
+            t.is_big = true;
+            t.ival = 0;
+            t.str = strdup(tmp);
+        } else {
+            t.kind = T_INT;
+            t.ival = v;
+        }
     }
     free(tmp);
     push_tok(lx, t);

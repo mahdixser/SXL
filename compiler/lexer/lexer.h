@@ -122,6 +122,8 @@ typedef struct {
     sxl_i64 ival;
     sxl_f64 fval;
     char   *str;
+    bool    is_big;   /* v1.37.0-wip: T_INT whose value overflows i64 -
+                           str holds the decimal digit text (owned) */
     size_t  len;       /* string length, not counting NUL */
     const char *name;  /* identifier text, NUL-terminated in source */
     size_t name_len;

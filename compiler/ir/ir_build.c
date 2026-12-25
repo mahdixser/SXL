@@ -1311,6 +1311,12 @@ static V emit_expr(Builder *b, AstNode *e) {
     if (b->failed) return (V){ RK_OBJ, 0 };
     switch (e->kind) {
         case AST_INT: {
+            /* v1.37.0-wip: a big integer literal cannot ride an i64 const
+             * register - the containing function runs on the evaluator */
+            if (e->u.integer.is_big) {
+                BAIL(b, "big integer literals run on the evaluator");
+                return (V){ RK_OBJ, 0 };
+            }
             /* literals get one register per distinct value, loaded once */
             return (V){ RK_I64, const_i_reg(b, e->u.integer.v) }; }
         case AST_FLOAT: {

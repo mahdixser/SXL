@@ -421,7 +421,9 @@ static bool softkw_statement_ahead(Parser *p, const char *kw, size_t klen) {
 static AstNode *parse_pattern(Parser *p) {
     const SxlToken *t = peek(p);
     switch (t->kind) {
-        case T_INT:    advance(p); return ast_int(p->arena, t->ival, t->loc);
+        case T_INT:    advance(p);
+                   if (t->is_big) return ast_bigint(p->arena, t->str, t->loc);
+                   return ast_int(p->arena, t->ival, t->loc);
         case T_FLOAT:  advance(p); return ast_float(p->arena, t->fval, t->loc);
         case T_STRING: advance(p); return ast_string(p->arena, t->str, t->len, t->loc);
         case T_TRUE:   advance(p); return ast_bool(p->arena, true, t->loc);
@@ -932,7 +934,9 @@ static AstNode *parse_postfix(Parser *p);
 static AstNode *parse_atom(Parser *p) {
     const SxlToken *t = peek(p);
     switch (t->kind) {
-        case T_INT:    advance(p); return ast_int(p->arena, t->ival, t->loc);
+        case T_INT:    advance(p);
+                   if (t->is_big) return ast_bigint(p->arena, t->str, t->loc);
+                   return ast_int(p->arena, t->ival, t->loc);
         case T_FLOAT:  advance(p); return ast_float(p->arena, t->fval, t->loc);
         case T_STRING: {
             advance(p);

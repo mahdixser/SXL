@@ -74,7 +74,11 @@ struct AstNode {
     SxlLoc  loc;
 
     union {
-        struct { sxl_i64 v; }              integer;
+        struct {
+            sxl_i64 v;
+            bool    is_big;   /* v1.37.0-wip: exceeds i64 - exact big integer */
+            char   *digits;   /* decimal digit text (arena-owned) */
+        }              integer;
         struct { sxl_f64 v; }              floating;
         struct { char *v; size_t len; }    string;
         struct { bool v; }                 boolean;
@@ -330,6 +334,7 @@ void        ast_block_push(AstArena *a, AstBlock *b, AstNode *n);
 
 /* Helper constructors that read like the grammar they implement. */
 AstNode *ast_int(AstArena *a, sxl_i64 v, SxlLoc loc);
+AstNode *ast_bigint(AstArena *a, const char *digits, SxlLoc loc);   /* v1.37.0-wip */
 AstNode *ast_float(AstArena *a, sxl_f64 v, SxlLoc loc);
 AstNode *ast_string(AstArena *a, const char *s, size_t n, SxlLoc loc);
 AstNode *ast_bool(AstArena *a, bool v, SxlLoc loc);

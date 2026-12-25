@@ -103,6 +103,15 @@ AstNode *ast_int(AstArena *a, sxl_i64 v, SxlLoc loc) {
     n->u.integer.v = v;
     return n;
 }
+AstNode *ast_bigint(AstArena *a, const char *digits, SxlLoc loc) {
+    /* v1.37.0-wip: exact big integer literal (lexer overflowed strtoll) */
+    AstNode *n = ast_alloc(a, AST_INT, loc);
+    n->u.integer.v = 0;
+    n->u.integer.is_big = true;
+    n->u.integer.digits = ast_strdup(a, digits, strlen(digits));
+    return n;
+}
+
 AstNode *ast_float(AstArena *a, sxl_f64 v, SxlLoc loc) {
     AstNode *n = ast_alloc(a, AST_FLOAT, loc);
     n->u.floating.v = v;
