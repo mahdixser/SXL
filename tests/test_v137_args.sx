@@ -2,11 +2,16 @@
 # extra positional arguments as a list. Plain functions, defaults mix,
 # methods and class __init__ all bind the leftovers; the IR bails to the
 # evaluator for vararg functions, so every backend must agree.
-def total(*vals):
-    s = 0
-    for v in vals:
-        s += v
-    return s
+
+results = [0, 0]
+
+def expect(name, actual, expected):
+    if actual == expected:
+        results[0] = results[0] + 1
+    else:
+        print("FAIL:", name, "expected", expected, "got", actual)
+        results[1] = results[1] + 1
+
 expect("vararg only", total(1, 2, 3), 6)
 expect("vararg empty", total(), 0)
 
@@ -39,3 +44,8 @@ expect("vararg init a", p.a, 1)
 # lambdas still bind normally (regression: manual func-node vararg_index)
 sq = lambda x: x * x
 expect("lambda ok", sq(6), 36)
+
+if results[1] == 0:
+    print("PASS")
+else:
+    print("FAILED", results[1])
