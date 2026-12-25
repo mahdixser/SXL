@@ -4,6 +4,21 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.37.0-wip] - 2026-12-25 (part 4)
+
+### language completion round 4: next() and send()
+
+- **`next(g)`**: explicit one-step generator driving - resumes the fiber
+  once and returns the yielded value; exhaustion surfaces as a runtime
+  error (Python raises StopIteration; SXL states it in the message).
+- **`g.send(v)`**: resumes with v as the value of the pending yield
+  expression (Python semantics; requires one priming next()/for step).
+  The accumulator pattern (`d = yield total; total += d`) works.
+  Both paths share one implementation on the evaluator and the VM
+  (sxl_rt_core_method + the evaluator's attr dispatch). tests/
+  test_v142_next_send.sx.
+- Suite: 85 PASS / 0 FAIL.
+
 ## [1.37.0-wip] - 2026-12-25 (part 3)
 
 ### language completion round 3: big integer literals

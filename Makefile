@@ -145,6 +145,7 @@ test: $(BIN) $(BINRT)
 	./$(BIN) test tests/test_v139_bigint.sx
 	./$(BIN) test tests/test_v140_gen.sx
 	./$(BIN) test tests/test_v141_biglit.sx
+	./$(BIN) test tests/test_v142_next_send.sx
 	@for f in tests/*.sx examples/*.sx benchmarks/speedtest/src/sxl/*.sx; do ./$(BIN) fmt "$$f" >/dev/null 2>&1 || { echo "[FAIL] fmt $$f"; exit 1; }; done; echo "[PASS] fmt sweep (all sources format)"
 	./$(BIN) run tests/test_v134_bugs.sx > /tmp/sxl_v134_eval.out
 	./$(BIN) run tests/test_v134_bugs.sx --no-vm > /tmp/sxl_v134_novm.out

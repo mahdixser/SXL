@@ -229,6 +229,7 @@ struct SxlGen {
     AstNode   *fnode;
     SxlEnv    *callenv;      /* owns the bound arguments */
     SxlValue   current;      /* last yielded value */
+    SxlValue   send_val;     /* value the next yield expression returns */
     bool       started, done, failed;
     char      *error_msg;
 };
@@ -2222,8 +2223,11 @@ static SxlValue eval_node(AstNode *n, SxlEnv *env, bool *ok) {
             value_release(g_cur_gen->current);
             g_cur_gen->current = yval;   /* ownership moves */
             sxl_fiber_switch(g_gen_driver);
-            /* resumed by the next gen_resume() */
-            return make_none();
+            /* resumed: the yield expression evaluates to the value the
+             * driver sent (None for plain next()/for-in), one-shot */
+            SxlValue yres = g_cur_gen->send_val;
+            g_cur_gen->send_val = make_none();
+            return yres;
         }
         case AST_AWAIT: {
             /* v1.28.0: await a coroutine - only meaningful inside an async
@@ -2651,6 +2655,7 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
                 *ok = false; value_release(obj); return make_none();
             }
         } else if (obj.kind == VAL_STRING || obj.kind == VAL_LIST || obj.kind == VAL_TUPLE ||
+                   (obj.kind == VAL_CORO && obj.u.obj->conc && obj.u.obj->conc_kind == SXL_CONC_GEN) ||
                    obj.kind == VAL_DICT || obj.kind == VAL_SET || obj.kind == VAL_INT ||
                    obj.kind == VAL_FLOAT || obj.kind == VAL_BOOL || obj.kind == VAL_NONE) {
             /* builtin method dispatch on core types */
@@ -2659,6 +2664,26 @@ static SxlValue eval_call(AstNode *callee, AstNode **args, int n_args,
             /* Implemented in builtins.c-equivalent inline section below. */
             /* For now we route through a small dispatch: */
             const char *m = callee->u.attr.attr;
+            /* v1.37.0-wip: generator .send(v) - resume with v as the value
+             * of the pending yield expression; returns the next yield */
+            if (obj.kind == VAL_CORO && strcmp(m, "send") == 0 && n_args == 1) {
+                SxlGen *g = obj.u.obj->conc;
+                if (g->done || !g->started) {
+                    set_error(loc, "send(): generator is not running (use next() once first)");
+                    *ok = false; value_release(obj); return make_none();
+                }
+                value_release(g->send_val);
+                g->send_val = eval_node(args[0], env, ok);
+                if (!*ok) { value_release(obj); return make_none(); }
+                SxlValue gitem = make_none();
+                bool gok = true;
+                if (!gen_resume(g, &gitem, loc, &gok)) {
+                    set_error(loc, "send(): generator is exhausted");
+                    *ok = false; value_release(obj); return make_none();
+                }
+                value_release(obj);
+                return gitem;
+            }
             if (obj.kind == VAL_LIST && strcmp(m, "append") == 0) {
                 if (n_args != 1) { set_error(loc, "list.append expects 1 argument"); *ok = false; value_release(obj); return make_none(); }
                 SxlValue item = eval_node(args[0], env, ok);
@@ -5188,6 +5213,7 @@ void sxl_rt_unpack_check(SxlValue v, sxl_i64 n, SxlLoc loc, bool *ok) {
 bool sxl_rt_is_builtin_name(const char *name) {
     static const char *names[] = {
         "print", "input", "len", "range", "type", "str", "repr", "int",
+        "next",
         "float", "bool", "abs", "sum", "min", "max", "sorted", "enumerate",
         "zip", "list", "dict", "tuple", "ord", "chr", "hex", "open", "exit",
         "set", "any", "all", "map", "filter", "reversed", "isinstance",
@@ -5199,6 +5225,28 @@ bool sxl_rt_is_builtin_name(const char *name) {
 }
 SxlValue sxl_rt_core_method(SxlValue obj, const char *m, SxlValue *args, int n_args, SxlLoc loc, bool *ok) {
     *ok = true;
+    /* v1.37.0-wip: generator.send(v) - resumes with v as the value of the
+     * pending yield expression; returns the next yielded value */
+    if (obj.kind == VAL_CORO && obj.u.obj->conc && obj.u.obj->conc_kind == SXL_CONC_GEN) {
+        SxlGen *g = obj.u.obj->conc;
+        if (strcmp(m, "send") == 0 && n_args == 1) {
+            if (g->done || !g->started) {
+                set_error(loc, "send(): generator is not running (use next() once first, or for-in)");
+                *ok = false;
+                return make_none();
+            }
+            value_release(g->send_val);
+            g->send_val = value_retain(args[0]);
+            SxlValue item = make_none();
+            bool gok = true;
+            if (!gen_resume(g, &item, loc, ok)) {
+                if (*ok) set_error(loc, "send(): generator is exhausted");
+                *ok = false;
+                return make_none();
+            }
+            return item;
+        }
+    }
     /* ---- string methods ---- */
     if (obj.kind == VAL_STRING) {
         const char *s = obj.u.obj->str; size_t sl = obj.u.obj->str_len;
@@ -6279,6 +6327,7 @@ static SxlValue make_gen_value(AstNode *fnode, SxlEnv *callenv) {
     g->fnode = fnode;
     g->callenv = callenv;
     g->current = make_none();
+    g->send_val = make_none();
     SxlValue v = {0};
     v.kind = VAL_CORO;
     SxlObject *o = obj_new(VAL_CORO);
@@ -7115,6 +7164,7 @@ void sxl_conc_release_object(void *conc, int kind) {
         SxlGen *g = conc;
         if (g->fiber) sxl_fiber_destroy(g->fiber);
         value_release(g->current);
+        value_release(g->send_val);
         if (g->callenv) env_free(g->callenv);
         free(g->error_msg);
         free(g);

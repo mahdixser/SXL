@@ -1,0 +1,48 @@
+# v1.37.0-wip: next(g) builtin and g.send(v) - explicit generator driving.
+# next() resumes with None as the yield-expression value; send(v) resumes
+# with v (Python semantics; must be preceded by one next()/for step).
+# Exhaustion surfaces as a runtime error (Python raises StopIteration).
+# Both paths work on the evaluator and the VM (shared sxl_rt_core_method).
+
+results = [0, 0]
+
+def expect(name, actual, expected):
+    if actual == expected:
+        results[0] = results[0] + 1
+    else:
+        print("FAIL:", name, "expected", expected, "got", actual)
+        results[1] = results[1] + 1
+
+def g():
+    x = yield 1
+    yield x * 10
+
+it = g()
+expect("next first", next(it), 1)
+expect("send value", it.send(5), 50)
+
+def g2():
+    yield 7
+    yield 8
+it2 = g2()
+expect("next twice", [next(it2), next(it2)], [7, 8])
+
+s = 0
+for v in g2():
+    s += v
+expect("for-in still lazy", s, 15)
+
+def acc():
+    total = 0
+    while True:
+        d = yield total
+        total += d
+acc_it = acc()
+next(acc_it)
+expect("send accumulates", acc_it.send(10), 10)
+expect("send accumulates 2", acc_it.send(32), 42)
+
+if results[1] == 0:
+    print("PASS")
+else:
+    print("FAILED", results[1])

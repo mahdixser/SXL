@@ -3280,6 +3280,28 @@ static SxlValue bi_hw_info(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int
     return r;
 }
 
+/* v1.37.0-wip: next(gen) - resume a generator once; error on exhaustion
+ * (Python raises StopIteration; SXL surfaces it as a runtime error) */
+static SxlValue bi_next(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    if (n != 1 || args[0].kind != VAL_CORO || !args[0].u.obj->conc ||
+        args[0].u.obj->conc_kind != SXL_CONC_GEN) {
+        set_error(SXL_LOC_HERE(__FILE__, 0, 0), "next() expects a generator value");
+        *ok = false;
+        return make_none();
+    }
+    SxlGen *g = args[0].u.obj->conc;
+    SxlValue item = make_none();
+    bool gok = true;
+    SxlLoc loc = {0};
+    if (!gen_resume(g, &item, loc, &gok)) {
+        if (gok) set_error(SXL_LOC_HERE(__FILE__, 0, 0), "next(): generator is exhausted");
+        *ok = false;
+        return make_none();
+    }
+    return item;
+}
+
 static void register_builtins(SxlScope *globals) {
     reg_builtin(globals, "hw_cpu_name", bi_hw_cpu_name);
     reg_builtin(globals, "hw_cpuid", bi_hw_cpuid);
@@ -3295,6 +3317,7 @@ static void register_builtins(SxlScope *globals) {
     reg_builtin(globals, "print", bi_print);
     reg_builtin(globals, "input", bi_input);
     reg_builtin(globals, "len", bi_len);
+    reg_builtin(globals, "next", bi_next);
     reg_builtin(globals, "range", bi_range);
     reg_builtin(globals, "type", bi_type);
     reg_builtin(globals, "str", bi_str);
