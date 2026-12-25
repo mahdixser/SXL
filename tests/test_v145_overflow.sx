@@ -1,0 +1,52 @@
+# v1.39.0 - integer overflow promotes to an exact bigint everywhere
+# (evaluator, VM, JIT, AOT): silent i64 wrap is gone. INT64_MIN // -1 is
+# exactly 2**63 and no longer crashes. Invalid UTF-8 strings (gzip magic,
+# chr(128..255)) are binary: len() is the byte count.
+
+results = [0, 0]
+
+def expect(name, actual, expected):
+    if actual == expected:
+        results[0] = results[0] + 1
+    else:
+        print("FAIL:", name, "expected", expected, "got", actual)
+        results[1] = results[1] + 1
+
+# ---- untyped arithmetic promotes ----
+expect("max+1", 9223372036854775807 + 1, 9223372036854775808)
+expect("min-1", -9223372036854775807 - 2, -9223372036854775809)
+expect("10^10*10^10", 10**10 * 10**10, 100000000000000000000)
+expect("pow63", 2**63, 9223372036854775808)
+
+# ---- typed functions deopt to exact bigint arithmetic ----
+def g(a: i64, b: i64) -> i64:
+    return a * b
+
+expect("typed mul overflow", g(10**10, 10**10), 100000000000000000000)
+
+def h(a: i64, b: i64) -> i64:
+    return a + b
+
+expect("typed add overflow", h(9223372036854775807, 1), 9223372036854775808)
+
+# ---- INT64_MIN // -1 is exact 2**63 (used to be a crash or an error) ----
+m = -9223372036854775807 - 1
+expect("min//-1", m // -1, 9223372036854775808)
+expect("min%-1", m % -1, 0)
+
+# ---- shifts ----
+expect("shl100", 1 << 100, 1267650600228229401496703205376)
+expect("shr big", (-8) >> 200, -1)
+expect("shr big pos", 8 >> 200, 0)
+
+# ---- binary strings (invalid UTF-8 = byte semantics) ----
+magic = chr(31) + chr(139) + chr(8)
+expect("gzip magic len", len(magic), 3)
+expect("magic byte 1", ord(magic[1]), 139)
+expect("chr139 len", len(chr(139)), 1)
+expect("valid utf8 len", len("سلام دنیا"), 9)
+
+if results[1] == 0:
+    print("ALL OVERFLOW TESTS PASSED")
+else:
+    print("OVERFLOW SUITE FAILED")

@@ -214,7 +214,7 @@ static int cmd_run(int argc, char **argv) {
         else if (strcmp(argv[i], "--borrow-check") == 0) borrow_check = true;
         else if (strcmp(argv[i], "--arena") == 0) { sxl_arena_enabled = 1; sxl_ir_stats = 1; }
         else if (strcmp(argv[i], "--no-vm") == 0) sxl_vm_enabled = 0;
-        else if (strcmp(argv[i], "--jit") == 0) { sxl_jit_enabled = 1; sxl_ir_stats = 1; }
+        else if (strcmp(argv[i], "--jit") == 0) sxl_jit_enabled = 1;   /* v1.39.0: stats are opt-in via --ir-stats */
         else if (strcmp(argv[i], "--no-jit") == 0) sxl_jit_enabled = 0;
         else if (strcmp(argv[i], "--ir-stats") == 0) sxl_ir_stats = 1;
         else if (strcmp(argv[i], "--ir-dump") == 0) sxl_ir_dump_flag = 1;
@@ -790,17 +790,20 @@ static int cmd_build(int argc, char **argv) {
     /* The template bytes were read up front (they are part of the cache
      * key); tpl_buf/tpl_len are live here. */
 
-    /* Assemble the capsule: template + [payload hdr | code | image] + trailer. */
-    size_t payload_len = sizeof(SxlAotPayloadHdr) + obj.code_len + obj.image_len;
+    /* Assemble the capsule: template + [payload hdr | code | image | source] + trailer.
+     * v1.39.0: the source rides along so a typed-overflow deopt can re-run
+     * the program on the evaluator inside the AOT binary. */
+    size_t payload_len = sizeof(SxlAotPayloadHdr) + obj.code_len + obj.image_len + len;
     size_t out_len = (size_t)tpl_len + payload_len + sizeof(SxlAotTrailer);
     unsigned char *out_buf = malloc(out_len);
     if (!out_buf) { free(tpl_buf); free(obj.code); free(obj.image); free(obj.relocs); return SXL_EXIT_COMPILE; }
     memcpy(out_buf, tpl_buf, (size_t)tpl_len);
     unsigned char *w = out_buf + tpl_len;
-    SxlAotPayloadHdr ph = { (uint32_t)obj.code_len, (uint32_t)obj.image_len };
+    SxlAotPayloadHdr ph = { (uint32_t)obj.code_len, (uint32_t)obj.image_len, (uint32_t)len, 0 };
     memcpy(w, &ph, sizeof(ph)); w += sizeof(ph);
     memcpy(w, obj.code, obj.code_len); w += obj.code_len;
     memcpy(w, obj.image, obj.image_len); w += obj.image_len;
+    memcpy(w, src, len); w += len;
     SxlAotTrailer tr = { SXL_AOT_TRAILER_MAGIC, (uint32_t)tpl_len, (uint32_t)payload_len, 0 };
     memcpy(w, &tr, sizeof(tr));
 

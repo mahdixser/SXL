@@ -1,0 +1,42 @@
+# v1.39.0 - **kwargs: a function collects the extra keyword arguments as a
+# dict. Functions with a **kwargs parameter run on the evaluator (the IR
+# bails for them, like generators), so every backend sees the same
+# semantics. Named parameters still consume their keyword arguments first.
+
+results = [0, 0]
+
+def expect(name, actual, expected):
+    if actual == expected:
+        results[0] = results[0] + 1
+    else:
+        print("FAIL:", name, "expected", expected, "got", actual)
+        results[1] = results[1] + 1
+
+def f(a, b=2, **kw):
+    return a * 1000 + b + len(kw) * 10
+
+expect("defaults", f(1), 1002)
+expect("named b beats default", f(1, b=5), 1005)
+expect("one extra kw", f(1, extra=7), 1012)
+expect("b consumed not in kw", f(1, b=3, extra=9, tag=4), 1023)
+
+def g(x, **opts):
+    return opts
+
+expect("empty kwargs", len(g(1)), 0)
+expect("two kwargs", len(g(1, y=2, z=3)), 2)
+expect("index kw", g(1, y=2)["y"], 2)
+d = g(2, a=1, b=2)
+expect("kw key a", d["a"], 1)
+expect("kw key b", d["b"], 2)
+
+def h(**kw):
+    return kw
+
+expect("kwargs only fn", len(h(p=1, q=2)), 2)
+expect("kwargs only val", h(p=1)["p"], 1)
+
+if results[1] == 0:
+    print("ALL KWARGS TESTS PASSED")
+else:
+    print("KWARGS SUITE FAILED")

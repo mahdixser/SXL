@@ -4,6 +4,47 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.39.0] - 2026-12-25 (part 7 - the correctness release)
+
+### every audit bug fixed; overflow now promotes to exact bigints
+
+- **Integer overflow promotes to bigint (Python semantics)**:
+  `9223372036854775807 + 1` is `9223372036854775808`, not a negative
+  number; `10**10 * 10**10` is `100000000000000000000` even inside
+  typed i64 functions. The evaluator promotes directly; the VM's typed
+  i64 ops and the native JIT sites detect overflow and deopt the call to
+  the dynamic evaluator (the machine-code stubs jump to the None-return
+  epilogue, the VM wrapper discards the partial run, the tree-walker
+  re-executes from the call entry with exact semantics - buffered output
+  of the partial run is discarded so nothing prints twice).
+- **INT64_MIN // -1 is exactly 2**63** on every backend (was a SIGFPE /
+  silent wrap); INT64_MIN % -1 is 0; shifts are defined: negative counts
+  raise, `1 << 100` is exact, `x >> 64+` matches Python's floor rules.
+- **Binary strings (invalid UTF-8) are byte-honest**: strings are
+  classified at creation - pure ASCII, valid UTF-8 (code point
+  semantics) or INVALID UTF-8 (byte semantics). The gzip magic
+  `len(chr(31)+chr(139)+chr(8))` is 3 (was 0/2); `len(chr(139))` is 1;
+  indexing/slicing binary payloads is byte-wise O(1).
+- **Named keyword arguments now beat parameter defaults**: `f(1, b=5)`
+  with `def f(a, b=2)` binds b=5 (it silently used the default before).
+- **`**kwargs`**: `def f(a, b=2, **kw)` collects the extra keyword
+  arguments as a dict (functions with it run on the evaluator, like
+  generators, so all backends agree). `-INT64_MIN` is exact too.
+- **Generator if-chain bound**: the elif-chain end buffer was written
+  before its bound check (ends[64] on the 65th branch); the check now
+  precedes the write.
+- **AOT deopt**: the native payload carries the source text; a typed
+  overflow inside an AOT binary re-runs the program on the evaluator
+  (byte-identical output), instead of failing.
+- **Diagnostics**: SXL_OVF_TRACE=1 counts deopt firings; --jit no longer
+  turns on the IR stats (use --ir-stats).
+
+### suite
+`make test` exits 0 with 88 passing targets: the full 86-test matrix,
+backend agreement (evaluator/VM x3/JIT/AOT byte-identical), plus the new
+kwargs and overflow suites. The speedtest matrix holds at the 1.38.0
+level (httpparse 0.49s, matmul 0.26s, mandel 0.06s, wordcount 1.10s).
+
 ## [1.38.0] - 2026-12-25 (part 6 - the performance release)
 
 ### goal: the heaviest computations run smooth - measured, byte-identical

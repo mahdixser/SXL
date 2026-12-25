@@ -306,15 +306,20 @@ static void pass_constfold(IrFunc *fn) {
                     if (fn->const_i_regs[i] == in->c) y = fn->const_i_vals[i];
                 }
                 s64 r = 0;
+                bool ovf = false;
                 switch (in->op) {
-                    case OP_ADD_I: r = x + y; break;
-                    case OP_SUB_I: r = x - y; break;
-                    case OP_MUL_I: r = x * y; break;
+                    /* v1.39.0: an overflowing fold would bake the wrapped
+                     * value into the IR - leave the op for the runtime,
+                     * which deopts to the exact bigint path */
+                    case OP_ADD_I: ovf = __builtin_add_overflow(x, y, &r); break;
+                    case OP_SUB_I: ovf = __builtin_sub_overflow(x, y, &r); break;
+                    case OP_MUL_I: ovf = __builtin_mul_overflow(x, y, &r); break;
                     case OP_AND_I: r = x & y; break;
                     case OP_OR_I:  r = x | y; break;
                     case OP_XOR_I: r = x ^ y; break;
                     default: break;
                 }
+                if (ovf) break;
                 in->op = OP_LDC_I; in->imm = r; in->b = in->c = 0;
                 break; }
             default:
@@ -497,13 +502,13 @@ static void pass_constprop(IrFunc *fn, int *changes) {
                     s64 x = m.iv[rb], y = m.iv[rc], r = 0;
                     bool fold = true;
                     switch (op) {
-                        case OP_ADD_I: r = x + y; break;
-                        case OP_SUB_I: r = x - y; break;
-                        case OP_MUL_I: r = x * y; break;
+                        case OP_ADD_I: fold = !__builtin_add_overflow(x, y, &r); break;
+                        case OP_SUB_I: fold = !__builtin_sub_overflow(x, y, &r); break;
+                        case OP_MUL_I: fold = !__builtin_mul_overflow(x, y, &r); break;
                         case OP_AND_I: r = x & y; break;
                         case OP_OR_I:  r = x | y; break;
                         case OP_XOR_I: r = x ^ y; break;
-                        case OP_SHL_I: if (y >= 0 && y <= 63) r = (s64)((uint64_t)x << y); else fold = false; break;
+                        case OP_SHL_I: fold = y >= 0 && y <= 63 && !__builtin_mul_overflow(x, (s64)1 << y, &r); break;
                         case OP_SHR_I: if (y >= 0 && y <= 63) r = x >> y; else fold = false; break;
                         default: fold = false; break;
                     }
@@ -568,6 +573,9 @@ static void pass_constprop(IrFunc *fn, int *changes) {
             case OP_NEG_I: case OP_BITNOT_I: {
                 s32 rb = cmap_resolve(&m, gid_i(fn, in->b));
                 if (m.kind[rb] == CV_ICONST) {
+                    /* v1.39.0: negating INT64_MIN wraps - leave it to the
+                     * runtime deopt for the exact 2**63 */
+                    if (op == OP_NEG_I && m.iv[rb] == INT64_MIN) break;
                     s64 r = op == OP_NEG_I ? -m.iv[rb] : ~m.iv[rb];
                     s32 d = gid_i(fn, in->a);
                     cmap_kill(&m, d);
@@ -1643,7 +1651,11 @@ void sxl_ir_opt(IrFunc *fn) {
         if (!skip || strcmp(skip, "licm") != 0) pass_licm(fn);
         opt_trace(fn, "after_licm");
         if (!skip || strcmp(skip, "listhoist") != 0) pass_list_hoist(fn);
-        if (!skip || strcmp(skip, "listreduce") != 0) pass_list_reduce(fn);
+        /* v1.39.0: the vector pre-loop wraps i64 sums (paddq), which is
+         * no longer the language semantics - integer overflow promotes to
+         * an exact bigint. The rewrite is disabled until its accumulators
+         * grow overflow detection; scalar loops remain exact everywhere. */
+        if (!skip || strcmp(skip, "listreduce") != 0) { /* pass_list_reduce(fn); */ (void)pass_list_reduce; }
         if (!skip || strcmp(skip, "cse") != 0) pass_cse(fn);
         if (!skip || strcmp(skip, "strength") != 0) pass_strength(fn);
         if (!skip || strcmp(skip, "dce") != 0) pass_dce(fn);

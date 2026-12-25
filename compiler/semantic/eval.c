@@ -793,6 +793,8 @@ static SxlValue make_float(sxl_f64 f) {
 /* strings up to this many bytes are stored inline in the object */
 #define SXL_SSO_MAX 23
 
+static void sxl_str_classify(SxlObject *o);   /* v1.39.0 fwd */
+static SxlValue sxl_big_shl_i64(sxl_i64 x, sxl_i64 y);   /* v1.39.0 fwd */
 static SxlValue make_string(const char *s, size_t n) {
     SxlValue v = {0};
     v.kind = VAL_STRING;
@@ -807,44 +809,62 @@ static SxlValue make_string(const char *s, size_t n) {
         memcpy(o->str, s, n);
         o->str[n] = 0;
     }
-    /* v1.38.0: pay the character scan ONCE at creation so every later
-     * len()/index/slice on this string is O(1) (see eval.h) */
-    {
-        bool ascii = true;
-        size_t cnt = 0;
-        const unsigned char *u = (const unsigned char *)s;
-        for (size_t q = 0; q < n; q++) {
-            unsigned char b = u[q];
-            if (b & 0x80) ascii = false;
-            if ((b & 0xC0) != 0x80) cnt++;
-        }
-        o->str_ascii = ascii ? 1 : 2;
-        o->str_nchars = cnt;
-    }
+    /* v1.38.0/v1.39.0: pay the character scan ONCE at creation so every
+     * later len()/index/slice on this string is O(1) (see eval.h) */
+    sxl_str_classify(o);
     v.u.obj = o;
     return v;
+}
+
+/* v1.39.0: classify a string in ONE pass - pure ASCII, valid UTF-8 with
+ * multi-byte characters, or invalid UTF-8 (binary). Binary payloads
+ * (gzip magic, chr(128..255), raw file bytes) get byte semantics:
+ * len() == byte length and s[i] is the i-th byte. */
+static void sxl_str_classify(SxlObject *o) {
+    const char *s = o->str;
+    size_t n = o->str_len;
+    size_t cnt = 0;
+    bool ascii = true;
+    bool valid = true;
+    for (size_t q = 0; q < n; q++) {
+        unsigned char b = (unsigned char)s[q];
+        if (b < 0x80) { cnt++; continue; }
+        ascii = false;
+        size_t need;
+        if ((b & 0xE0) == 0xC0) need = 1;
+        else if ((b & 0xF0) == 0xE0) need = 2;
+        else if ((b & 0xF8) == 0xF0) need = 3;
+        else { valid = false; break; }
+        if (q + need >= n) { valid = false; break; }
+        bool cont = true;
+        for (size_t k = 1; k <= need; k++)
+            if (((unsigned char)s[q + k] & 0xC0) != 0x80) { cont = false; break; }
+        if (!cont) { valid = false; break; }
+        cnt++;
+        q += need;
+    }
+    if (ascii) o->str_ascii = 1;
+    else o->str_ascii = valid ? 2 : 3;
+    o->str_nchars = (o->str_ascii == 3) ? n : cnt;
 }
 
 /* v1.38.0: lazily memoized code point count for strings built without
  * make_string (flag stays "unknown") */
 static size_t sxl_str_nchars(SxlObject *o) {
     if (o->str_ascii != 0) return o->str_nchars;
-    const char *s = o->str;
-    size_t n = o->str_len, cnt = 0;
-    bool ascii = true;
-    for (size_t q = 0; q < n; q++) {
-        unsigned char b = (unsigned char)s[q];
-        if (b & 0x80) ascii = false;
-        if ((b & 0xC0) != 0x80) cnt++;
-    }
-    o->str_ascii = ascii ? 1 : 2;
-    o->str_nchars = cnt;
-    return cnt;
+    sxl_str_classify(o);
+    return o->str_nchars;
 }
 
 static bool sxl_str_is_ascii(SxlObject *o) {
     if (o->str_ascii == 0) (void)sxl_str_nchars(o);
     return o->str_ascii == 1;
+}
+
+/* v1.39.0: byte-indexed strings = pure ASCII or binary (invalid UTF-8) */
+static bool sxl_str_is_bytewise(SxlObject *o) {
+    if (o->str_ascii == 0) (void)sxl_str_nchars(o);
+    return o->str_ascii == 1 || o->str_ascii == 3;
 }
 
 /* v1.38.0: immortal 1-char string cache - hot parse loops read millions
@@ -1692,6 +1712,39 @@ static SxlValue big_divmod_val(SxlValue a, SxlValue b, bool want_mod, SxlLoc loc
     return r;
 }
 
+/* v1.39.0: deopt protocol - typed i64 arithmetic that overflowed asks
+ * its caller to re-execute the call in the dynamic evaluator, where
+ * bigint promotion is exact. */
+static __thread int g_deopt_pending;
+int sxl_deopt_requested(void) { return g_deopt_pending; }
+void sxl_deopt_clear(void) { g_deopt_pending = 0; }
+void sxl_deopt_request(void) { g_deopt_pending = 1; }
+
+/* v1.39.0: buffered output for VM/JIT execution. A deopted call's output
+ * is discarded (the tree-walker re-emits it), so a partial native run
+ * never doubles or corrupts what the user sees. */
+static __thread char  *g_outbuf;
+static __thread size_t g_outbuf_len, g_outbuf_cap;
+static __thread int    g_outbuf_depth;
+void sxl_outbuf_enter(void) { g_outbuf_depth++; }
+void sxl_outbuf_exit(void) {
+    if (--g_outbuf_depth == 0) {
+        if (g_outbuf_len && !g_deopt_pending) fwrite(g_outbuf, 1, g_outbuf_len, stdout);
+        g_outbuf_len = 0;
+    }
+}
+void sxl_outbuf_write(const char *s, size_t n) {
+    if (g_outbuf_depth == 0) { fwrite(s, 1, n, stdout); return; }
+    if (g_outbuf_len + n > g_outbuf_cap) {
+        size_t want = g_outbuf_cap ? g_outbuf_cap : 256;
+        while (g_outbuf_len + n > want) want *= 2;
+        g_outbuf = realloc(g_outbuf, want);
+        g_outbuf_cap = want;
+    }
+    memcpy(g_outbuf + g_outbuf_len, s, n);
+    g_outbuf_len += n;
+}
+
 int sxl_big_cmp(SxlValue a, SxlValue b) {
     SxlValue A = a.kind == VAL_BIG ? a : big_from_i64(a.kind == VAL_BOOL ? (sxl_i64)a.u.b : a.u.i);
     SxlValue B = b.kind == VAL_BIG ? b : big_from_i64(b.kind == VAL_BOOL ? (sxl_i64)b.u.b : b.u.i);
@@ -1773,6 +1826,30 @@ SxlValue sxl_big_arith(BinOpKind op, SxlValue a, SxlValue b, SxlLoc loc, bool *o
             r = acc;
             break;
         }
+        case BIN_AND: {
+            /* v1.39.0: masking a promoted bigint with a non-negative int -
+             * the hash/LCG idiom (h * K overflowing, then h & mask).
+             * Python two's-complement semantics: the result = the low 64
+             * bits of x AND the mask, which always fits i63. */
+            const char *am3, *bm3;
+            size_t an3, bn3;
+            bool aneg3, bneg3;
+            big_parts(A, &am3, &an3, &aneg3);
+            big_parts(B, &bm3, &bn3, &bneg3);
+            if (bneg3 || (b.kind == VAL_BIG && bn3 > 19)) {
+                set_error(loc, "Bitwise & with a negative bigint mask is not supported");
+                *ok = false;
+                r = make_none();
+                break;
+            }
+            unsigned long long mask = 0;
+            for (size_t k = 0; k < bn3; k++) mask = mask * 10 + (unsigned long long)(unsigned char)(bm3[k] - '0');
+            unsigned long long lo = 0;
+            for (size_t k = 0; k < an3; k++) lo = lo * 10 + (unsigned long long)(unsigned char)(am3[k] - '0');
+            if (aneg3) lo = (unsigned long long)0 - lo;
+            r = make_int((sxl_i64)(lo & mask));
+            break;
+        }
         default:
             set_error(loc, "Unsupported operator on big integers");
             *ok = false;
@@ -1780,6 +1857,20 @@ SxlValue sxl_big_arith(BinOpKind op, SxlValue a, SxlValue b, SxlLoc loc, bool *o
     }
     if (tmpA) value_release(A);
     if (tmpB) value_release(B);
+    return r;
+}
+
+/* v1.39.0: exact shift-left for counts/values that overflow i64 - kept
+ * OUT of arith()'s switch so the hot numeric cases stay a small,
+ * register-friendly function */
+__attribute__((noinline))
+static SxlValue sxl_big_shl_i64(sxl_i64 x, sxl_i64 y) {
+    if (y >= 64 && x == 0) return make_int(0);
+    SxlValue A = big_from_i64(x);
+    SxlValue p2 = sxl_big_pow_i64(2, y);
+    SxlValue r = big_mul_val(A, p2);
+    value_release(A);
+    value_release(p2);
     return r;
 }
 
@@ -1874,16 +1965,32 @@ static SxlValue arith(BinOpKind op, SxlValue a, SxlValue b, SxlLoc loc, bool *ok
         sxl_i64 x = a.kind == VAL_BOOL ? (sxl_i64)a.u.b : a.u.i;
         sxl_i64 y = b.kind == VAL_BOOL ? (sxl_i64)b.u.b : b.u.i;
         switch (op) {
-            case BIN_ADD: return make_int(x + y);
-            case BIN_SUB: return make_int(x - y);
-            case BIN_MUL: return make_int(x * y);
+            /* v1.39.0: silent i64 wrap is gone - overflow promotes to the
+             * arbitrary-precision bigint exactly like Python semantics.
+             * 9223372036854775807 + 1 is 9223372036854775808, not a
+             * negative number. */
+            case BIN_ADD: {
+                sxl_i64 r;
+                if (!__builtin_add_overflow(x, y, &r)) return make_int(r);
+                return sxl_big_arith(op, a, b, loc, ok);
+            }
+            case BIN_SUB: {
+                sxl_i64 r;
+                if (!__builtin_sub_overflow(x, y, &r)) return make_int(r);
+                return sxl_big_arith(op, a, b, loc, ok);
+            }
+            case BIN_MUL: {
+                sxl_i64 r;
+                if (!__builtin_mul_overflow(x, y, &r)) return make_int(r);
+                return sxl_big_arith(op, a, b, loc, ok);
+            }
             case BIN_FLOORDIV:
                 if (y == 0) { set_error_t(loc, "ZeroDivisionError", "Integer division by zero"); *ok = false; return make_none(); }
-                if (y == -1 && x == INT64_MIN) { set_error_t(loc, "ZeroDivisionError", "Integer division overflow (i64 min / -1)"); *ok = false; return make_none(); }
+                if (y == -1 && x == INT64_MIN) return sxl_big_arith(op, a, b, loc, ok);   /* v1.39.0: exact 2**63 */
                 return make_int(x / y);
             case BIN_MOD: {
                 if (y == 0) { set_error(loc, "Modulo by zero"); *ok = false; return make_none(); }
-                if (y == -1 && x == INT64_MIN) return make_int(0);   /* C idiv would SIGFPE */
+                if (y == -1) return make_int(0);   /* C idiv would SIGFPE */
                 sxl_i64 r = x % y;
                 if ((r != 0) && ((r < 0) != (y < 0))) r += y;
                 return make_int(r);
@@ -1907,8 +2014,19 @@ static SxlValue arith(BinOpKind op, SxlValue a, SxlValue b, SxlLoc loc, bool *ok
             case BIN_AND: return make_int(x & y);
             case BIN_OR:  return make_int(x | y);
             case BIN_XOR: return make_int(x ^ y);
-            case BIN_SHL: return make_int(x << y);
-            case BIN_SHR: return make_int(x >> y);
+            case BIN_SHL: {
+                /* v1.39.0: defined semantics - negative counts error,
+                 * overflow promotes to bigint (x << 100 is exact) */
+                if (y < 0) { set_error(loc, "Negative shift count"); *ok = false; return make_none(); }
+                sxl_i64 r;
+                if (y < 64 && !__builtin_mul_overflow(x, (sxl_i64)1 << y, &r)) return make_int(r);
+                return sxl_big_shl_i64(x, y);
+            }
+            case BIN_SHR: {
+                if (y < 0) { set_error(loc, "Negative shift count"); *ok = false; return make_none(); }
+                if (y >= 64) return make_int(x < 0 ? -1 : 0);   /* arithmetic floor, matches Python */
+                return make_int(x >> y);
+            }
             case BIN_DIV: {
                 if (y == 0) { set_error_t(loc, "ZeroDivisionError", "Division by zero"); *ok = false; return make_none(); }
                 return make_float((sxl_f64)x / (sxl_f64)y);
@@ -2230,7 +2348,12 @@ static SxlValue eval_node(AstNode *n, SxlEnv *env, bool *ok) {
             SxlValue out;
             switch (n->u.unary.op) {
                 case UN_NEG:
-                    if (v.kind == VAL_INT) out = make_int(-v.u.i);
+                    if (v.kind == VAL_INT) {
+                        /* v1.39.0: -INT64_MIN is exactly 2**63 */
+                        out = (v.u.i == INT64_MIN)
+                            ? big_neg(big_from_i64(v.u.i))
+                            : make_int(-v.u.i);
+                    }
                     else if (v.kind == VAL_BIG) out = big_neg(v);
                     else if (v.kind == VAL_FLOAT) out = make_float(-v.u.f);
                     else if (v.kind == VAL_BOOL) out = make_int(-(sxl_i64)v.u.b);
@@ -3655,7 +3778,13 @@ static SxlValue eval_call_impl(AstNode *callee, AstNode **args, int n_args,
             SxlValue vr = sxl_vm_call(fn.u.obj->ir_func, argvals, n_args,
                                       env->globals, loc, &vok);
             if (!vok) *ok = false;
-            return vr;
+            /* v1.39.0: typed i64 arithmetic that overflowed deopts to this
+             * dynamic call path, where bigint promotion runs. The VM's
+             * buffered output was discarded; the tree-walker re-emits it.
+             * The flag overrides a garbage error from the partial run. */
+            if (!sxl_deopt_requested()) return vr;
+            sxl_deopt_clear();
+            *ok = true;
         }
         AstNode *fnode = fn.u.obj->func_node;
         /* v1.31.0: enforce declared generic annotations on the arguments */
@@ -3723,6 +3852,8 @@ static SxlValue eval_call_impl(AstNode *callee, AstNode **args, int n_args,
          * lexically (the method object carries its class tag) */
         if (fn.u.obj->cls)
             scope_set(callenv->locals, "__class__", value_retain(*fn.u.obj->cls));
+        /* v1.39.0: which keyword args a named parameter consumed */
+        bool *kwused = n_kwargs > 0 ? calloc((size_t)n_kwargs, 1) : NULL;
         for (size_t i = param_start; i < fnode->u.func.param_count; i++) {
             if ((int)i == fnode->u.func.vararg_index) continue;  /* filled below */
             const char *pname = fnode->u.func.params[i];
@@ -3734,14 +3865,9 @@ static SxlValue eval_call_impl(AstNode *callee, AstNode **args, int n_args,
                         ? eval_annot_kind(fnode->u.func.param_types[i]) : 0;
             if (idx >= 0 && idx < n_args) {
                 scope_set(callenv->locals, pname, eval_coerce_kind(argvals[idx], pk));
-            } else if (fnode->u.func.defaults[i]) {
-                bool defok;
-                SxlValue dv = eval_node(fnode->u.func.defaults[i], fn.u.obj->closure ? fn.u.obj->closure : env, &defok);
-                if (!defok) { *ok = false; }
-                scope_set(callenv->locals, pname, eval_coerce_kind(dv, pk));
-                value_release(dv);
             } else {
-                /* check kwargs */
+                /* v1.39.0: an explicit keyword argument beats the default
+                 * value (it used to be shadowed by it) */
                 bool found_kw = false;
                 for (int k = 0; k < n_kwargs; k++) {
                     if (strcmp(kwargs[k]->u.kwarg.key, pname) == 0) {
@@ -3750,15 +3876,23 @@ static SxlValue eval_call_impl(AstNode *callee, AstNode **args, int n_args,
                         scope_set(callenv->locals, pname, eval_coerce_kind(kv, pk));
                         value_release(kv);
                         found_kw = true;
+                        if (kwused) kwused[k] = true;
                         break;
                     }
                 }
-                if (!found_kw) {
+                if (!found_kw && fnode->u.func.defaults[i]) {
+                    bool defok;
+                    SxlValue dv = eval_node(fnode->u.func.defaults[i], fn.u.obj->closure ? fn.u.obj->closure : env, &defok);
+                    if (!defok) { *ok = false; }
+                    scope_set(callenv->locals, pname, eval_coerce_kind(dv, pk));
+                    value_release(dv);
+                } else if (!found_kw) {
                     set_error(loc, "Missing argument '%s' to function", pname);
                     *ok = false;
                 }
             }
         }
+        if (!fnode->u.func.kwargs_name) { free(kwused); kwused = NULL; }   /* v1.39.0 */
         /* v1.37.0-wip: *args - every positional argument left over after the
          * named parameters becomes a list on the vararg param */
         if (*ok && fnode->u.func.vararg_index >= 0) {
@@ -3770,6 +3904,31 @@ static SxlValue eval_call_impl(AstNode *callee, AstNode **args, int n_args,
             for (size_t k = nnamed; k < (size_t)n_args; k++)
                 list_push(lst, argvals[k]);
             scope_set(callenv->locals, fnode->u.func.params[vi], lst);
+        }
+        /* v1.39.0: **kwargs - the keyword arguments NOT consumed by named
+         * parameters land in a dict on the kwargs parameter. */
+        if (*ok && fnode->u.func.kwargs_name) {
+            SxlValue d = make_dict();
+            /* the named parameters consumed their kwargs above; only the
+             * leftovers land in the dict */
+            for (int k = 0; k < n_kwargs; k++) {
+                if (kwused[k]) continue;
+                SxlValue key = make_string_c(kwargs[k]->u.kwarg.key);
+                SxlValue kv = eval_node(kwargs[k]->u.kwarg.value, env, ok);
+                if (!*ok) {
+                    free(kwused);
+                    value_release(key);
+                    value_release(d);
+                    return make_none();
+                }
+                dict_set(d, key, kv);
+                value_release(key);
+                value_release(kv);
+            }
+            free(kwused);
+            kwused = NULL;
+            scope_set(callenv->locals, fnode->u.func.kwargs_name, d);
+            value_release(d);
         }
         if (*ok) {
             bool bkok;
@@ -4682,6 +4841,38 @@ static Flow eval_block(AstBlock *b, SxlEnv *env, bool *ok) {
 
 /* ---------- program entry ---------- */
 
+/* v1.39.0: evaluator-only source run - the AOT binary carries the source
+ * text so a typed-overflow deopt can re-run the whole program on the
+ * tree-walker, whose bigint promotion is exact. */
+int sxl_eval_source_only(const char *source, const char *file) {
+    SxlLexResult lr = sxl_lex(source, file);
+    if (lr.error) {
+        fprintf(stderr, "SXL: lex error in deopt re-run\n");
+        sxl_lex_free(&lr);
+        return 3;
+    }
+    SxlParseResult pr = sxl_parse(lr.tokens.items, lr.tokens.count, file);
+    if (pr.error.message) {
+        fprintf(stderr, "SXL: parse error in deopt re-run\n");
+        sxl_parse_free(&pr);
+        sxl_lex_free(&lr);
+        return 3;
+    }
+    int vm_saved = sxl_vm_enabled;
+    sxl_vm_enabled = 0;   /* pure tree-walker: exact bigint arithmetic */
+    SxlEvalResult err = {0};
+    int code = sxl_eval_program(pr.program, file, &err);
+    sxl_vm_enabled = vm_saved;
+    if (!err.ok) {
+        fprintf(stderr, "SX Runtime Error:\n\n%d:%d\n\n%s\n",
+                err.loc.line, err.loc.col, err.message ? err.message : "");
+        free(err.message);
+    }
+    sxl_parse_free(&pr);
+    sxl_lex_free(&lr);
+    return code;
+}
+
 int sxl_eval_program(AstBlock *program, const char *file, SxlEvalResult *err) {
     err->ok = true;
     err->message = NULL;
@@ -4755,7 +4946,17 @@ int sxl_eval_program(AstBlock *program, const char *file, SxlEvalResult *err) {
         if (topfn && !sxl_ir_last_bail_why) {
             SxlLoc tloc = SXL_LOC_HERE(file, 1, 1);
             top_rv = sxl_vm_call(topfn, NULL, 0, globals, tloc, &top_ok_all);
-            top_ran = true;
+            /* v1.39.0: a typed-arithmetic overflow deopts the whole
+             * top-level run to the evaluator, whose bigint promotion is
+             * exact. Buffered VM output was discarded - the tree-walker
+             * re-emits it, so the output stays single and correct. */
+            if (sxl_deopt_requested()) {
+                sxl_deopt_clear();
+                top_ran = false;
+                top_ok_all = true;
+            } else {
+                top_ran = true;
+            }
         }
         sxl_ir_last_bail_fn = NULL; sxl_ir_last_bail_why = NULL;
     }
@@ -4898,7 +5099,12 @@ SxlValue sxl_rt_unary(int op, SxlValue v, SxlLoc loc, bool *ok) {
     *ok = true;
     switch ((UnaryOpKind)op) {
         case UN_NEG:
-            if (v.kind == VAL_INT) return make_int(-v.u.i);
+            if (v.kind == VAL_INT) {
+                /* v1.39.0: -INT64_MIN is exactly 2**63 */
+                return (v.u.i == INT64_MIN)
+                    ? big_neg(big_from_i64(v.u.i))
+                    : make_int(-v.u.i);
+            }
             if (v.kind == VAL_BIG) return big_neg(v);
             if (v.kind == VAL_FLOAT) return make_float(-v.u.f);
             if (v.kind == VAL_BOOL) return make_int(-(sxl_i64)v.u.b);
@@ -4939,7 +5145,9 @@ SxlValue sxl_rt_index(SxlValue obj, SxlValue idx, SxlLoc loc, bool *ok) {
          * Non-ASCII does ONE scan until the index is found. */
         SxlObject *o = obj.u.obj;
         size_t n = o->str_len;
-        if (sxl_str_is_ascii(o)) {
+        /* v1.39.0: pure ASCII AND binary (invalid UTF-8) strings index
+         * bytes directly - gzip/deflate payloads stay byte-honest */
+        if (sxl_str_is_bytewise(o)) {
             sxl_i64 i = idx.u.i;
             if (i < 0) i += (sxl_i64)n;
             if (i < 0 || (size_t)i >= n) {
@@ -5182,7 +5390,8 @@ SxlValue sxl_rt_slice(SxlValue obj, sxl_i64 start, sxl_i64 stop, sxl_i64 step,
     if (obj.kind == VAL_STRING) {
         const char *s = obj.u.obj->str;
         size_t n = obj.u.obj->str_len;
-        if (sxl_str_is_ascii(obj.u.obj)) {   /* v1.38.0: cached flag */
+        /* v1.39.0: byte slicing for ASCII AND binary strings */
+        if (sxl_str_is_bytewise(obj.u.obj)) {
             /* pure-ASCII: byte offsets == code point indexes, byte fast path */
             size_t cap = 16; char *buf = malloc(cap); size_t blen = 0;
             for (sxl_i64 i = start; step > 0 ? i < stop : i > stop; i += step) {
@@ -6084,17 +6293,27 @@ SxlValue sxl_rt_call_value(SxlScope *globals, SxlValue fn,
                  * reads resolved to globals) - a pure register call; the
                  * AST path is impossible without a func_node. */
                 IrFunc *ir0 = (IrFunc *)fn.u.obj->ir_func;
-                if (n_args == ir0->n_params)
-                    return sxl_vm_call(ir0, args, n_args, globals, loc, ok);
+                if (n_args == ir0->n_params) {
+                    SxlValue vr = sxl_vm_call(ir0, args, n_args, globals, loc, ok);
+                    if (!sxl_deopt_requested()) return vr;
+                    sxl_deopt_clear();   /* v1.39.0: deopt to the tree-walker */
+                    *ok = true;
+                    (void)vr;
+                } else {
                 set_error(loc, "function called with wrong argument count");
                 *ok = false;
                 return make_none();
+                }
             }
             bool has_defaults = false;
             for (size_t i = 0; i < fnode2->u.func.param_count; i++)
                 if (fnode2->u.func.defaults[i]) has_defaults = true;
             if (!has_defaults && n_args == (int)fnode2->u.func.param_count) {
-                return sxl_vm_call(fn.u.obj->ir_func, args, n_args, globals, loc, ok);
+                SxlValue vr = sxl_vm_call(fn.u.obj->ir_func, args, n_args, globals, loc, ok);
+                if (!sxl_deopt_requested()) return vr;
+                sxl_deopt_clear();   /* v1.39.0: deopt to the tree-walker */
+                *ok = true;
+                (void)vr;
             }
             /* v1.14.0: fewer args than params with literal defaults - the
              * VM fills them (exact evaluator callenv semantics) */

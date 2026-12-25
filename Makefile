@@ -5,7 +5,7 @@
 # only third-party API used at runtime is the platform socket API for the
 # `network` module, which is part of libc on Linux and ws2_32 on Windows.
 
-VERSION := 1.38.0
+VERSION := 1.39.0
 
 CC      ?= gcc
 # v1.34.0 lightweight build (Rust-like footprint): section-level GC lets the
@@ -147,6 +147,8 @@ test: $(BIN) $(BINRT)
 	./$(BIN) test tests/test_v141_biglit.sx
 	./$(BIN) test tests/test_v142_next_send.sx
 	./$(BIN) test tests/test_v143_audit.sx
+	./$(BIN) test tests/test_v144_kwargs.sx
+	./$(BIN) test tests/test_v145_overflow.sx
 	@for f in tests/*.sx examples/*.sx benchmarks/speedtest/src/sxl/*.sx; do ./$(BIN) fmt "$$f" >/dev/null 2>&1 || { echo "[FAIL] fmt $$f"; exit 1; }; done; echo "[PASS] fmt sweep (all sources format)"
 	./$(BIN) run tests/test_v134_bugs.sx > /tmp/sxl_v134_eval.out
 	./$(BIN) run tests/test_v134_bugs.sx --no-vm > /tmp/sxl_v134_novm.out
@@ -238,7 +240,7 @@ test: $(BIN) $(BINRT)
 	/tmp/sxl_enc_test | tail -1
 	# payload structure check: trailer magic, image magic, reloc sanity
 	./$(BIN) build -o /tmp/sxl_aot.bin tests/test_v190.sx && \
-	python3 -c "import struct; d=open('/tmp/sxl_aot.bin','rb').read(); m,t,pl,_=struct.unpack_from('<IIII',d,len(d)-16); assert m==0x314C5853; c,i=struct.unpack_from('<II',d,t); ih=struct.unpack_from('<IIii',d,t+8+c); assert ih[0]==0x494C5853 and ih[1]==4 and ih[2]>0 and ih[3]>=0; no=ih[2]; end=t+8+c+i; tbl=struct.unpack_from('<'+str(1+no)+'I',d,end-4*(1+no)); assert tbl[0]==no and tbl[1]==0 and tbl[-1]<c; print('[PASS] AOT capsule structure (trailer/image header/fn offset table)')"
+	python3 -c "import struct; d=open('/tmp/sxl_aot.bin','rb').read(); m,t,pl,_=struct.unpack_from('<IIII',d,len(d)-16); assert m==0x314C5853; c,i,sl=struct.unpack_from('<III',d,t); assert pl==16+c+i+sl; ih=struct.unpack_from('<IIii',d,t+16+c); assert ih[0]==0x494C5853 and ih[1]==4 and ih[2]>0 and ih[3]>=0; no=ih[2]; end=t+16+c+i; tbl=struct.unpack_from('<'+str(1+no)+'I',d,end-4*(1+no)); assert tbl[0]==no and tbl[1]==0 and tbl[-1]<c; print('[PASS] AOT capsule structure (trailer/image header/fn offset table)')"
 	# v1.10.0: Phase 2 completion + Phase 4 runtime behaviour, same harness.
 	./$(BIN) test tests/test_v1100.sx
 	./$(BIN) run tests/test_v1100.sx > /tmp/sxl_v1100_eval.out

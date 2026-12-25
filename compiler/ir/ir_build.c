@@ -2456,9 +2456,12 @@ static void emit_stmt(Builder *b, AstNode *s) {
                 s32 ct = emit_truthy(b, c, cl->loc.line);
                 s32 jnext = emit(b, OP_JMPIFNOT, RK_I64, ct, 0, 0, 0, 0, cl->loc.line);
                 emit_block_stmts(b, (AstBlock *)cl->u.ternary.then_branch);
+                /* v1.39.0: bound checked BEFORE the write - the old
+                 * post-increment check made ends[64] reachable on the
+                 * 65th branch of a long elif chain */
+                if (n_ends >= 64) { BAIL(b, "too many if-branches"); return; }
                 ends[n_ends++] = emit(b, OP_JMP, RK_I64, 0, 0, 0, 0, 0, cl->loc.line);
                 fn_code(b)->code[jnext].imm = fn_code(b)->n_code;
-                if (n_ends >= 64) { BAIL(b, "too many if-branches"); return; }
             }
             if (s->u.if_stmt.else_branch) emit_block_stmts(b, s->u.if_stmt.else_branch);
             s32 end = fn_code(b)->n_code;
@@ -3062,6 +3065,9 @@ IrFunc *sxl_ir_build_func_caps(AstNode *func_node, char **caps_names, s32 n_caps
     /* v1.31.0: generic functions keep their call-boundary checks on the
      * evaluator - lowering would skip enforcement */
     if (func_node->u.func.type_param_count > 0) return NULL;
+    /* v1.39.0: **kwargs lives on the evaluator (dict collection of the
+     * extra keyword arguments is not an IR construct) */
+    if (func_node->u.func.kwargs_name) return NULL;
     /* v1.14.0: literal default parameters are supported end to end
      * (sxl_vm_call fills missing trailing args at call time, the exact
      * evaluator semantics); non-literal defaults keep bailing honestly. */

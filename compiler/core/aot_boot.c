@@ -82,12 +82,13 @@ int sxl_aot_try_run_appended(void) {
     memcpy(&ph, file + tr.payload_off, sizeof(ph));
     const unsigned char *code = file + tr.payload_off + sizeof(ph);
     const unsigned char *image = code + ph.code_len;
+    const unsigned char *srcb = image + ph.image_len;
     /* v1.15.0: code_len == 0 is legal - a program whose every function is
      * interpret-only (try/except) ships image only. */
     if (ph.image_len == 0 ||
-        sizeof(ph) + ph.code_len + ph.image_len != tr.payload_len) { free(file); return -2; }
+        sizeof(ph) + ph.code_len + ph.image_len + ph.src_len != tr.payload_len) { free(file); return -2; }
 
-    return sxl_aot_run_payload(code, ph.code_len, image, ph.image_len);
+    return sxl_aot_run_payload(code, ph.code_len, image, ph.image_len, srcb, ph.src_len);
 }
 
 /* ---- image reader ---- */
@@ -112,7 +113,8 @@ static int rd_str(Rd *r, char **out) {
 
 /* runs the payload; returns the process exit code */
 int sxl_aot_run_payload(const unsigned char *code, size_t code_len,
-                        const unsigned char *image, size_t image_len) {
+                        const unsigned char *image, size_t image_len,
+                        const unsigned char *srcb, uint32_t src_len) {
     if (getenv("SXL_AOT_VERBOSE")) g_verbose = 1;
 
     Rd r = { image, image_len, 0 };
@@ -303,8 +305,10 @@ int sxl_aot_run_payload(const unsigned char *code, size_t code_len,
                     tbl[SXH_BOX_I] = (const void *)sxl_jit_box_i;
                     tbl[SXH_BOX_F] = (const void *)sxl_jit_box_f;
                     tbl[SXH_BOX_NONE] = (const void *)sxl_jit_box_none;
+extern void sxl_jit_ovf_mark(void);   /* v1.39.0 */
                     tbl[SXH_RET_OBJ] = (const void *)sxl_jit_ret_obj;
                     tbl[SXH_REL_ZERO] = (const void *)sxl_rt_release_assume_zero;
+                    tbl[SXH_OVF] = (const void *)sxl_jit_ovf_mark;
                     inited = 1;
                 }
                 if (rel.a < 0 || rel.a >= SXH_MAX || !tbl[rel.a]) goto corrupt;
@@ -380,6 +384,23 @@ int sxl_aot_run_payload(const unsigned char *code, size_t code_len,
     bool ok = true;
     SxlValue result = sxl_vm_call(fns[ih.entry_idx], NULL, 0, globals, loc, &ok);
     (void)result;
+
+    /* v1.39.0: a typed i64 overflow deopts the call - re-run the whole
+     * program on the evaluator from the payload's source text, where the
+     * bigint promotion is exact. The partial run's output was buffered
+     * and discarded. */
+    if (sxl_deopt_requested() && src_len > 0) {
+        /* the flag overrides a garbage error from the partial native run */
+        ok = true;
+        sxl_deopt_clear();
+        char *srcc = malloc((size_t)src_len + 1);
+        if (!srcc) return 3;
+        memcpy(srcc, srcb, src_len);
+        srcc[src_len] = 0;
+        int rc = sxl_eval_source_only(srcc, "program");
+        free(srcc);
+        return rc;
+    }
 
     if (!ok) {
         SxlLoc eloc; char *msg = NULL;

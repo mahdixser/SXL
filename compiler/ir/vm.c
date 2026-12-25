@@ -268,6 +268,7 @@ SxlEnv *sxl_vm_builtin_env(SxlScope *globals) {
  * error reported). This is the single source of IR execution semantics;
  * both the interpreter loop below and the JIT's sxl_jit_step use it. */
 #define SXL_VM_DONE (-2)
+#define SXL_VM_DEOPT (-3)   /* v1.39.0: typed i64 arithmetic overflowed */
 
 static unsigned long long g_opstats[256];
 static int g_opstats_on = -1;
@@ -354,21 +355,39 @@ static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
             *ok = false; return -1; } }
         return pc + 1;
 
-    /* ---- integer arithmetic ---- */
+    /* ---- integer arithmetic ----
+     * v1.39.0: silent wrap is gone. Overflow asks the caller to deopt the
+     * call into the dynamic evaluator, where bigint promotion is exact. */
     #define IOP(expr) do { f->ri[in->a] = (expr); return pc + 1; } while (0)
-    case OP_ADD_I: IOP(f->ri[in->b] + f->ri[in->c]);
-    case OP_SUB_I: IOP(f->ri[in->b] - f->ri[in->c]);
-    case OP_MUL_I: IOP(f->ri[in->b] * f->ri[in->c]);
+    case OP_ADD_I: {
+        s64 r;
+        if (__builtin_add_overflow(f->ri[in->b], f->ri[in->c], &r)) { sxl_deopt_request(); return SXL_VM_DEOPT; }
+        f->ri[in->a] = r;
+        return pc + 1;
+    }
+    case OP_SUB_I: {
+        s64 r;
+        if (__builtin_sub_overflow(f->ri[in->b], f->ri[in->c], &r)) { sxl_deopt_request(); return SXL_VM_DEOPT; }
+        f->ri[in->a] = r;
+        return pc + 1;
+    }
+    case OP_MUL_I: {
+        s64 r;
+        if (__builtin_mul_overflow(f->ri[in->b], f->ri[in->c], &r)) { sxl_deopt_request(); return SXL_VM_DEOPT; }
+        f->ri[in->a] = r;
+        return pc + 1;
+    }
     case OP_DIV_I:
         if (f->ri[in->c] == 0) { sxl_rt_error(loc, "Division by zero, line %d", in->line); *ok = false; return -1; }
         f->rf[in->a] = (f64)f->ri[in->b] / (f64)f->ri[in->c]; return pc + 1;
     case OP_FLOORDIV_I:
         if (f->ri[in->c] == 0) { sxl_rt_error(loc, "Integer division by zero, line %d", in->line); *ok = false; return -1; }
-        if (f->ri[in->c] == -1 && f->ri[in->b] == INT64_MIN) { sxl_rt_error(loc, "Integer division overflow (i64 min / -1), line %d", in->line); *ok = false; return -1; }
+        if (f->ri[in->c] == -1 && f->ri[in->b] == INT64_MIN) { sxl_deopt_request(); return SXL_VM_DEOPT; }   /* v1.39.0: exact 2**63 */
         IOP(f->ri[in->b] / f->ri[in->c]);
     case OP_MOD_I: {
         s64 y = f->ri[in->c];
         if (y == 0) { sxl_rt_error(loc, "Modulo by zero, line %d", in->line); *ok = false; return -1; }
+        if (y == -1) IOP((s64)0);   /* v1.39.0: C idiv would SIGFPE */
         s64 r = f->ri[in->b] % y;
         if (r != 0 && ((r < 0) != (y < 0))) r += y;
         IOP(r); }
@@ -377,24 +396,39 @@ static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
          * rounded 2**100 silently. Mirrors the evaluator's BIN_POW. */
         s64 base = f->ri[in->b], ey = f->ri[in->c];
         if (ey < 0) { f->rf[in->a] = pow((double)base, (double)ey); return pc + 1; }
-        if (ey > 64) { sxl_rt_error(loc, "Integer ** overflow (exponent %lld), line %d", (long long)ey, in->line); *ok = false; return -1; }
+        if (ey > 64) { sxl_deopt_request(); return SXL_VM_DEOPT; }   /* v1.39.0: exact bigint pow */
         unsigned long long acc = 1, b = (unsigned long long)(base < 0 ? -(unsigned long long)base : (unsigned long long)base);
         bool neg = (base < 0) && (ey % 2 == 1);
         for (s64 k = 0; k < ey; k++) {
             unsigned long long ov = 0;
-            if (__builtin_mul_overflow(acc, b, &ov)) { sxl_rt_error(loc, "Integer ** overflow (i64 range), line %d", in->line); *ok = false; return -1; }
+            if (__builtin_mul_overflow(acc, b, &ov)) { sxl_deopt_request(); return SXL_VM_DEOPT; }
             acc = ov;
         }
-        if (acc > 0x7fffffffffffffffULL && !(neg && acc == 0x8000000000000000ULL)) { sxl_rt_error(loc, "Integer ** overflow (i64 range), line %d", in->line); *ok = false; return -1; }
+        if (acc > 0x7fffffffffffffffULL && !(neg && acc == 0x8000000000000000ULL)) { sxl_deopt_request(); return SXL_VM_DEOPT; }
         f->ri[in->a] = neg ? -(s64)acc : (s64)acc;
         return pc + 1;
     }
     case OP_AND_I: IOP(f->ri[in->b] & f->ri[in->c]);
     case OP_OR_I:  IOP(f->ri[in->b] | f->ri[in->c]);
     case OP_XOR_I: IOP(f->ri[in->b] ^ f->ri[in->c]);
-    case OP_SHL_I: IOP(f->ri[in->b] << f->ri[in->c]);
-    case OP_SHR_I: IOP(f->ri[in->b] >> f->ri[in->c]);
-    case OP_NEG_I:    IOP(-f->ri[in->b]);
+    case OP_SHL_I: {
+        s64 y = f->ri[in->c];
+        if (y < 0) { sxl_rt_error(loc, "Negative shift count, line %d", in->line); *ok = false; return -1; }
+        if (y >= 64) { if (f->ri[in->b] == 0) IOP((s64)0); sxl_deopt_request(); return SXL_VM_DEOPT; }
+        s64 r;
+        if (__builtin_mul_overflow(f->ri[in->b], (s64)1 << y, &r)) { sxl_deopt_request(); return SXL_VM_DEOPT; }
+        IOP(r);
+    }
+    case OP_SHR_I: {
+        s64 y = f->ri[in->c];
+        if (y < 0) { sxl_rt_error(loc, "Negative shift count, line %d", in->line); *ok = false; return -1; }
+        if (y >= 64) IOP(f->ri[in->b] < 0 ? (s64)-1 : (s64)0);
+        IOP(f->ri[in->b] >> y);
+    }
+    case OP_NEG_I: {
+        if (f->ri[in->b] == INT64_MIN) { sxl_deopt_request(); return SXL_VM_DEOPT; }   /* v1.39.0: exact */
+        IOP(-f->ri[in->b]);
+    }
     case OP_BITNOT_I: IOP(~f->ri[in->b]);
 
     /* ---- float arithmetic ---- */
@@ -813,8 +847,8 @@ static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
     case OP_PRINT: {
         char *out = NULL; size_t l = 0, c = 0;
         sxl_value_str(f->ro[in->a], &out, &l, &c, false);
-        fwrite(out, 1, l, stdout);
-        fputc('\n', stdout);
+        sxl_outbuf_write(out, l);
+        sxl_outbuf_write("\n", 1);
         free(out);
         return pc + 1; }
 
@@ -888,8 +922,12 @@ SxlValue sxl_vm_call(IrFunc *fn, SxlValue *args, int n_args,
         return none;
     }
     s_vm_depth++;
+    sxl_outbuf_enter();   /* v1.39.0: VM/JIT output is buffered; a deopted
+                           * call's partial output is discarded and the
+                           * tree-walker re-emits it */
     SxlValue r = sxl_vm_call_impl(fn, args, n_args, globals, loc, ok);
     s_vm_depth--;
+    sxl_outbuf_exit();
     return r;
 }
 
@@ -1007,6 +1045,7 @@ static SxlValue sxl_vm_call_impl(IrFunc *fn, SxlValue *args, int n_args,
         pc = vm_step(&f, fn, pc, globals, benv, &argbuf, &argbuf_cap,
                      loc, ok, &result);
         if (pc == SXL_VM_DONE) break;
+        if (pc == SXL_VM_DEOPT) break;   /* v1.39.0: caller re-runs dynamically */
         if (pc < 0) {
             /* v1.15.0 Phase B3: try/except unwinding (unchanged) */
             /* v1.15.0 Phase B3: try/except unwinding. An op failed

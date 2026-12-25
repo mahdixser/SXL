@@ -157,6 +157,11 @@ struct AstNode {
             /* v1.37.0-wip: *args - index of the vararg param (the extra
              * positional arguments arrive there as a list); -1 = none */
             int vararg_index;
+            /* v1.39.0: **kwargs - name of the parameter that collects the
+             * extra keyword arguments as a dict; NULL when absent. The IR
+             * does not lower functions with one (they run on the
+             * evaluator, like generators). */
+            char *kwargs_name;
             AstNode **defaults; /* parallel to params; NULL when no default */
             AstBlock *body;
             char *name; size_t name_len;

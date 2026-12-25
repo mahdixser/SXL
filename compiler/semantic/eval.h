@@ -110,7 +110,12 @@ struct SxlObject {
      * on first use) and then every len()/index/slice on the string is O(1)
      * instead of rescanning all bytes per call - the audit's httpparse
      * timeout was exactly this O(n^2). */
-    unsigned char str_ascii;   /* 0=unknown, 1=pure ASCII, 2=has non-ASCII */
+    /* v1.39.0 states: 0=unknown (lazy), 1=pure ASCII (nchars==str_len),
+     * 2=valid UTF-8 with multi-byte characters (nchars = code points),
+     * 3=INVALID UTF-8, i.e. binary data (nchars = str_len, indexing and
+     * slicing are byte-wise O(1)). State 3 keeps gzip/deflate payloads,
+     * chr(128..255) and file bytes honest: len(chr(139)) is 1, not 0. */
+    unsigned char str_ascii;
     size_t str_nchars;         /* code point count, valid when str_ascii */
     /* v1.38.0: memoized FNV-1a hash for dict keys - hot dict workloads
      * (counters, maps) re-hash the same key strings on every lookup */
@@ -192,6 +197,7 @@ typedef struct {
 
 /* Run a parsed program. Returns the exit code to propagate to the shell. */
 int sxl_eval_program(AstBlock *program, const char *file, SxlEvalResult *err);
+int sxl_eval_source_only(const char *source, const char *file);   /* v1.39.0 */
 
 /* Pretty-print a value to a growable buffer, used by print and str(). */
 void sxl_value_str(SxlValue v, char **out, size_t *out_len, size_t *out_cap, bool repr);

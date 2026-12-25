@@ -314,6 +314,7 @@ static void pl_add_abs(PatchList *p, size_t patch_pos, size_t abs_off) {
 /* Map IR pc -> emitted byte offset. Built as we emit. */
 typedef struct { int32_t pc; size_t off; } PcOff;
 typedef struct { PcOff *items; size_t count, cap; } PcOffMap;
+typedef struct { size_t site, resume; } OvfSite;   /* v1.39.0 */
 static void pom_add(PcOffMap *m, int32_t pc, size_t off) {
     if (m->count >= m->cap) { m->cap = m->cap ? m->cap * 2 : 64; m->items = realloc(m->items, m->cap * sizeof(PcOff)); }
     m->items[m->count].pc = pc;
@@ -404,6 +405,8 @@ typedef struct {
     EmitBuf code;
     PcOffMap pc_off;
     PatchList patches;
+    /* v1.39.0: overflow sites - `jo rel32` patched to the cold stubs */
+    OvfSite *ovf; size_t n_ovf, cap_ovf;
     IrFunc *fn;
     bool failed;
     /* v1.15.0 Phase C1: register allocator state. NULL = allocation
@@ -451,6 +454,7 @@ static void aot_add(JitCompiler *c, size_t patch_off, int kind, int32_t a, int64
 
 /* forward decls: the helpers are defined below the compiler section */
 int sxl_jit_step(SxlVmFrame *f, IrFunc *fn, SxlScope *globals, bool *ok, SxlLoc *loc, int pc);
+void sxl_jit_ovf_mark(void);   /* v1.39.0: overflow deopt marker */
 int sxl_jit_op(SxlVmFrame *f, IrInstr *in, IrFunc *fn, SxlScope *globals, SxlLoc *loc, bool *ok);
 int sxl_jit_call_user(SxlVmFrame *f, int dst, IrFunc *callee, int argbase, int argc, SxlScope *globals, SxlLoc *loc, bool *ok);
 void sxl_jit_mov_obj(SxlVmFrame *f, int dst, int src);
@@ -473,6 +477,7 @@ static void *jit_helper_addr(int id) {
         case SXH_BOX_I:     return (void *)(uintptr_t)sxl_jit_box_i;
         case SXH_BOX_F:     return (void *)(uintptr_t)sxl_jit_box_f;
         case SXH_BOX_NONE:  return (void *)(uintptr_t)sxl_jit_box_none;
+        case SXH_OVF:       return (void *)(uintptr_t)sxl_jit_ovf_mark;
         case SXH_RET_OBJ:   return (void *)(uintptr_t)sxl_jit_ret_obj;
         case SXH_REL_ZERO:  return (void *)(uintptr_t)sxl_rt_release_assume_zero;
     }
@@ -652,7 +657,53 @@ static void emit_icmp(JitCompiler *c, uint8_t setcc, IrInstr *in) {
 static const uint8_t rm_form[6] = { 0x01, 0x29, 0, 0x21, 0x09, 0x31 };
 static const uint8_t reg_form[6] = { 0x03, 0x2B, 0, 0x23, 0x0B, 0x33 };
 
-static void emit_iop_form(JitCompiler *c, ArithOp op, int dst, int src_reg, int src_vreg) {
+/* v1.39.0: overflow deopt marker. Called from the per-site cold stubs:
+ * sets the deopt flag; the native function keeps running on wrapped
+ * values (harmless: arithmetic is trap-free and object registers stay
+ * valid), the outermost VM wrapper sees the flag and the evaluator
+ * re-runs the call with exact bigint semantics. */
+void sxl_jit_ovf_mark(void) {
+    static long long g_ovf_marks = 0;
+    if (getenv("SXL_OVF_TRACE")) fprintf(stderr, "[ovf] mark #%lld\n", ++g_ovf_marks);
+    sxl_deopt_request();
+}
+
+/* record an overflow site: emits `jCC rel32` (patched later to the stub);
+ * CC2 == 0 means JO (0x88) */
+static void jit_ovf_site2(JitCompiler *c, unsigned char cc) {
+    if (getenv("SXL_NO_OVF_STUBS")) return;   /* temporary bisect switch */
+    eb_byte(&c->code, 0x0F); eb_byte(&c->code, cc);
+    size_t site = eb_pos(&c->code);
+    eb_dword(&c->code, 0);
+    if (c->n_ovf >= c->cap_ovf) {
+        c->cap_ovf = c->cap_ovf ? c->cap_ovf * 2 : 16;
+        c->ovf = realloc(c->ovf, c->cap_ovf * sizeof(*c->ovf));
+    }
+    c->ovf[c->n_ovf++] = (OvfSite){ site, eb_pos(&c->code) };
+}
+
+/* append the out-of-line stubs and patch the jCC rel32s. The stub sets
+ * the deopt flag, then jumps to the function's None-return epilogue: the
+ * native call returns cleanly (frame/arena teardown stays balanced), the
+ * outermost VM wrapper sees the flag and the evaluator re-runs the whole
+ * call with exact bigint semantics. */
+static void jit_emit_ovf_stubs(JitCompiler *c, size_t err_off) {
+    for (size_t k = 0; k < c->n_ovf; k++) {
+        size_t stub = c->code.len;
+        /* the site records the rel32 position: next insn = site + 4 */
+        int32_t rel = (int32_t)(stub - (c->ovf[k].site + 4));
+        memcpy(c->code.buf + c->ovf[k].site, &rel, 4);
+        emit_call_ptr(c, PREF_HELPER, SXH_OVF, 0);
+        eb_byte(&c->code, 0xE9);                  /* jmp err epilogue */
+        size_t jp = eb_pos(&c->code);
+        eb_dword(&c->code, 0);
+        int32_t brel = (int32_t)(err_off - (jp + 4));
+        memcpy(c->code.buf + jp, &brel, 4);
+    }
+    free(c->ovf); c->ovf = NULL; c->n_ovf = c->cap_ovf = 0;
+}
+
+static void emit_iop_form_inner(JitCompiler *c, ArithOp op, int dst, int src_reg, int src_vreg) {
     EmitBuf *e = &c->code;
     if (op == AI_MUL) {
         rex(e, true, dst >= 8, false, src_reg >= 8 || src_reg < 0);
@@ -674,6 +725,13 @@ static void emit_iop_form(JitCompiler *c, ArithOp op, int dst, int src_reg, int 
         sib(e, 3, 4, R13);
         eb_dword(e, (uint32_t)(src_vreg * 8));
     }
+}
+
+/* v1.39.0: add/sub/mul get an overflow site right after the op - the
+ * cold stub sets the deopt flag and the call re-runs dynamically */
+static void emit_iop_form(JitCompiler *c, ArithOp op, int dst, int src_reg, int src_vreg) {
+    emit_iop_form_inner(c, op, dst, src_reg, src_vreg);
+    if (op == AI_ADD || op == AI_SUB || op == AI_MUL) jit_ovf_site2(c, 0x80);
 }
 
 static void emit_iarith(JitCompiler *c, ArithOp op, IrInstr *in) {
@@ -2370,23 +2428,68 @@ static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
         case OP_OR_I:  emit_iarith(c, AI_OR,  in); return;
         case OP_XOR_I: emit_iarith(c, AI_XOR, in); return;
         case OP_SHL_I: {
+            /* v1.39.0: x86 masks the count to 6 bits and shifts wrap, but
+             * the language promotes to bigint - guard the count and
+             * verify the shift round-trips, else run the exact
+             * interpreter step. Shifts are rare in hot code, so the
+             * fork-sync fallback shape (see OP_DIV_I) costs nothing. */
+            ra_sync_at_fork(c);
             ld_i64_l(c, RAX, in->b);
             ld_i64_l(c, RCX, in->c);
-            /* shl rax, cl: REX.W D3 /4 ModRM(3,4,RAX) */
-            rex(&c->code, true, false, false, false); eb_byte(&c->code, 0xD3); modrm(&c->code, 3, 4, RAX);
+            /* cmp rcx, 64 (48 83 F9 40) */
+            eb_byte(&c->code, 0x48); eb_byte(&c->code, 0x83); eb_byte(&c->code, 0xF9); eb_byte(&c->code, 0x40);
+            eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x83);   /* jae rel32 */
+            size_t sh_guard = eb_pos(&c->code);
+            eb_dword(&c->code, 0);
+            rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x89);
+            modrm(&c->code, 3, RDX, RAX);          /* mov rdx, rax (orig b) */
+            rex(&c->code, true, false, false, false); eb_byte(&c->code, 0xD3);
+            modrm(&c->code, 3, 4, RAX);            /* shl rax, cl */
             st_i64_l(c, in->a, RAX);
+            /* round-trip check: (b << c) >> c must give back b */
+            rex(&c->code, true, false, false, false); eb_byte(&c->code, 0xD3);
+            modrm(&c->code, 3, 7, RDX);            /* sar rdx, cl */
+            rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x39);
+            modrm(&c->code, 3, RDX, RAX);          /* cmp rax, rdx */
+            eb_byte(&c->code, 0x74); eb_byte(&c->code, 0x03);   /* je +3 (done) */
+            eb_byte(&c->code, 0xE9);               /* jmp rel32 -> fallback */
+            size_t sh_bad = eb_pos(&c->code);
+            eb_dword(&c->code, 0);
+            eb_byte(&c->code, 0xE9);               /* jmp rel32 -> done */
+            size_t sh_over = eb_pos(&c->code);
+            eb_dword(&c->code, 0);
+            size_t sh_fb = eb_pos(&c->code);
+            pl_add_abs(&c->patches, sh_guard, sh_fb);
+            pl_add_abs(&c->patches, sh_bad, sh_fb);
+            emit_fallback(c, pc);
+            pl_add_abs(&c->patches, sh_over, eb_pos(&c->code));
             return;
         }
         case OP_SHR_I: {
+            /* v1.39.0: counts >= 64 (and negatives) must match the
+             * interpreter's -1/0 result - x86 would mask the count */
+            ra_sync_at_fork(c);
             ld_i64_l(c, RAX, in->b);
             ld_i64_l(c, RCX, in->c);
+            eb_byte(&c->code, 0x48); eb_byte(&c->code, 0x83); eb_byte(&c->code, 0xF9); eb_byte(&c->code, 0x40); /* cmp rcx, 64 */
+            eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x83);   /* jae rel32 */
+            size_t sr_guard = eb_pos(&c->code);
+            eb_dword(&c->code, 0);
             rex(&c->code, true, false, false, false); eb_byte(&c->code, 0xD3); modrm(&c->code, 3, 5, RAX); /* sar rax, cl */
             st_i64_l(c, in->a, RAX);
+            eb_byte(&c->code, 0xE9);               /* jmp rel32 -> done */
+            size_t sr_over = eb_pos(&c->code);
+            eb_dword(&c->code, 0);
+            size_t sr_fb = eb_pos(&c->code);
+            pl_add_abs(&c->patches, sr_guard, sr_fb);
+            emit_fallback(c, pc);
+            pl_add_abs(&c->patches, sr_over, eb_pos(&c->code));
             return;
         }
         case OP_NEG_I: {
             ld_i64_l(c, RAX, in->b);
             rex(&c->code, true, false, false, false); eb_byte(&c->code, 0xF7); modrm(&c->code, 3, 3, RAX); /* neg rax */
+            jit_ovf_site2(c, 0x80);   /* v1.39.0: neg of INT64_MIN overflows */
             st_i64_l(c, in->a, RAX);
             return;
         }
@@ -2452,6 +2555,21 @@ static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
             eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x84);   /* jz rel32 */
             size_t patch = eb_pos(&c->code);
             eb_dword(&c->code, 0);
+            /* v1.39.0: INT64_MIN / -1 traps - deopt the call instead; the
+             * evaluator promotes the exact 2**63 quotient. ra_sync already
+             * ran, so the helper call cannot clobber cached registers. */
+            eb_byte(&c->code, 0x48); eb_byte(&c->code, 0x83); eb_byte(&c->code, 0xF9); eb_byte(&c->code, 0xFF); /* cmp rcx, -1 */
+            eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x85);   /* jne rel32 -> fast path */
+            size_t fd_skip = eb_pos(&c->code);
+            eb_dword(&c->code, 0);
+            emit_call_ptr(c, PREF_HELPER, SXH_OVF, 0);
+            eb_byte(&c->code, 0x48); eb_byte(&c->code, 0x31); eb_byte(&c->code, 0xC0); /* xor rax, rax */
+            st_i64_l(c, in->a, RAX);
+            eb_byte(&c->code, 0xE9);
+            size_t ovf_done = eb_pos(&c->code);
+            eb_dword(&c->code, 0);                  /* jmp to the join */
+            size_t fd_cont = eb_pos(&c->code);
+            { int32_t rel = (int32_t)(fd_cont - (fd_skip + 4)); memcpy(c->code.buf + fd_skip, &rel, 4); }
             rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x99); /* cqo */
             rex(&c->code, true, false, false, false); eb_byte(&c->code, 0xF7);
             modrm(&c->code, 3, 7, RCX);             /* idiv rcx */
@@ -2465,6 +2583,7 @@ static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
             pl_add_abs(&c->patches, patch, fb_pos);
             emit_fallback(c, pc);
             pl_add_abs(&c->patches, over, eb_pos(&c->code));
+            pl_add_abs(&c->patches, ovf_done, eb_pos(&c->code));
             return;
         }
         case OP_MOD_I: {
@@ -2481,6 +2600,19 @@ static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
             eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x84);   /* jz rel32 */
             size_t patch = eb_pos(&c->code);
             eb_dword(&c->code, 0);
+            /* v1.39.0: INT64_MIN % -1 traps - deopt; the evaluator's
+             * modulo returns 0 for y == -1 exactly like this path. */
+            eb_byte(&c->code, 0x48); eb_byte(&c->code, 0x83); eb_byte(&c->code, 0xF9); eb_byte(&c->code, 0xFF); /* cmp rcx, -1 */
+            eb_byte(&c->code, 0x0F); eb_byte(&c->code, 0x85);   /* jne rel32 -> fast path */
+            size_t mod_skip = eb_pos(&c->code);
+            eb_dword(&c->code, 0);
+            emit_call_ptr(c, PREF_HELPER, SXH_OVF, 0);
+            eb_byte(&c->code, 0x48); eb_byte(&c->code, 0x31); eb_byte(&c->code, 0xD2); /* xor rdx, rdx */
+            eb_byte(&c->code, 0xE9);
+            size_t mod_ovf_join = eb_pos(&c->code);
+            eb_dword(&c->code, 0);                  /* jmp to the store */
+            size_t mod_cont = eb_pos(&c->code);
+            { int32_t rel = (int32_t)(mod_cont - (mod_skip + 4)); memcpy(c->code.buf + mod_skip, &rel, 4); }
             rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x99); /* cqo */
             rex(&c->code, true, false, false, false); eb_byte(&c->code, 0xF7);
             modrm(&c->code, 3, 7, RCX);             /* idiv rcx -> rdx = rem */
@@ -2495,6 +2627,10 @@ static void compile_instr(JitCompiler *c, IrInstr *in, int pc) {
             rex(&c->code, true, false, false, false); eb_byte(&c->code, 0x01);
             modrm(&c->code, 3, RCX, RDX);           /* add rdx, rcx */
             /* store: rdx already holds the result */
+            {
+                int32_t mj = (int32_t)(eb_pos(&c->code) - (mod_ovf_join + 4));
+                memcpy(c->code.buf + mod_ovf_join, &mj, 4);
+            }
             st_i64_l(c, in->a, RDX);
             /* v1.15.0: the fast path MUST skip the fallback - the step
              * call re-executes this instruction as a C call, which
@@ -2756,6 +2892,10 @@ static bool jit_compile_core(JitCompiler *c) {
     size_t err_off = eb_pos(&c->code);
     emit_ret_none(c);
 
+    /* v1.39.0: overflow stubs - after the error epilogue exists, before
+     * the jump fix-ups run */
+    jit_emit_ovf_stubs(c, err_off);
+
     /* Fix up jumps. */
     for (size_t i = 0; i < c->patches.count; i++) {
         Patch *p = &c->patches.items[i];
@@ -2817,6 +2957,7 @@ bool sxl_jit_compile(SxlJitCtx *ctx, IrFunc *fn) {
     eb_init(&c.code);
     if (!jit_compile_core(&c)) {
         eb_free(&c.code); free(c.patches.items); free(c.pc_off.items);
+        free(c.ovf);
         ctx->stats.fell_back++;
         return false;
     }
@@ -2852,6 +2993,7 @@ bool sxl_jit_compile(SxlJitCtx *ctx, IrFunc *fn) {
     void *mem = mmap(NULL, mapped, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mem == MAP_FAILED) {
         eb_free(&c.code); free(c.patches.items); free(c.pc_off.items);
+        free(c.ovf);
         ctx->stats.fell_back++;
         return false;
     }

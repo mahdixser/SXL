@@ -249,6 +249,15 @@ static void parse_params(Parser *p, AstNode *fn) {
             if (!match(p, T_COMMA)) break;
             continue;
         }
+        /* v1.39.0: **kwargs - collects the extra keyword arguments as a
+         * dict. Must be the last parameter (mirrors Python). */
+        if (check(p, T_DSTAR)) {
+            advance(p);
+            const SxlToken *st = expect(p, T_NAME, "parameter name after '**'");
+            fn->u.func.kwargs_name = ast_strdup(p->arena, st->name, st->name_len);
+            if (!match(p, T_COMMA)) break;
+            continue;
+        }
         const SxlToken *t = expect(p, T_NAME, "parameter name");
         char *pname = ast_strdup(p->arena, t->name, t->name_len);
         AstNode *def = NULL;

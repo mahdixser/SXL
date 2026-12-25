@@ -34,6 +34,7 @@ enum SxlAotHelper {
     SXH_BOX_NONE,       /* sxl_jit_box_none                           */
     SXH_RET_OBJ,        /* sxl_jit_ret_obj                            */
     SXH_REL_ZERO,       /* sxl_rt_release_assume_zero                 */
+    SXH_OVF,            /* v1.39.0: overflow marker - sets the deopt flag */
     SXH_MAX
 };
 
@@ -65,7 +66,10 @@ typedef struct {
 typedef struct {
     uint32_t code_len;
     uint32_t image_len;
-    /* code bytes, image bytes, then the trailer below (file tail) */
+    uint32_t src_len;      /* v1.39.0: source text appended for the deopt
+                            * re-run (typed overflow -> evaluator) */
+    uint32_t _pad;
+    /* code bytes, image bytes, source bytes, then the trailer (file tail) */
 } SxlAotPayloadHdr;
 
 #define SXL_AOT_TRAILER_MAGIC 0x314C5853u /* "SXL1" little-endian */
@@ -92,6 +96,7 @@ bool sxl_aot_emit_program(SxlAotObject *out, const char **fail_fn, const char **
  * plain template (no payload) so the caller proceeds normally. */
 int  sxl_aot_try_run_appended(void);
 int  sxl_aot_run_payload(const unsigned char *code, size_t code_len,
-                         const unsigned char *image, size_t image_len);
+                         const unsigned char *image, size_t image_len,
+                         const unsigned char *src, uint32_t src_len);
 
 #endif /* SXL_AOT_RELOC_H */
