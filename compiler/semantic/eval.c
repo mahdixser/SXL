@@ -29,7 +29,6 @@ static SxlScope *g_rt_globals = NULL;
 #include "sxl_arena.h"
 #include <stdio.h>
 #include <stdlib.h>
-#include <execinfo.h>
 #include <string.h>
 #include <ctype.h>
 #include <math.h>
