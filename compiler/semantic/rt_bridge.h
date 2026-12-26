@@ -23,6 +23,13 @@ SxlValue sxl_rt_make_dict(void);
 /* refcounting */
 SxlValue sxl_rt_retain(SxlValue v);
 void     sxl_rt_release(SxlValue v);
+extern int sxl_ir_gate_aot_lenient; /* v1.40.0a: set by cmd_build - the
+                                     * AOT deopt replays on a FRESH
+                                     * evaluator (fresh globals), so
+                                     * global-state writes are safe to
+                                     * lower there; run/JIT replays in
+                                     * the same context and must stay
+                                     * strict (globals = side effects) */
 int      ir_func_calls_module_attr(AstNode *func_node);
 int      ir_func_calls_side_effect(AstNode *func_node, char **names, int n_names);
 int      sxl_deopt_requested(void);   /* v1.39.0 */

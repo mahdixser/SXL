@@ -589,6 +589,10 @@ static void ns_free(NameSet *s) {
     for (s32 i = 0; i < s->n; i++) free(s->v[i]);
     free(s->v); s->v = NULL; s->n = s->cap = 0;
 }
+/* v1.40.0a: import bindings for the side-effect gate (filled by
+ * sxl_ir_program_scan, read by the gate helpers below) */
+static NameSet g_gate_modules; /* names bound by `import X [as Y]`  */
+
 static void ns_add_target(NameSet *s, AstNode *t) {
     if (!t) return;
     if (t->kind == AST_NAME) { ns_add(s, t->u.name.name); return; }
@@ -2976,7 +2980,20 @@ static void scan_globals_block(AstBlock *blk) {
 void sxl_ir_program_scan(AstBlock *prog) {
     g_retn = 0;
     g_mod_gn = 0;
+    ns_free(&g_gate_modules);
+    memset(&g_gate_modules, 0, sizeof g_gate_modules);
     if (!prog) return;
+    /* v1.40.0a: record `import X [as Y]` bindings so the side-effect
+     * gate can tell module namespaces from module-level objects */
+    for (size_t i = 0; i < prog->count; i++) {
+        AstNode *s = prog->items[i];
+        if (s && s->kind == AST_IMPORT && s->u.import.names &&
+            s->u.import.names[0]) {
+            const char *bind = s->u.import.alias ? s->u.import.alias
+                                                 : s->u.import.names[0];
+            ns_add(&g_gate_modules, bind);
+        }
+    }
     scan_globals_block(prog);   /* module-level bindings (funcs skipped) */
     for (size_t i = 0; i < prog->count; i++) {
         AstNode *s = prog->items[i];
@@ -3064,6 +3081,152 @@ IrFunc *sxl_ir_build_func(AstNode *func_node) {
 /* v1.14.0: build with hidden capture params (cells). caps_names order is
  * fixed by the caller (the capture scan of the nested def); each hidden
  * param is an OBJ slot holding the shared cell. */
+/* v1.40.0a: the gate knows the function's local names - params plus
+ * names bound by assignment inside the body, minus names declared
+ * `global`. Only effects that escape the frame can survive a deopt
+ * replay: module calls, writes to globals, writes to global list
+ * elements, method calls on non-local receivers. Local list
+ * append/index/write cannot escape, so simple list functions lower
+ * again (1.39 parity; nested_sum/accumulate build test). */
+/* v1.40.0a: 0 = strict (run/JIT: a deopt replay re-runs defs in the
+ * SAME evaluator context, so global-state writes escape and are
+ * repeated) - 1 = AOT (the replay re-parses the source into a fresh
+ * evaluator, discarding the partial native run's globals). */
+int sxl_ir_gate_aot_lenient = 0;
+static NameSet g_gate_locals;  /* params + assigned names           */
+static NameSet g_gate_globals; /* names declared `global` in the fn */
+
+/* v1.40.0a: fs is the I/O namespace - its calls observe the world.
+ * Every other imported module today (string, math, re, statistics, ...)
+ * computes without side effects, so calling it cannot be repeated by a
+ * deopt replay (1.39 lowered string/math calls inside AOT functions;
+ * tests/test_v118_defs.sx use_all test). */
+static bool gate_module_pure(const char *nm) {
+    return nm && strcmp(nm, "fs") != 0;
+}
+
+/* is obj.attr(...) observable across a deopt replay? */
+static bool gate_attr_call_observable(AstNode *recv) {
+    if (!recv || recv->kind != AST_NAME) return true;      /* complex */
+    const char *rn = recv->u.name.name;
+    if (ns_has(&g_gate_locals, rn)) return false;          /* local obj */
+    if (ns_has(&g_gate_modules, rn)) return !gate_module_pure(rn);
+    /* not local, not an import: a module-level object (STRICT: escapes)
+     * or an unscanned name (the run path scans conservatively) */
+    return !sxl_ir_gate_aot_lenient;
+}
+
+static bool node_calls_module_attr(AstNode *n);
+static bool block_calls_module_attr(AstBlock *bl);
+
+static void gate_bind_targets(NameSet *out, AstNode *t) {
+    if (!t) return;
+    if (t->kind == AST_NAME) {
+        if (ns_has(&g_gate_globals, t->u.name.name)) return;
+        ns_add(out, t->u.name.name);
+        return;
+    }
+    if (t->kind == AST_LIST || t->kind == AST_TUPLE)
+        for (size_t i = 0; i < t->u.list.count; i++)
+            gate_bind_targets(out, t->u.list.items[i]);
+}
+
+static void gate_bind_stmts(NameSet *out, AstBlock *blk) {
+    if (!blk) return;
+    for (size_t i = 0; i < blk->count; i++) {
+        AstNode *s = blk->items[i];
+        if (!s) continue;
+        switch (s->kind) {
+            case AST_EXPR_STMT:
+                if (s->u.block.body)
+                    for (size_t k = 0; k < s->u.block.body->count; k++)
+                        scan_assigned_expr(s->u.block.body->items[k], out);
+                break;
+            case AST_ASSIGN:
+                gate_bind_targets(out, s->u.assign.target);
+                if (s->u.assign.value) scan_assigned_expr(s->u.assign.value, out);
+                break;
+            case AST_AUGASSIGN:
+                gate_bind_targets(out, s->u.augassign.target);
+                if (s->u.augassign.value) scan_assigned_expr(s->u.augassign.value, out);
+                break;
+            case AST_FOR:
+                gate_bind_targets(out, s->u.for_stmt.target);
+                if (s->u.for_stmt.iterable)
+                    scan_assigned_expr(s->u.for_stmt.iterable, out);
+                gate_bind_stmts(out, s->u.for_stmt.body);
+                break;
+            case AST_WHILE:
+                if (s->u.while_stmt.cond)
+                    scan_assigned_expr(s->u.while_stmt.cond, out);
+                gate_bind_stmts(out, s->u.while_stmt.body);
+                break;
+            case AST_IF:
+                for (size_t c = 0; c < s->u.if_stmt.clause_count; c++) {
+                    AstNode *cl = s->u.if_stmt.clauses[c];
+                    if (cl->u.ternary.cond)
+                        scan_assigned_expr(cl->u.ternary.cond, out);
+                    gate_bind_stmts(out, (AstBlock *)cl->u.ternary.then_branch);
+                }
+                gate_bind_stmts(out, (AstBlock *)s->u.if_stmt.else_branch);
+                break;
+            case AST_RETURN:
+                if (s->u.ret.value) scan_assigned_expr(s->u.ret.value, out);
+                break;
+            case AST_GLOBAL:
+                /* `global g`: g stays a module global - an assignment to
+                 * it inside this def escapes the frame */
+                for (size_t k = 0; k < s->u.names_list.name_count; k++)
+                    ns_add(&g_gate_globals, s->u.names_list.names[k]);
+                break;
+            /* AST_FUNC: the def binds its own name but its body is its
+             * own scope; the nested def is gated separately */
+            default: break;
+        }
+    }
+}
+
+static void gate_setup(AstNode *func_node) {
+    ns_free(&g_gate_locals); ns_free(&g_gate_globals);
+    memset(&g_gate_locals, 0, sizeof g_gate_locals);
+    memset(&g_gate_globals, 0, sizeof g_gate_globals);
+    if (!func_node || func_node->kind != AST_FUNC) return;
+    for (size_t i = 0; i < func_node->u.func.param_count; i++)
+        if (func_node->u.func.params[i])
+            ns_add(&g_gate_locals, func_node->u.func.params[i]);
+    gate_bind_stmts(&g_gate_locals, func_node->u.func.body);
+}
+
+static void gate_teardown(void) {
+    ns_free(&g_gate_locals); ns_free(&g_gate_globals);
+    memset(&g_gate_locals, 0, sizeof g_gate_locals);
+    memset(&g_gate_globals, 0, sizeof g_gate_globals);
+}
+
+/* does a write to this assignment target escape the function frame? */
+static bool assign_target_escapes(AstNode *t) {
+    if (!t || sxl_ir_gate_aot_lenient) return false;
+    switch (t->kind) {
+        case AST_NAME:
+            return !ns_has(&g_gate_locals, t->u.name.name);
+        case AST_INDEX:
+            if (t->u.index.obj && t->u.index.obj->kind == AST_NAME) {
+                if (!ns_has(&g_gate_locals, t->u.index.obj->u.name.name))
+                    return true;         /* global list element write */
+                return t->u.index.index && node_calls_module_attr(t->u.index.index);
+            }
+            return true;                 /* complex base: conservative */
+        case AST_ATTR:
+            if (t->u.attr.obj && t->u.attr.obj->kind == AST_NAME)
+                return !ns_has(&g_gate_locals, t->u.attr.obj->u.name.name);
+            return true;
+        case AST_LIST:                   /* unpacking: names bind locally */
+            return false;
+        default:
+            return true;
+    }
+}
+
 /* v1.40.0: does this subtree call obj.attr(...)? Import-module calls
  * (fs.read, db.query, ...) and most method calls can observe the world;
  * functions containing one are not lowered, so the interpreter's
@@ -3072,7 +3235,14 @@ static bool node_calls_module_attr(AstNode *n) {
     if (!n) return false;
     switch (n->kind) {
         case AST_CALL:
-            if (n->u.call.callee && n->u.call.callee->kind == AST_ATTR) return true;
+            if (n->u.call.callee && n->u.call.callee->kind == AST_ATTR) {
+                /* obj.attr(...): fs.* observes the world; string/math/...
+                 * compute; a local object dies with the frame; a module
+                 * level object escapes in STRICT (run/JIT replay in the
+                 * same context) but not in the AOT's fresh replay */
+                if (gate_attr_call_observable(n->u.call.callee->u.attr.obj))
+                    return true;
+            }
             for (size_t i = 0; i < n->u.call.arg_count; i++)
                 if (node_calls_module_attr(n->u.call.args[i])) return true;
             return node_calls_module_attr(n->u.call.callee);
@@ -3083,29 +3253,35 @@ static bool node_calls_module_attr(AstNode *n) {
             return false;
         }
         case AST_ASSIGN:
+            if (assign_target_escapes(n->u.assign.target)) return true;
+            return node_calls_module_attr(n->u.assign.value);
         case AST_AUGASSIGN:
-            return node_calls_module_attr(n->u.assign.target) ||
-                   node_calls_module_attr(n->u.assign.value);
+            if (assign_target_escapes(n->u.augassign.target)) return true;
+            return node_calls_module_attr(n->u.augassign.value);
         case AST_BINOP:
             return node_calls_module_attr(n->u.binop.lhs) ||
                    node_calls_module_attr(n->u.binop.rhs);
         case AST_EXPR_STMT:
+            if (!n->u.block.body) return false;
+            for (size_t i = 0; i < n->u.block.body->count; i++)
+                if (node_calls_module_attr(n->u.block.body->items[i])) return true;
+            return false;
         case AST_RETURN:
             return node_calls_module_attr(n->u.ret.value);
         case AST_IF: {
             for (size_t ci = 0; ci < n->u.if_stmt.clause_count; ci++) {
                 AstNode *cl = n->u.if_stmt.clauses[ci];
                 if (node_calls_module_attr(cl->u.ternary.cond) ||
-                    node_calls_module_attr((AstNode *)cl->u.ternary.then_branch)) return true;
+                    block_calls_module_attr((AstBlock *)cl->u.ternary.then_branch)) return true;
             }
-            return node_calls_module_attr((AstNode *)n->u.if_stmt.else_branch);
+            return block_calls_module_attr((AstBlock *)n->u.if_stmt.else_branch);
         }
         case AST_WHILE:
             return node_calls_module_attr(n->u.while_stmt.cond) ||
-                   node_calls_module_attr((AstNode *)n->u.while_stmt.body);
+                   block_calls_module_attr((AstBlock *)n->u.while_stmt.body);
         case AST_FOR:
             return node_calls_module_attr(n->u.for_stmt.iterable) ||
-                   node_calls_module_attr((AstNode *)n->u.for_stmt.body);
+                   block_calls_module_attr((AstBlock *)n->u.for_stmt.body);
         case AST_INDEX:
             return node_calls_module_attr(n->u.index.obj) ||
                    node_calls_module_attr(n->u.index.index);
@@ -3119,88 +3295,21 @@ static bool node_calls_module_attr(AstNode *n) {
 }
 
 /* v1.40.0: does an expression call obj.attr(...)? */
-static bool expr_calls_attr(AstNode *e) {
-    if (!e) return false;
-    switch (e->kind) {
-        case AST_CALL:
-            if (e->u.call.callee && e->u.call.callee->kind == AST_ATTR) return true;
-            for (size_t i = 0; i < e->u.call.arg_count; i++)
-                if (expr_calls_attr(e->u.call.args[i])) return true;
-            return expr_calls_attr(e->u.call.callee);
-        case AST_BINOP:
-            return expr_calls_attr(e->u.binop.lhs) || expr_calls_attr(e->u.binop.rhs);
-        case AST_ASSIGN:
-        case AST_AUGASSIGN:
-            return expr_calls_attr(e->u.assign.value);
-        case AST_TERNARY:
-            return expr_calls_attr(e->u.ternary.cond) ||
-                   expr_calls_attr(e->u.ternary.then_branch) ||
-                   expr_calls_attr(e->u.ternary.else_branch);
-        case AST_INDEX:
-            return expr_calls_attr(e->u.index.obj) || expr_calls_attr(e->u.index.index);
-        default:
-            return false;
-    }
-}
-
-/* v1.40.0: does the statement subtree call obj.attr(...)?  Statement
- * bodies and wrapped expressions are plain AstBlocks (not AstNodes) */
-static bool expr_calls_attr_check(AstBlock *bl);
-static bool expr_calls_attr_block(AstBlock *bl);
-static bool stmt_calls_attr(AstNode *s) {
-    if (!s) return false;
-    switch (s->kind) {
-        case AST_EXPR_STMT: {
-            /* wrapped expressions live in a 1-item block */
-            AstBlock *eb = (AstBlock *)s->u.block.body;
-            if (!eb) return false;
-            for (size_t k = 0; k < eb->count; k++)
-                if (expr_calls_attr(eb->items[k])) return true;
-            return false;
-        }
-        case AST_ASSIGN:
-        case AST_AUGASSIGN:
-            return expr_calls_attr(s->u.assign.value);
-        case AST_IF:
-            for (size_t ci = 0; ci < s->u.if_stmt.clause_count; ci++) {
-                AstNode *cl = s->u.if_stmt.clauses[ci];
-                if (expr_calls_attr(cl->u.ternary.cond)) return true;
-                if (cl->u.ternary.then_branch &&
-                    expr_calls_attr_block((AstBlock *)cl->u.ternary.then_branch)) return true;
-            }
-            return s->u.if_stmt.else_branch &&
-                   expr_calls_attr_block((AstBlock *)s->u.if_stmt.else_branch);
-        case AST_WHILE:
-            return expr_calls_attr(s->u.while_stmt.cond) ||
-                   (s->u.while_stmt.body &&
-                    expr_calls_attr_block((AstBlock *)s->u.while_stmt.body));
-        case AST_FOR:
-            return expr_calls_attr(s->u.for_stmt.iterable) ||
-                   (s->u.for_stmt.body &&
-                    expr_calls_attr_block((AstBlock *)s->u.for_stmt.body));
-        case AST_RETURN:
-            return expr_calls_attr(s->u.ret.value);
-        default:
-            return false;
-    }
-}
-
-static bool expr_calls_attr_block(AstBlock *bl);
-
-static bool expr_calls_attr_check(AstBlock *bl) {
+/* raw statement bodies are plain AstBlocks, not AST_BLOCK nodes */
+static bool block_calls_module_attr(AstBlock *bl) {
     if (!bl) return false;
     for (size_t i = 0; i < bl->count; i++)
-        if (stmt_calls_attr(bl->items[i])) return true;
+        if (node_calls_module_attr(bl->items[i])) return true;
     return false;
-}
-
-static bool expr_calls_attr_block(AstBlock *bl) {
-    return expr_calls_attr_check(bl);
 }
 
 int ir_func_calls_module_attr(AstNode *func_node) {
     if (!func_node || func_node->kind != AST_FUNC) return 0;
-    return func_node->u.func.body ? expr_calls_attr_check(func_node->u.func.body) : 0;
+    if (!func_node->u.func.body) return 0;
+    gate_setup(func_node);
+    bool r = block_calls_module_attr(func_node->u.func.body);
+    gate_teardown();
+    return r ? 1 : 0;
 }
 
 /* v1.40.0: calls one of names[] (the transitive side-effect closure)? */
@@ -3221,8 +3330,9 @@ static bool ir_side_names(AstNode *n, char **names, int n_names) {
             return false;
         }
         case AST_ASSIGN:
-        case AST_AUGASSIGN:
             return ir_side_names(n->u.assign.value, names, n_names);
+        case AST_AUGASSIGN:
+            return ir_side_names(n->u.augassign.value, names, n_names);
         case AST_BINOP:
             return ir_side_names(n->u.binop.lhs, names, n_names) ||
                    ir_side_names(n->u.binop.rhs, names, n_names);
@@ -3233,8 +3343,9 @@ static bool ir_side_names(AstNode *n, char **names, int n_names) {
 
 int ir_func_calls_side_effect(AstNode *func_node, char **names, int n_names) {
     if (!func_node || func_node->kind != AST_FUNC) return 1;
-    if (ir_func_calls_module_attr(func_node)) return 1;
+    if (ir_func_calls_module_attr(func_node)) return 1;  /* sets the gate up */
     if (n_names <= 0 || !func_node->u.func.body) return 0;
+    gate_setup(func_node);
     /* does any statement call one of names[] directly? */
     AstBlock *bl = func_node->u.func.body;
     for (size_t i = 0; i < bl->count; i++) {
@@ -3246,10 +3357,14 @@ int ir_func_calls_side_effect(AstNode *func_node, char **names, int n_names) {
             if (e && e->kind == AST_CALL && e->u.call.callee &&
                 e->u.call.callee->kind == AST_NAME) {
                 for (int q = 0; q < n_names; q++)
-                    if (strcmp(e->u.call.callee->u.name.name, names[q]) == 0) return 1;
+                    if (strcmp(e->u.call.callee->u.name.name, names[q]) == 0) {
+                        gate_teardown();
+                        return 1;
+                    }
             }
         }
     }
+    gate_teardown();
     return 0;
 }
 

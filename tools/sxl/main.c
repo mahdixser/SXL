@@ -741,6 +741,8 @@ static int cmd_build(int argc, char **argv) {
      * bail is a hard rejection: list every reason, never fall back. */
     sxl_vm_registry_reset();
     sxl_vm_stats_reset();
+    extern int sxl_ir_gate_aot_lenient;   /* v1.40.0a: see rt_bridge.h */
+    sxl_ir_gate_aot_lenient = 1;
     if (verbose) fprintf(stderr, "[sxl] lowering to typed IR\n");
     sxl_ir_program_scan(pr.program);
     typedef struct { const char *fn; const char *why; } Bail;
