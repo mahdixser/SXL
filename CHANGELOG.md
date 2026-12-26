@@ -4,6 +4,55 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.40.0] - 2026-12-26 (part 8 - side effects happen exactly once)
+
+### Fixed
+- **Overflow promotion no longer re-executes calls (the critical 1.39 regression).**
+  In 1.39, when a typed i64 operation overflowed, the deopt protocol asked the
+  caller to re-run the whole call on the tree-walker, repeating every side
+  effect: a `bump()` that writes a file ran 3x under the default JIT, 2x under
+  AOT. v1.40.0 fixes this at three levels:
+  - **The interpreter (VM) promotes in place.** The overflowed operation is
+    re-computed exactly via bigint arithmetic and the result lands in the
+    register it belongs to (`ri_promoted[r]`); execution continues at the next
+    instruction. `BOX`, `RET`, `MOV`, `UNBOX`, the comparisons, `I2F`,
+    `GET_LIST_IC` and `JMPIF` all understand promoted registers, and a bigint
+    flowing into a typed slot via `UNBOX` promotes the destination instead of
+    raising. No call is ever re-executed.
+  - **Side-effectful defs never lower to native code.** A def that calls an
+    import-module function (`fs.read`, ...) - or transitively calls another
+    such def - stays on the interpreter, so the 1.39-style deopt re-run
+    (which remains sound for pure numeric functions like `fib`) can never
+    repeat an observable call. When any side-effectful def exists, the module
+    top level also stays on the evaluator.
+  - **AOT binaries re-run from the carried source** on deopt (unchanged from
+    1.39, and now safe for the same reason); builds containing side-effectful
+    defs are refused with a clear message, as before.
+- **Native-frame teardown double-release (heap corruption).** The JIT
+  dispatcher's frame teardown released every object register once via the
+  parameter pass and a second time via `frame_free`'s release-all loop,
+  corrupting the heap on any call whose callee allocated objects. Teardown
+  now releases params, then non-params, then any promoted bigints, exactly
+  once, matching the interpreter's discipline.
+- **Generator IR builder out-of-bounds write (ASan, ir_build.c:2468).**
+  After a mid-statement bail (e.g. a `yield` inside a long `elif` chain),
+  `emit()` returns -1 but the if/while backpatch code still wrote
+  `code[-1].imm`. Emission now stops at the first failed emit and no
+  post-bail backpatch runs. `tests/test_v140_gen.sx` is clean under
+  AddressSanitizer.
+- **VM output buffering restored.** The 1.39 buffered-output protocol
+  (partial native output discarded on deopt, tree-walker re-emits) is back,
+  so a deopted pure function's partial prints are not doubled.
+
+### Added
+- `tests/test_v146_sideeffect.sx`: overflow promotion must not repeat side
+  effects (append-once, counter-once, exact bigint square, plain path
+  unaffected). Part of `make test`.
+- `ir_func_calls_module_attr` / `ir_func_calls_side_effect` walkers: the
+  lowering gate for side-effectful defs (statement bodies are plain
+  AstBlocks; the walker handles wrapped expressions, if/elif chains,
+  while/for bodies and nested call arguments).
+
 ## [1.39.0] - 2026-12-25 (part 7 - the correctness release)
 
 ### every audit bug fixed; overflow now promotes to exact bigints

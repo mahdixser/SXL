@@ -1,0 +1,33 @@
+# test_v146_sideeffect.sx - v1.40.0: overflow promotion must not repeat
+# side effects. g.append and the global counter must run exactly ONCE
+# even though f's multiply overflows i64 and promotes to bigint.
+g = []
+cnt = 0
+def f(x: i64):
+    g.append(1)
+    global cnt
+    cnt = cnt + 1
+    return x * x
+ok = 0
+fail = 0
+def expect(name, cond):
+    global ok, fail
+    if cond:
+        ok = ok + 1
+        print("PASS:", name)
+    else:
+        fail = fail + 1
+        print("FAIL:", name)
+v = f(9223372036854775807)
+expect("exact-square", v == 85070591730234615847396907784232501249)
+expect("append-once", len(g) == 1)
+expect("counter-once", cnt == 1)
+v2 = f(3)
+expect("plain-square", v2 == 9)
+expect("append-twice", len(g) == 2)
+expect("counter-twice", cnt == 2)
+print("Passed:", ok, "Failed:", fail)
+if fail == 0:
+    print("ALL TESTS PASSED")
+else:
+    print("TEST SUITE FAILED")

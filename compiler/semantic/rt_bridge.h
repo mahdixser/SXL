@@ -28,6 +28,9 @@ int      ir_func_calls_side_effect(AstNode *func_node, char **names, int n_names
 int      sxl_deopt_requested(void);   /* v1.39.0 */
 void     sxl_deopt_clear(void);
 void     sxl_deopt_request(void);
+void     sxl_outbuf_enter(void);
+void     sxl_outbuf_exit(void);
+void     sxl_outbuf_write(const char *s, size_t n);
 
 /* lists */
 void sxl_rt_list_push(SxlValue list, SxlValue item);          /* retains */

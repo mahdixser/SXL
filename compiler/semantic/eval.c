@@ -1717,10 +1717,41 @@ static SxlValue big_divmod_val(SxlValue a, SxlValue b, bool want_mod, SxlLoc loc
  * re-run the call in the dynamic evaluator. SAFE only because the IR
  * builder refuses to lower functions with observable side effects
  * (import-module calls), so a re-run repeats pure computation only. */
+/* v1.40.0: the module's side-effectful def names (import-module calls,
+ * or calls into such defs - the transitive closure). Those defs stay on
+ * the interpreter: the native deopt re-run must never repeat their calls. */
+static char *g_se_names[64];
+static int   g_se_n;
+
 static __thread int g_deopt_pending;
 int sxl_deopt_requested(void) { return g_deopt_pending; }
 void sxl_deopt_clear(void) { g_deopt_pending = 0; }
 void sxl_deopt_request(void) { g_deopt_pending = 1; }
+
+/* v1.39.0: buffered output for VM/JIT execution. A deopted call's output
+ * is discarded (the tree-walker re-emits it), so a partial native run
+ * never doubles or corrupts what the user sees. */
+static __thread char  *g_outbuf;
+static __thread size_t g_outbuf_len, g_outbuf_cap;
+static __thread int    g_outbuf_depth;
+void sxl_outbuf_enter(void) { g_outbuf_depth++; }
+void sxl_outbuf_exit(void) {
+    if (--g_outbuf_depth == 0) {
+        if (g_outbuf_len && !g_deopt_pending) fwrite(g_outbuf, 1, g_outbuf_len, stdout);
+        g_outbuf_len = 0;
+    }
+}
+void sxl_outbuf_write(const char *s, size_t n) {
+    if (g_outbuf_depth == 0) { fwrite(s, 1, n, stdout); return; }
+    if (g_outbuf_len + n > g_outbuf_cap) {
+        size_t want = g_outbuf_cap ? g_outbuf_cap : 256;
+        while (g_outbuf_len + n > want) want *= 2;
+        g_outbuf = realloc(g_outbuf, want);
+        g_outbuf_cap = want;
+    }
+    memcpy(g_outbuf + g_outbuf_len, s, n);
+    g_outbuf_len += n;
+}
 
 /* v1.40.0: exact arithmetic entry for the VM/JIT in-place promotion.
  * A typed i64 op that overflowed (or has a promoted bigint operand)
@@ -4411,8 +4442,18 @@ static Flow eval_block(AstBlock *b, SxlEnv *env, bool *ok) {
                 SxlObject *o = obj_new(VAL_FUNC);
                 o->func_node = s;
                 /* Phase 1: try to lower this function to typed register IR.
-                 * NULL means the body needs the full dynamic evaluator. */
-                o->ir_func = sxl_ir_build_func(s);
+                 * NULL means the body needs the full dynamic evaluator.
+                 * v1.40.0: side-effectful defs (module-attr calls, or calls
+                 * into such defs) never lower - the native deopt re-run
+                 * must not repeat their observable calls. */
+                {
+                    bool se_def = ir_func_calls_module_attr(s);
+                    if (!se_def && s->u.func.name) {
+                        for (int k = 0; k < g_se_n; k++)
+                            if (strcmp(s->u.func.name, g_se_names[k]) == 0) { se_def = true; break; }
+                    }
+                    o->ir_func = se_def ? NULL : sxl_ir_build_func(s);
+                }
                 /* Capture the defining scope chain by sharing it. Scopes
                  * are reference-counted, so the chain stays alive even when
                  * the defining call frame has returned. This gives closures
@@ -4839,6 +4880,33 @@ static Flow eval_block(AstBlock *b, SxlEnv *env, bool *ok) {
 
 /* ---------- program entry ---------- */
 
+/* v1.39.0: evaluator-only source run - the AOT binary carries the source
+ * text so a typed-overflow deopt can re-run the whole program on the
+ * tree-walker, whose bigint promotion is exact. */
+int sxl_eval_source_only(const char *source, const char *file) {
+    SxlLexResult lr = sxl_lex(source, file);
+    if (lr.error) {
+        fprintf(stderr, "SXL: lex error in deopt re-run\n");
+        sxl_lex_free(&lr);
+        return 3;
+    }
+    SxlParseResult pr = sxl_parse(lr.tokens.items, lr.tokens.count, file);
+    if (pr.error.message) {
+        fprintf(stderr, "SXL: parse error in deopt re-run\n");
+        sxl_parse_free(&pr);
+        sxl_lex_free(&lr);
+        return 3;
+    }
+    int vm_saved = sxl_vm_enabled;
+    sxl_vm_enabled = 0;   /* pure tree-walker: exact bigint arithmetic */
+    SxlEvalResult err = {0};
+    int code = sxl_eval_program(pr.program, file, &err);
+    sxl_vm_enabled = vm_saved;
+    sxl_parse_free(&pr);
+    sxl_lex_free(&lr);
+    return code;
+}
+
 int sxl_eval_program(AstBlock *program, const char *file, SxlEvalResult *err) {
     err->ok = true;
     err->message = NULL;
@@ -4876,42 +4944,47 @@ int sxl_eval_program(AstBlock *program, const char *file, SxlEvalResult *err) {
     bool top_ok_all = true;
     SxlValue top_rv;
     top_rv.kind = VAL_NONE;
-    if (sxl_vm_enabled && !getenv("SXL_NO_TOPVM")) {
-        sxl_ir_last_bail_fn = NULL; sxl_ir_last_bail_why = NULL;
-        /* v1.40.0: defs with observable side effects (import-module
-         * calls, or calls into side-effectful defs - the transitive
-         * closure) stay on the interpreter: the native deopt re-run
-         * must never repeat their calls */
-        char *se_names[64]; int se_n = 0;
-        for (size_t di = 0; di < program->count; di++) {
-            AstNode *ds = program->items[di];
-            if (ds && ds->kind == AST_FUNC && ds->u.func.name &&
-                ir_func_calls_module_attr(ds) && se_n < 64)
-                se_names[se_n++] = ds->u.func.name;
+    /* v1.40.0: the side-effectful def set, computed before the VM top.
+     * Import-module calls (fs.read, ...) and calls into side-effectful
+     * defs, transitively, can observe the world - the native deopt
+     * re-run must never repeat their calls. When any such def exists
+     * the whole module stays on the evaluator, whose in-place bigint
+     * promotion continues from the overflow point without re-executing. */
+    g_se_n = 0;
+    memset(g_se_names, 0, sizeof(g_se_names));
+    for (size_t di = 0; di < program->count; di++) {
+        AstNode *ds = program->items[di];
+        if (ds && ds->kind == AST_FUNC && ds->u.func.name) {
+            int se = ir_func_calls_module_attr(ds);
+            if (getenv("SXL_SE_DEBUG"))
+                fprintf(stderr, "[se] def %s module-attr=%d\n", ds->u.func.name, se);
+            if (se && g_se_n < 64) g_se_names[g_se_n++] = ds->u.func.name;
         }
-        for (int round = 0; round < 4; round++) {
-            for (size_t di = 0; di < program->count; di++) {
-                AstNode *ds = program->items[di];
-                if (!ds || ds->kind != AST_FUNC || !ds->u.func.name) continue;
-                bool already = false;
-                for (int k = 0; k < se_n; k++)
-                    if (ds->u.func.name == se_names[k]) { already = true; break; }
-                if (already) continue;
-                if (ir_func_calls_side_effect(ds, se_names, se_n) && se_n < 64)
-                    se_names[se_n++] = ds->u.func.name;
-            }
-        }
+    }
+    for (int round = 0; round < 4; round++) {
         for (size_t di = 0; di < program->count; di++) {
             AstNode *ds = program->items[di];
             if (!ds || ds->kind != AST_FUNC || !ds->u.func.name) continue;
-            bool side_effectful = false;
-            for (int k = 0; k < se_n; k++)
-                if (ds->u.func.name == se_names[k]) { side_effectful = true; break; }
+            bool already = false;
+            for (int k = 0; k < g_se_n; k++)
+                if (ds->u.func.name == g_se_names[k]) { already = true; break; }
+            if (already) continue;
+            if (ir_func_calls_side_effect(ds, g_se_names, g_se_n) && g_se_n < 64)
+                g_se_names[g_se_n++] = ds->u.func.name;
+        }
+    }
+    int se_n = g_se_n;
+    if (getenv("SXL_SE_DEBUG")) fprintf(stderr, "[se] side-effectful defs = %d\n", se_n);
+    if (sxl_vm_enabled && !getenv("SXL_NO_TOPVM") && se_n == 0) {
+        sxl_ir_last_bail_fn = NULL; sxl_ir_last_bail_why = NULL;
+        for (size_t di = 0; di < program->count; di++) {
+            AstNode *ds = program->items[di];
+            if (!ds || ds->kind != AST_FUNC || !ds->u.func.name) continue;
             SxlValue fv = {0};
             fv.kind = VAL_FUNC;
             SxlObject *do_ = obj_new(VAL_FUNC);
             do_->func_node = ds;
-            do_->ir_func = side_effectful ? NULL : sxl_ir_build_func(ds);
+            do_->ir_func = sxl_ir_build_func(ds);
             do_->closure = env_new(env->globals);
             do_->closure->locals = env->locals;
             scope_retain(do_->closure->locals);

@@ -2461,9 +2461,11 @@ static void emit_stmt(Builder *b, AstNode *s) {
                  * 65th branch of a long elif chain */
                 if (n_ends >= 64) { BAIL(b, "too many if-branches"); return; }
                 ends[n_ends++] = emit(b, OP_JMP, RK_I64, 0, 0, 0, 0, 0, cl->loc.line);
+                if (b->failed) return;   /* v1.40.0: emit() gave -1 */
                 fn_code(b)->code[jnext].imm = fn_code(b)->n_code;
             }
             if (s->u.if_stmt.else_branch) emit_block_stmts(b, s->u.if_stmt.else_branch);
+            if (b->failed) return;   /* v1.40.0: no post-bail backpatch */
             s32 end = fn_code(b)->n_code;
             for (int i = 0; i < n_ends; i++) fn_code(b)->code[ends[i]].imm = end;
             break; }
@@ -2474,6 +2476,7 @@ static void emit_stmt(Builder *b, AstNode *s) {
             s32 ct = emit_truthy(b, c, s->u.while_stmt.cond->loc.line);
             s32 jend = emit(b, OP_JMPIFNOT, RK_I64, ct, 0, 0, 0, 0, s->loc.line);
             emit_block_stmts(b, s->u.while_stmt.body);
+            if (b->failed) return;   /* v1.40.0: no post-bail backpatch */
             emit(b, OP_JMP, RK_I64, 0, 0, 0, cond_pc, 0, s->loc.line);
             s32 end = fn_code(b)->n_code;
             fn_code(b)->code[jend].imm = end;
@@ -2869,7 +2872,10 @@ static void lower_try(Builder *b, AstNode *s) {
 
 static void emit_block_stmts(Builder *b, AstBlock *blk) {
     if (!blk) return;
-    for (size_t i = 0; i < blk->count; i++) emit_stmt(b, blk->items[i]);
+    /* v1.40.0: a bail mid-block must stop emission - emit() returns -1
+     * after failure and post-bail backpatch writes go out of bounds */
+    for (size_t i = 0; i < blk->count && !b->failed; i++)
+        emit_stmt(b, blk->items[i]);
 }
 
 /* ---- entry ---- */
@@ -3112,9 +3118,89 @@ static bool node_calls_module_attr(AstNode *n) {
     }
 }
 
+/* v1.40.0: does an expression call obj.attr(...)? */
+static bool expr_calls_attr(AstNode *e) {
+    if (!e) return false;
+    switch (e->kind) {
+        case AST_CALL:
+            if (e->u.call.callee && e->u.call.callee->kind == AST_ATTR) return true;
+            for (size_t i = 0; i < e->u.call.arg_count; i++)
+                if (expr_calls_attr(e->u.call.args[i])) return true;
+            return expr_calls_attr(e->u.call.callee);
+        case AST_BINOP:
+            return expr_calls_attr(e->u.binop.lhs) || expr_calls_attr(e->u.binop.rhs);
+        case AST_ASSIGN:
+        case AST_AUGASSIGN:
+            return expr_calls_attr(e->u.assign.value);
+        case AST_TERNARY:
+            return expr_calls_attr(e->u.ternary.cond) ||
+                   expr_calls_attr(e->u.ternary.then_branch) ||
+                   expr_calls_attr(e->u.ternary.else_branch);
+        case AST_INDEX:
+            return expr_calls_attr(e->u.index.obj) || expr_calls_attr(e->u.index.index);
+        default:
+            return false;
+    }
+}
+
+/* v1.40.0: does the statement subtree call obj.attr(...)?  Statement
+ * bodies and wrapped expressions are plain AstBlocks (not AstNodes) */
+static bool expr_calls_attr_check(AstBlock *bl);
+static bool expr_calls_attr_block(AstBlock *bl);
+static bool stmt_calls_attr(AstNode *s) {
+    if (!s) return false;
+    switch (s->kind) {
+        case AST_EXPR_STMT: {
+            /* wrapped expressions live in a 1-item block */
+            AstBlock *eb = (AstBlock *)s->u.block.body;
+            if (!eb) return false;
+            for (size_t k = 0; k < eb->count; k++)
+                if (expr_calls_attr(eb->items[k])) return true;
+            return false;
+        }
+        case AST_ASSIGN:
+        case AST_AUGASSIGN:
+            return expr_calls_attr(s->u.assign.value);
+        case AST_IF:
+            for (size_t ci = 0; ci < s->u.if_stmt.clause_count; ci++) {
+                AstNode *cl = s->u.if_stmt.clauses[ci];
+                if (expr_calls_attr(cl->u.ternary.cond)) return true;
+                if (cl->u.ternary.then_branch &&
+                    expr_calls_attr_block((AstBlock *)cl->u.ternary.then_branch)) return true;
+            }
+            return s->u.if_stmt.else_branch &&
+                   expr_calls_attr_block((AstBlock *)s->u.if_stmt.else_branch);
+        case AST_WHILE:
+            return expr_calls_attr(s->u.while_stmt.cond) ||
+                   (s->u.while_stmt.body &&
+                    expr_calls_attr_block((AstBlock *)s->u.while_stmt.body));
+        case AST_FOR:
+            return expr_calls_attr(s->u.for_stmt.iterable) ||
+                   (s->u.for_stmt.body &&
+                    expr_calls_attr_block((AstBlock *)s->u.for_stmt.body));
+        case AST_RETURN:
+            return expr_calls_attr(s->u.ret.value);
+        default:
+            return false;
+    }
+}
+
+static bool expr_calls_attr_block(AstBlock *bl);
+
+static bool expr_calls_attr_check(AstBlock *bl) {
+    if (!bl) return false;
+    for (size_t i = 0; i < bl->count; i++)
+        if (stmt_calls_attr(bl->items[i])) return true;
+    return false;
+}
+
+static bool expr_calls_attr_block(AstBlock *bl) {
+    return expr_calls_attr_check(bl);
+}
+
 int ir_func_calls_module_attr(AstNode *func_node) {
     if (!func_node || func_node->kind != AST_FUNC) return 0;
-    return func_node->u.func.body ? node_calls_module_attr((AstNode *)func_node->u.func.body) : 0;
+    return func_node->u.func.body ? expr_calls_attr_check(func_node->u.func.body) : 0;
 }
 
 /* v1.40.0: calls one of names[] (the transitive side-effect closure)? */
@@ -3148,8 +3234,22 @@ static bool ir_side_names(AstNode *n, char **names, int n_names) {
 int ir_func_calls_side_effect(AstNode *func_node, char **names, int n_names) {
     if (!func_node || func_node->kind != AST_FUNC) return 1;
     if (ir_func_calls_module_attr(func_node)) return 1;
-    if (n_names > 0 && func_node->u.func.body)
-        return ir_side_names((AstNode *)func_node->u.func.body, names, n_names);
+    if (n_names <= 0 || !func_node->u.func.body) return 0;
+    /* does any statement call one of names[] directly? */
+    AstBlock *bl = func_node->u.func.body;
+    for (size_t i = 0; i < bl->count; i++) {
+        AstNode *st = bl->items[i];
+        if (!st || st->kind != AST_EXPR_STMT || !st->u.block.body) continue;
+        AstBlock *eb = (AstBlock *)st->u.block.body;
+        for (size_t k = 0; k < eb->count; k++) {
+            AstNode *e = eb->items[k];
+            if (e && e->kind == AST_CALL && e->u.call.callee &&
+                e->u.call.callee->kind == AST_NAME) {
+                for (int q = 0; q < n_names; q++)
+                    if (strcmp(e->u.call.callee->u.name.name, names[q]) == 0) return 1;
+            }
+        }
+    }
     return 0;
 }
 

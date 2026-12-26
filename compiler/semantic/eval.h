@@ -199,6 +199,8 @@ typedef struct {
 int sxl_eval_program(AstBlock *program, const char *file, SxlEvalResult *err);
 
 
+int sxl_eval_source_only(const char *source, const char *file);   /* v1.39.0 boot re-run */
+
 /* v1.40.0: exact (bigint-promoting) arithmetic for the VM/JIT in-place
  * promotion; opkind is a BinOpKind. */
 SxlValue sxl_rt_arith_exact(int opkind, SxlValue a, SxlValue b, SxlLoc loc, bool *ok);

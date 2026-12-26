@@ -985,8 +985,8 @@ static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
     case OP_PRINT: {
         char *out = NULL; size_t l = 0, c = 0;
         sxl_value_str(f->ro[in->a], &out, &l, &c, false);
-        fwrite(out, 1, l, stdout);
-        fputc('\n', stdout);
+        sxl_outbuf_write(out, l);
+        sxl_outbuf_write("\n", 1);
         free(out);
         return pc + 1; }
 
@@ -1060,8 +1060,12 @@ SxlValue sxl_vm_call(IrFunc *fn, SxlValue *args, int n_args,
         return none;
     }
     s_vm_depth++;
+    sxl_outbuf_enter();   /* v1.39.0: VM/JIT output is buffered; a deopted
+                           * call's partial output is discarded and the
+                           * tree-walker re-emits it */
     SxlValue r = sxl_vm_call_impl(fn, args, n_args, globals, loc, ok);
     s_vm_depth--;
+    sxl_outbuf_exit();
     return r;
 }
 
@@ -1177,7 +1181,14 @@ static SxlValue sxl_vm_call_impl(IrFunc *fn, SxlValue *args, int n_args,
             if (fn->param_kinds[p] == RK_OBJ)
                 sxl_rt_release(f.ro[param_slot_of(fn, p, RK_OBJ)]);
         for (s32 i = fn->n_params; i < fn->n_obj; i++) sxl_rt_release(f.ro[i]);
-        frame_free(&f, fn, base);
+        /* v1.40.0: release any promoted bigints, then recycle the frame */
+        if (f.ri_promoted) {
+            for (s32 i = 0; i < fn->n_i64; i++)
+                if (f.ri_promoted[i].kind == VAL_BIG) sxl_rt_release(f.ri_promoted[i]);
+            free(f.ri_promoted);
+            f.ri_promoted = NULL;
+        }
+        frame_recycle(base);
         sxl_rt_arena_leave();
         return r;
         }

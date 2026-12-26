@@ -305,11 +305,10 @@ int sxl_aot_run_payload(const unsigned char *code, size_t code_len,
                     tbl[SXH_BOX_I] = (const void *)sxl_jit_box_i;
                     tbl[SXH_BOX_F] = (const void *)sxl_jit_box_f;
                     tbl[SXH_BOX_NONE] = (const void *)sxl_jit_box_none;
-
+extern void sxl_jit_ovf_mark(void);   /* v1.39.0 */
                     tbl[SXH_RET_OBJ] = (const void *)sxl_jit_ret_obj;
                     tbl[SXH_REL_ZERO] = (const void *)sxl_rt_release_assume_zero;
-
-
+                    tbl[SXH_OVF] = (const void *)sxl_jit_ovf_mark;
                     inited = 1;
                 }
                 if (rel.a < 0 || rel.a >= SXH_MAX || !tbl[rel.a]) goto corrupt;
@@ -386,7 +385,22 @@ int sxl_aot_run_payload(const unsigned char *code, size_t code_len,
     SxlValue result = sxl_vm_call(fns[ih.entry_idx], NULL, 0, globals, loc, &ok);
     (void)result;
 
-    (void)srcb; (void)src_len;
+    /* v1.39.0: a typed i64 overflow deopts the call - re-run the whole
+     * program on the evaluator from the payload's source text, where the
+     * bigint promotion is exact. The partial run's output was buffered
+     * and discarded. */
+    if (sxl_deopt_requested() && src_len > 0) {
+        /* the flag overrides a garbage error from the partial native run */
+        ok = true;
+        sxl_deopt_clear();
+        char *srcc = malloc((size_t)src_len + 1);
+        if (!srcc) return 3;
+        memcpy(srcc, srcb, src_len);
+        srcc[src_len] = 0;
+        int rc = sxl_eval_source_only(srcc, "program");
+        free(srcc);
+        return rc;
+    }
 
     if (!ok) {
         SxlLoc eloc; char *msg = NULL;

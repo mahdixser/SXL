@@ -5,7 +5,7 @@
 # only third-party API used at runtime is the platform socket API for the
 # `network` module, which is part of libc on Linux and ws2_32 on Windows.
 
-VERSION := 1.39.0
+VERSION := 1.40.0
 
 CC      ?= gcc
 # v1.34.0 lightweight build (Rust-like footprint): section-level GC lets the
@@ -149,6 +149,7 @@ test: $(BIN) $(BINRT)
 	./$(BIN) test tests/test_v143_audit.sx
 	./$(BIN) test tests/test_v144_kwargs.sx
 	./$(BIN) test tests/test_v145_overflow.sx
+	./$(BIN) test tests/test_v146_sideeffect.sx
 	@for f in tests/*.sx examples/*.sx benchmarks/speedtest/src/sxl/*.sx; do ./$(BIN) fmt "$$f" >/dev/null 2>&1 || { echo "[FAIL] fmt $$f"; exit 1; }; done; echo "[PASS] fmt sweep (all sources format)"
 	./$(BIN) run tests/test_v134_bugs.sx > /tmp/sxl_v134_eval.out
 	./$(BIN) run tests/test_v134_bugs.sx --no-vm > /tmp/sxl_v134_novm.out
