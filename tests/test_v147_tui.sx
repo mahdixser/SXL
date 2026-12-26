@@ -1,0 +1,176 @@
+# v1.41.0 test suite: the tui module + the ui_kit widget framework.
+#
+# Runs fully headless (SXL_TUI_HEADLESS=1, or no tty): a deterministic
+# 80x24 grid + an injectable key queue, so `make test` is CI-safe.
+import tui
+
+results = [0, 0]
+
+def expect(name, actual, expected):
+    if actual == expected:
+        results[0] = results[0] + 1
+    else:
+        print("FAIL:", name, "expected", expected, "got", actual)
+        results[1] = results[1] + 1
+
+def expect_true(name, cond):
+    if cond:
+        results[0] = results[0] + 1
+    else:
+        print("FAIL:", name, "expected truthy")
+        results[1] = results[1] + 1
+
+# ---- tui module basics -------------------------------------------------
+expect_true("headless mode active", tui.headless())
+tui.init()
+expect("grid width", tui.width(), 80)
+expect("grid height", tui.height(), 24)
+
+sz = tui.size()
+expect("size dict w", sz["w"], 80)
+expect("size dict h", sz["h"], 24)
+
+tui.clear(tui.DEFAULT, tui.DEFAULT)
+tui.text(0, 0, "HELLO", tui.CYAN, tui.DEFAULT, tui.BOLD)
+tui.render()
+rows = tui.screen_text().split("\n")
+expect("text at 0,0", rows[0][0:5], "HELLO")
+expect("blank after text", rows[0][5:8], "   ")
+
+tui.put(0, 1, "Z", tui.RED, tui.DEFAULT, 0)
+tui.render()
+rows = tui.screen_text().split("\n")
+expect("put at 0,1", rows[1][0:1], "Z")
+
+tui.fill(2, 2, 3, 1, "=", tui.YELLOW, tui.DEFAULT)
+tui.render()
+rows = tui.screen_text().split("\n")
+expect("fill row", rows[2][2:5], "===")
+
+tui.box(0, 3, 10, 3, tui.BOX_ASCII, "T", tui.GREEN, tui.DEFAULT, 0)
+tui.render()
+rows = tui.screen_text().split("\n")
+expect("box top-left", rows[3][0:1], "+")
+expect("box title", rows[3][3:4], "T")
+expect("box bottom", rows[5][0:10], "+--------+")
+
+# diff render: screen_text reflects the BACK buffer, so a second render
+# without changes is a no-op - verify the content is stable
+tui.render()
+expect("stable screen", tui.screen_text().split("\n")[0][0:5], "HELLO")
+
+# ---- keys ---------------------------------------------------------------
+tui.inject("a")
+ev = tui.poll_key(20)
+expect("key name", ev.key, "a")
+expect("key char", ev.char, "a")
+expect("key type", ev.type, "key")
+expect("no ctrl", ev.ctrl, False)
+
+tui.inject("ctrl+c")
+ev = tui.poll_key(20)
+expect("ctrl key name", ev.key, "ctrl+c")
+expect("ctrl flag", ev.ctrl, True)
+
+tui.inject("Enter")
+expect("enter key", tui.poll_key(20).key, "Enter")
+tui.inject("Up")
+expect("arrow key", tui.poll_key(20).key, "Up")
+tui.inject("F5")
+expect("fkey name", tui.poll_key(20).key, "F5")
+
+# the empty queue times out
+ev = tui.poll_key(20)
+expect_true("timeout returns nothing", ev == None)
+
+# ---- ui_kit widgets -----------------------------------------------------
+import ui_kit as ui
+
+lab = ui.Label(1, 1, "abc")
+expect("label text", lab.text, "abc")
+expect("label width", lab.w, 3)
+expect_true("label not focusable", lab.can_focus == False)
+
+panel = ui.Panel(0, 0, 20, 6, "P")
+expect("panel child count", len(panel.children), 0)
+c = panel.add(lab)
+expect("panel add", len(panel.children), 1)
+expect_true("add returns child", c == lab)
+
+btn = ui.Button(1, 2, 8, "ok", None)
+expect_true("button focusable", btn.can_focus)
+btn.focused = True
+btn.draw()
+expect("button renders", tui.screen_text().split("\n")[2][1:5], "[ok]")
+
+# the button click via the Enter key
+clicks = [0]
+def on_click(b):
+    clicks[0] = clicks[0] + 1
+btn2 = ui.Button(1, 4, 8, "hit", on_click)
+btn2.focused = True
+ev = {"key": "Enter", "ctrl": False}
+expect_true("button consumes enter", btn2.handle(ev))
+expect("click count", clicks[0], 1)
+expect_true("button ignores other keys", btn2.handle({"key": "x", "ctrl": False}) == False)
+expect("click still 1", clicks[0], 1)
+
+# the input typing
+inp = ui.Input(1, 5, 10, "")
+inp.focused = True
+for ch in ["h", "i"]:
+    inp.handle({"key": ch, "ctrl": False})
+expect("input value", inp.value, "hi")
+inp.handle({"key": "Backspace", "ctrl": False})
+expect("input backspace", inp.value, "h")
+inp.handle({"key": "h", "ctrl": False})
+inp.handle({"key": "End", "ctrl": False})
+inp.handle({"key": "!", "ctrl": False})
+expect("input retype", inp.value, "hh!")
+
+# the list navigation
+lst = ui.List(1, 6, 8, 3, ["a", "b", "c"])
+lst.focused = True
+expect("list first", lst.current(), "a")
+lst.handle({"key": "Down", "ctrl": False})
+expect("list down", lst.current(), "b")
+lst.handle({"key": "Down", "ctrl": False})
+lst.handle({"key": "Down", "ctrl": False})
+expect("list clamps", lst.current(), "c")
+picked = [None]
+def on_select(l):
+    picked[0] = l.current()
+lst.on_select = on_select
+lst.handle({"key": "Enter", "ctrl": False})
+expect("list select", picked[0], "c")
+
+# the progress bar render
+bar = ui.ProgressBar(1, 10, 12, 50)
+bar.draw()
+expect("progress render", tui.screen_text().split("\n")[10][1:17], "[#####     ] 50%")
+
+# ---- the app loop through a nested panel --------------------------------
+app = ui.App("test")
+p = app.add(ui.Panel(0, 0, 40, 10, "root"))
+inner = p.add(ui.Panel(1, 1, 20, 6, "inner"))
+status = inner.add(ui.Label(2, 2, "idle"))
+nested_btn = inner.add(ui.Button(2, 3, 6, "press", on_click))
+nlist = inner.add(ui.List(2, 4, 15, 2, ["x", "y"]))
+
+# the focus must see THROUGH the nested panels
+expect_true("focus finds nested button", app.focus_first())
+expect_true("focused is the nested button", app.focused_widget() == nested_btn)
+n = app.run(["Enter", "Tab", "Escape"], 10)
+expect("app ran frames", n > 0, True)
+expect("nested button clicked", clicks[0], 2)
+expect_true("app ended", app.quitting)
+
+# the __str__ polish: the widgets render as their class names
+expect("str shows class", str(bar), "<ProgressBar instance>")
+
+print("=========================================")
+print("Passed:", results[0], "Failed:", results[1])
+if results[1] > 0:
+    print("TEST SUITE FAILED")
+else:
+    print("ALL TESTS PASSED")

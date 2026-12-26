@@ -1,0 +1,540 @@
+/* SXL TUI core.  v1.41.0 - see tui.h for the design notes. */
+#include "tui.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef _WIN32
+#include <errno.h>
+#include <poll.h>
+#include <sys/ioctl.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+#endif
+
+/* ---- cell grid ---------------------------------------------------- */
+typedef struct {
+    uint32_t cp;
+    int16_t fg, bg;   /* -1 = terminal default, 0..255 palette */
+    uint8_t attr;     /* 1 bold, 2 dim, 4 underline, 8 reverse */
+} Cell;
+
+static Cell *g_back = NULL;   /* what the program drew this frame  */
+static Cell *g_front = NULL;  /* what the terminal actually shows  */
+static int g_w = 0, g_h = 0;
+static bool g_active = false;
+static bool g_headless = true;
+
+/* headless: pending keys form a FIFO */
+typedef struct KeyQ { int code; struct KeyQ *next; } KeyQ;
+static KeyQ *g_qhead = NULL, *g_qtail = NULL;
+
+static char *g_screen = NULL;      /* screen_text() dump buffer  */
+static char *g_out = NULL;         /* frame flush buffer         */
+static size_t g_out_cap = 0, g_out_len = 0;
+
+#ifndef _WIN32
+static struct termios g_saved;
+static bool g_raw = false;
+#endif
+
+/* ---- small helpers ------------------------------------------------- */
+static void grid_free(void) {
+    free(g_back); free(g_front);
+    g_back = g_front = NULL;
+}
+
+static void grid_alloc(int w, int h) {
+    size_t n = (size_t)w * (size_t)h;
+    g_back = realloc(g_back, n * sizeof(Cell));
+    g_front = realloc(g_front, n * sizeof(Cell));
+    if (!g_back || !g_front) { grid_free(); g_w = g_h = 0; return; }
+    g_w = w; g_h = h;
+    Cell blank = { ' ', -1, -1, 0 };
+    for (size_t i = 0; i < n; i++) { g_back[i] = blank; g_front[i] = blank; }
+    if (!g_headless)                       /* force a full first paint */
+        for (size_t i = 0; i < n; i++) g_front[i].fg = -2;
+}
+
+static Cell *cell_at(int x, int y) {
+    if (x < 0 || y < 0 || x >= g_w || y >= g_h) return NULL;
+    return &g_back[(size_t)y * (size_t)g_w + (size_t)x];
+}
+
+/* decode one UTF-8 sequence; returns its length */
+static int utf8_decode(const unsigned char *s, size_t len, uint32_t *cp) {
+    if (!len) return 0;
+    if (s[0] < 0x80) { *cp = s[0]; return 1; }
+    int n; uint32_t v;
+    if ((s[0] & 0xE0) == 0xC0) { n = 2; v = s[0] & 0x1F; }
+    else if ((s[0] & 0xF0) == 0xE0) { n = 3; v = s[0] & 0x0F; }
+    else if ((s[0] & 0xF8) == 0xF0) { n = 4; v = s[0] & 0x07; }
+    else { *cp = s[0]; return 1; }
+    if ((int)len < n) { *cp = s[0]; return 1; }
+    for (int i = 1; i < n; i++) {
+        if ((s[i] & 0xC0) != 0x80) { *cp = s[0]; return 1; }
+        v = (v << 6) | (s[i] & 0x3F);
+    }
+    *cp = v ? v : ' ';
+    return n;
+}
+
+static size_t utf8_encode(uint32_t cp, char *out) {
+    if (cp < 0x80) { out[0] = (char)cp; return 1; }
+    if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    out[0] = (char)(0xF0 | (cp >> 18));
+    out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[3] = (char)(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+static void out_add(const char *s, size_t n) {
+    if (g_out_cap < g_out_len + n + 1) {
+        while (g_out_cap < g_out_len + n + 1)
+            g_out_cap = g_out_cap ? g_out_cap * 2 : 8192;
+        g_out = realloc(g_out, g_out_cap);
+    }
+    memcpy(g_out + g_out_len, s, n);
+    g_out_len += n;
+    g_out[g_out_len] = 0;
+}
+
+static void out_str(const char *s) { out_add(s, strlen(s)); }
+
+/* ---- lifecycle ------------------------------------------------------ */
+bool sxl_tui_init(void) {
+    if (g_active) return !g_headless;
+    g_headless = getenv("SXL_TUI_HEADLESS") != NULL;
+#ifndef _WIN32
+    if (!g_headless && isatty(1) && isatty(0)) {
+        struct winsize ws;
+        if (ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 2 && ws.ws_row > 2) {
+            if (tcgetattr(0, &g_saved) == 0) {
+                struct termios raw = g_saved;
+                cfmakeraw(&raw);
+                raw.c_cc[VMIN] = 0;
+                raw.c_cc[VTIME] = 0;
+                tcsetattr(0, TCSANOW, &raw);
+                g_raw = true;
+            }
+            g_out_len = 0;
+            out_str("\x1b[?1049h\x1b[?25l\x1b[2J");   /* alt screen, no cursor */
+            write(1, g_out, g_out_len);
+            g_out_len = 0;
+            grid_alloc(ws.ws_col, ws.ws_row);
+            g_headless = false;
+            g_active = true;
+            return true;
+        }
+    }
+#endif
+    /* headless: a deterministic 80x24 grid + injectable keys */
+    g_headless = true;
+    grid_alloc(80, 24);
+    g_active = true;
+    return false;
+}
+
+void sxl_tui_end(void) {
+    if (!g_active) return;
+    if (!g_headless) {
+        g_out_len = 0;
+        out_str("\x1b[0m\x1b[?25h\x1b[?1049l");
+        write(1, g_out, g_out_len);
+        g_out_len = 0;
+#ifndef _WIN32
+        if (g_raw) { tcsetattr(0, TCSANOW, &g_saved); g_raw = false; }
+#endif
+    }
+    while (g_qhead) { KeyQ *n = g_qhead->next; free(g_qhead); g_qhead = n; }
+    g_qtail = NULL;
+    grid_free();
+    free(g_screen); g_screen = NULL;
+    g_active = false;
+}
+
+bool sxl_tui_active(void)   { return g_active; }
+bool sxl_tui_headless(void) { return !g_active || g_headless; }
+int  sxl_tui_w(void)        { return g_w; }
+int  sxl_tui_h(void)        { return g_h; }
+
+/* ---- drawing --------------------------------------------------------- */
+void sxl_tui_clear(int fg, int bg) {
+    if (!g_active) return;
+    Cell blank = { ' ', (int16_t)fg, (int16_t)bg, 0 };
+    size_t n = (size_t)g_w * (size_t)g_h;
+    for (size_t i = 0; i < n; i++) g_back[i] = blank;
+}
+
+void sxl_tui_put(uint32_t cp, int x, int y, int fg, int bg, int attr) {
+    if (!g_active) return;
+    Cell *c = cell_at(x, y);
+    if (!c) return;
+    c->cp = cp ? cp : ' ';
+    c->fg = (int16_t)fg; c->bg = (int16_t)bg;
+    c->attr = (uint8_t)attr;
+}
+
+void sxl_tui_fill(int x, int y, int w, int h, uint32_t cp,
+                  int fg, int bg, int attr) {
+    for (int j = 0; j < h; j++)
+        for (int i = 0; i < w; i++)
+            sxl_tui_put(cp, x + i, y + j, fg, bg, attr);
+}
+
+void sxl_tui_text(int x, int y, const char *utf8, int fg, int bg, int attr) {
+    if (!g_active || !utf8) return;
+    const unsigned char *s = (const unsigned char *)utf8;
+    int cx = x;
+    while (*s) {
+        uint32_t cp;
+        int n = utf8_decode(s, strlen((const char *)s), &cp);
+        sxl_tui_put(cp, cx++, y, fg, bg, attr);
+        s += n;
+    }
+}
+
+/* border codepoints: hl, vl, tl, tr, bl, br */
+static const uint32_t box_glyphs[4][6] = {
+    { 0x2500, 0x2502, 0x250C, 0x2510, 0x2514, 0x2518 },   /* 0 light   */
+    { 0x2501, 0x2503, 0x250F, 0x2513, 0x2517, 0x251B },   /* 1 heavy   */
+    { 0x2500, 0x2502, 0x256D, 0x256E, 0x256F, 0x2570 },   /* 2 rounded */
+    { '-',     '|',   '+',    '+',    '+',    '+'    },    /* 3 ascii   */
+};
+
+void sxl_tui_box(int x, int y, int w, int h, int style,
+                 const char *title, int fg, int bg, int attr) {
+    if (w < 2 || h < 2 || style < 0 || style > 3) return;
+    const uint32_t *g = box_glyphs[style];
+    sxl_tui_fill(x + 1, y, w - 2, 1, g[0], fg, bg, attr);
+    sxl_tui_fill(x + 1, y + h - 1, w - 2, 1, g[0], fg, bg, attr);
+    sxl_tui_fill(x, y + 1, 1, h - 2, g[1], fg, bg, attr);
+    sxl_tui_fill(x + w - 1, y + 1, 1, h - 2, g[1], fg, bg, attr);
+    sxl_tui_put(g[2], x, y, fg, bg, attr);
+    sxl_tui_put(g[3], x + w - 1, y, fg, bg, attr);
+    sxl_tui_put(g[4], x, y + h - 1, fg, bg, attr);
+    sxl_tui_put(g[5], x + w - 1, y + h - 1, fg, bg, attr);
+    if (title && *title && w > 4) {
+        int tl = (int)strlen(title);
+        if (tl > w - 4) tl = w - 4;
+        sxl_tui_put(' ', x + 2, y, fg, bg, attr);
+        sxl_tui_text(x + 3, y, title, fg, bg, attr);
+        sxl_tui_put(' ', x + 3 + tl, y, fg, bg, attr);
+    }
+}
+
+/* ---- render (diff flush) ---------------------------------------------- */
+static void term_size_check(void) {
+#ifndef _WIN32
+    struct winsize ws;
+    if (ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 2 && ws.ws_row > 2 &&
+        ((int)ws.ws_col != g_w || (int)ws.ws_row != g_h))
+        grid_alloc(ws.ws_col, ws.ws_row);
+#endif
+}
+
+static int sgr_emit(char *buf, size_t cap, int fg, int bg, uint8_t attr) {
+    int n = 0;
+    if (attr & 1) n += snprintf(buf + n, cap - (size_t)n, "\x1b[1m");
+    if (attr & 2) n += snprintf(buf + n, cap - (size_t)n, "\x1b[2m");
+    if (attr & 4) n += snprintf(buf + n, cap - (size_t)n, "\x1b[4m");
+    if (attr & 8) n += snprintf(buf + n, cap - (size_t)n, "\x1b[7m");
+    if (fg >= 0 && fg < 8)       n += snprintf(buf + n, cap - (size_t)n, "\x1b[%dm", 30 + fg);
+    else if (fg >= 8 && fg < 16) n += snprintf(buf + n, cap - (size_t)n, "\x1b[%dm", 90 + fg - 8);
+    else if (fg >= 16)           n += snprintf(buf + n, cap - (size_t)n, "\x1b[38;5;%dm", fg);
+    if (bg >= 0 && bg < 8)       n += snprintf(buf + n, cap - (size_t)n, "\x1b[%dm", 40 + bg);
+    else if (bg >= 8 && bg < 16) n += snprintf(buf + n, cap - (size_t)n, "\x1b[%dm", 100 + bg - 8);
+    else if (bg >= 16)           n += snprintf(buf + n, cap - (size_t)n, "\x1b[48;5;%dm", bg);
+    return n;
+}
+
+void sxl_tui_render(void) {
+    if (!g_active) return;
+    if (!g_headless) {
+        term_size_check();
+        int cx = -1, cy = -1;
+        int fg = -3, bg = -3;
+        uint8_t attr = 0;
+        for (int y = 0; y < g_h; y++) {
+            for (int x = 0; x < g_w; x++) {
+                Cell *c = &g_back[(size_t)y * g_w + x];
+                Cell *f = &g_front[(size_t)y * g_w + x];
+                if (c->cp == f->cp && c->fg == f->fg &&
+                    c->bg == f->bg && c->attr == f->attr) continue;
+                if (x != cx + 1 || y != cy) {
+                    char mv[32];
+                    int n = snprintf(mv, sizeof(mv), "\x1b[%d;%dH", y + 1, x + 1);
+                    out_add(mv, (size_t)n);
+                }
+                if (c->fg != fg || c->bg != bg || c->attr != attr) {
+                    char sgr[80];
+                    int n = snprintf(sgr, sizeof(sgr), "\x1b[0m");
+                    n += sgr_emit(sgr + n, sizeof(sgr) - (size_t)n, c->fg, c->bg, c->attr);
+                    out_add(sgr, (size_t)n);
+                    fg = c->fg; bg = c->bg; attr = c->attr;
+                }
+                char u[4];
+                size_t n2 = utf8_encode(c->cp ? c->cp : ' ', u);
+                out_add(u, n2);
+                *f = *c;
+                cx = x; cy = y;
+            }
+        }
+        if (g_out_len) {
+            write(1, g_out, g_out_len);
+            g_out_len = 0;
+        }
+    } else {
+        size_t n = (size_t)g_w * (size_t)g_h;
+        for (size_t i = 0; i < n; i++) g_front[i] = g_back[i];
+    }
+}
+
+const char *sxl_tui_screen_text(void) {
+    if (!g_active) return "";
+    /* a codepoint encodes to up to 4 UTF-8 bytes: size for the worst
+     * case (box glyphs are 3 bytes), not 1 byte per cell */
+    size_t need = ((size_t)g_w * 4 + 1) * (size_t)g_h + 16;
+    g_screen = realloc(g_screen, need);
+    char *p = g_screen;
+    for (int y = 0; y < g_h; y++) {
+        for (int x = 0; x < g_w; x++) {
+            Cell *c = &g_back[(size_t)y * g_w + x];
+            p += utf8_encode(c->cp ? c->cp : ' ', p);
+        }
+        *p++ = '\n';
+    }
+    *p = 0;
+    return g_screen;
+}
+
+/* ---- keys -------------------------------------------------------------- */
+void sxl_tui_inject(const char *keyname) {
+    const char *s = keyname ? keyname : "";
+    int code = 0;
+    if (!*s) return;
+    if (!strncmp(s, "ctrl+", 5) && s[5]) {
+        int c = (unsigned char)s[5];
+        if (c >= 'a' && c <= 'z') code = c - 'a' + 1;
+    } else if (strlen(s) == 1) {
+        code = (unsigned char)s[0];
+    } else if (!strcmp(s, "Enter")) code = SXLK_ENTER;
+    else if (!strcmp(s, "Tab")) code = SXLK_TAB;
+    else if (!strcmp(s, "Backspace")) code = SXLK_BACKSPACE;
+    else if (!strcmp(s, "Escape")) code = SXLK_ESCAPE;
+    else if (!strcmp(s, "Up")) code = SXLK_UP;
+    else if (!strcmp(s, "Down")) code = SXLK_DOWN;
+    else if (!strcmp(s, "Left")) code = SXLK_LEFT;
+    else if (!strcmp(s, "Right")) code = SXLK_RIGHT;
+    else if (!strcmp(s, "Home")) code = SXLK_HOME;
+    else if (!strcmp(s, "End")) code = SXLK_END;
+    else if (!strcmp(s, "PageUp")) code = SXLK_PGUP;
+    else if (!strcmp(s, "PageDown")) code = SXLK_PGDN;
+    else if (!strcmp(s, "Insert")) code = SXLK_INS;
+    else if (!strcmp(s, "Delete")) code = SXLK_DEL;
+    else if (s[0] == 'F' && s[1] >= '1' && s[1] <= '9' && !s[2]) {
+        int f = s[1] - '0';
+        if (f >= 1 && f <= 9) code = SXLK_F1 + f - 1;
+    } else if (s[0] == 'F' && s[1] == '1' && s[2] >= '0' && s[2] <= '2' && !s[3]) {
+        code = SXLK_F10 + (s[2] - '0');
+    }
+    if (!code) return;
+    KeyQ *k = malloc(sizeof(KeyQ));
+    k->code = code; k->next = NULL;
+    if (g_qtail) g_qtail->next = k; else g_qhead = k;
+    g_qtail = k;
+}
+
+static const char *special_name(int code) {
+    switch (code) {
+        case SXLK_ENTER: return "Enter";
+        case SXLK_TAB: return "Tab";
+        case SXLK_BACKSPACE: return "Backspace";
+        case SXLK_ESCAPE: return "Escape";
+        case SXLK_UP: return "Up";
+        case SXLK_DOWN: return "Down";
+        case SXLK_LEFT: return "Left";
+        case SXLK_RIGHT: return "Right";
+        case SXLK_HOME: return "Home";
+        case SXLK_END: return "End";
+        case SXLK_PGUP: return "PageUp";
+        case SXLK_PGDN: return "PageDown";
+        case SXLK_INS: return "Insert";
+        case SXLK_DEL: return "Delete";
+    }
+    static char fn[8];
+    if (code >= SXLK_F1 && code <= SXLK_F12) {
+        snprintf(fn, sizeof(fn), "F%d", code - SXLK_F1 + 1);
+        return fn;
+    }
+    return NULL;
+}
+
+const char *sxl_tui_key_name(int code) {
+    static char buf[16];
+    if (code <= 0) return "";
+    const char *sp = special_name(code);
+    if (sp) return sp;
+    uint32_t cp = (uint32_t)code;
+    if (cp < 0x80) {
+        if (cp >= 1 && cp <= 26 && cp != 9 && cp != 10 && cp != 13) {
+            snprintf(buf, sizeof(buf), "ctrl+%c", 'a' + (int)cp - 1);
+        } else {
+            buf[0] = (char)cp; buf[1] = 0;
+        }
+        return buf;
+    }
+    size_t n = utf8_encode(cp, buf);
+    buf[n] = 0;
+    return buf;
+}
+
+uint32_t sxl_tui_key_cp(int code) {
+    if (code > 0 && code < SXLK_SPECIAL) return (uint32_t)code;
+    if (code == SXLK_ENTER) return '\r';
+    if (code == SXLK_TAB) return '\t';
+    return 0;
+}
+
+int sxl_tui_key_mods(int code) {
+    if (code >= 1 && code <= 26 && code != 9 && code != 10 && code != 13)
+        return SXLK_MOD_CTRL;
+    return 0;
+}
+
+#ifndef _WIN32
+/* decode one key from pre-read bytes; consumed = bytes used */
+static int decode_key(const unsigned char *b, size_t len, size_t *consumed) {
+    if (!len) return 0;
+    *consumed = 1;
+    unsigned char c = b[0];
+    if (c == 0x1b) {
+        if (len == 1) return SXLK_ESCAPE;
+        if (b[1] == '[') {
+            if (len < 3) return SXLK_ESCAPE;
+            if (b[2] >= 'A' && b[2] <= 'D') {
+                *consumed = 3;
+                static const int ar[] = { SXLK_UP, SXLK_DOWN, SXLK_RIGHT, SXLK_LEFT };
+                return ar[b[2] - 'A'];
+            }
+            if (b[2] == 'H') { *consumed = 3; return SXLK_HOME; }
+            if (b[2] == 'F') { *consumed = 3; return SXLK_END; }
+            if (b[2] >= '0' && b[2] <= '9') {
+                int num = 0;
+                size_t i = 2;
+                while (i < len && b[i] >= '0' && b[i] <= '9') {
+                    num = num * 10 + (b[i] - '0'); i++;
+                }
+                if (i < len && b[i] == '~') {
+                    *consumed = i + 1;
+                    switch (num) {
+                        case 1: case 7: return SXLK_HOME;
+                        case 2: return SXLK_INS;
+                        case 3: return SXLK_DEL;
+                        case 4: case 8: return SXLK_END;
+                        case 5: return SXLK_PGUP;
+                        case 6: return SXLK_PGDN;
+                        case 15: return SXLK_F5;
+                        case 17: return SXLK_F6;
+                        case 18: return SXLK_F7;
+                        case 19: return SXLK_F8;
+                        case 20: return SXLK_F9;
+                        case 21: return SXLK_F10;
+                        case 23: return SXLK_F11;
+                        case 24: return SXLK_F12;
+                    }
+                    return 0;
+                }
+                *consumed = len;   /* xterm modifiers etc.: swallow */
+                return 0;
+            }
+            if (b[2] == 'O' && len >= 4 && b[3] >= 'P' && b[3] <= 'S') {
+                *consumed = 4;
+                return SXLK_F1 + (b[3] - 'P');
+            }
+            *consumed = len;       /* unknown CSI: swallow */
+            return 0;
+        }
+        if (b[1] == 'O') {
+            if (len < 3) return SXLK_ESCAPE;
+            *consumed = 3;
+            if (b[2] >= 'P' && b[2] <= 'S') return SXLK_F1 + (b[2] - 'P');
+            return 0;
+        }
+        /* ESC + printable = Alt+key */
+        if (b[1] >= 32) {
+            uint32_t cp;
+            int n = utf8_decode(b + 1, len - 1, &cp);
+            *consumed = 1 + (size_t)n;
+            return (int)cp | (SXLK_MOD_ALT << 21);
+        }
+        return SXLK_ESCAPE;
+    }
+    if (c == '\r' || c == '\n') return SXLK_ENTER;
+    if (c == '\t') return SXLK_TAB;
+    if (c == 0x7f) return SXLK_BACKSPACE;
+    if (c >= 1 && c <= 26) return c;   /* ctrl+a..z */
+    uint32_t cp;
+    *consumed = (size_t)utf8_decode(b, len, &cp);
+    return (int)cp;
+}
+#endif
+
+int sxl_tui_poll_key(int ms) {
+    if (!g_active) return -1;
+    if (g_qhead) {   /* injected keys win on any backend (test driving) */
+        KeyQ *k = g_qhead;
+        int code = k->code;
+        g_qhead = k->next;
+        if (!g_qhead) g_qtail = NULL;
+        free(k);
+        return code;
+    }
+    if (g_headless) { sxl_tui_sleep_ms(ms); return 0; }
+#ifndef _WIN32
+    struct pollfd pf = { 0, POLLIN, 0 };
+    unsigned char buf[64];
+    while (true) {
+        int r = poll(&pf, 1, ms);
+        if (r < 0) { if (errno == EINTR) continue; return -1; }
+        if (r == 0) return 0;
+        ssize_t n = read(0, buf, sizeof(buf));
+        if (n <= 0) return -1;
+        size_t used = 0;
+        int code = decode_key(buf, (size_t)n, &used);
+        if (code > 0) return code;
+        ms = 0;    /* swallowed bytes: keep draining without waiting */
+        if ((size_t)n >= sizeof(buf)) return 0;
+    }
+#endif
+    return 0;
+}
+
+/* ---- misc --------------------------------------------------------------- */
+void sxl_tui_sleep_ms(int ms) {
+    if (ms <= 0) return;
+#ifndef _WIN32
+    struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
+    nanosleep(&ts, NULL);
+#endif
+}
+
+void sxl_tui_set_title(const char *s) {
+    if (g_headless || !g_active) return;
+    char buf[512];
+    int n = snprintf(buf, sizeof(buf), "\x1b]0;%s\x07", s ? s : "");
+    write(1, buf, (size_t)n);
+}

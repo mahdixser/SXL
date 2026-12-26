@@ -75,6 +75,15 @@ static void       obj_release(SxlObject *o);
 static SxlValue   value_retain(SxlValue v);
 static void       value_release(SxlValue v);
 static bool value_equals(SxlValue a, SxlValue b, bool *ok);
+struct SxlScope;
+/* v1.41.0: dynamic call bridge (defined with the IR fallbacks) - used by
+ * the __str__/__eq__ hooks below and by hasattr/getattr */
+SxlValue sxl_rt_call_value(SxlScope *globals, SxlValue fn,
+                           SxlValue *args, int n_args, SxlLoc loc, bool *ok);
+/* recursion guard for dunder hooks (__str__ printing itself, __eq__ chains) */
+static int sxl_dunder_depth = 0;
+
+
 static SxlScope  *scope_new(SxlScope *parent);
 
 static void       scope_set(SxlScope *s, const char *name, SxlValue v);
@@ -1278,6 +1287,37 @@ static void sxl_value_str_inner(SxlValue v, char **out, size_t *out_len, size_t 
                 str_append_c(out, out_len, out_cap, ")");
                 return;
             }
+            /* v1.41.0: __str__ renders the instance for print/str/concat
+             * (repr keeps the structural form so debugging stays honest).
+             * Called through the runtime bridge with the class's globals,
+             * so no live environment is needed. */
+            if (!repr && v.u.obj->cls && sxl_dunder_depth < 8) {
+                SxlValue m;
+                if (scope_get(v.u.obj->cls->u.obj->class_env->locals, "__str__", &m) &&
+                    m.kind == VAL_FUNC) {
+                    SxlObject *b = obj_new(VAL_BOUND);
+                    b->receiver = value_retain(v);
+                    b->method = value_retain(m);
+                    SxlValue bv = {0};
+                    bv.kind = VAL_BOUND;
+                    bv.u.obj = b;
+                    bool sok = true;
+                    SxlValue r = sxl_rt_call_value(
+                        v.u.obj->cls->u.obj->class_env->globals,
+                        bv, NULL, 0, SXL_LOC_HERE(NULL, 0, 0), &sok);
+                    value_release(bv);
+                    if (sok) {
+                        if (r.kind == VAL_STRING) {
+                            str_append(out, out_len, out_cap, r.u.obj->str, r.u.obj->str_len);
+                            value_release(r);
+                            return;
+                        }
+                        value_release(r);
+                    }
+                    /* a failing or non-string __str__ falls through to
+                     * the structural form - never aborts a print */
+                }
+            }
             const char *name = v.u.obj->cls && v.u.obj->cls->u.obj->class_node &&
                 v.u.obj->cls->u.obj->class_node->u.class_def.name
                 ? v.u.obj->cls->u.obj->class_node->u.class_def.name : "object";
@@ -1430,6 +1470,31 @@ static bool value_equals(SxlValue a, SxlValue b, bool *ok) {
                         if (!value_equals(av, bv, &eok)) return false;
                     }
                     return true;
+                }
+            }
+            /* v1.41.0: a class-defined __eq__ overrides identity compare */
+            if (a.u.obj->cls && b.u.obj->cls && sxl_dunder_depth < 8) {
+                SxlValue m;
+                if (scope_get(a.u.obj->cls->u.obj->class_env->locals, "__eq__", &m) &&
+                    m.kind == VAL_FUNC) {
+                    SxlObject *bo = obj_new(VAL_BOUND);
+                    bo->receiver = value_retain(a);
+                    bo->method = value_retain(m);
+                    SxlValue bnd = {0};
+                    bnd.kind = VAL_BOUND;
+                    bnd.u.obj = bo;
+                    bool eok = true;
+                    sxl_dunder_depth++;
+                    SxlValue r = sxl_rt_call_value(
+                        a.u.obj->cls->u.obj->class_env->globals,
+                        bnd, (SxlValue *)&b, 1, SXL_LOC_HERE(NULL, 0, 0), &eok);
+                    sxl_dunder_depth--;
+                    value_release(bnd);
+                    if (eok) {
+                        bool res = is_truthy(r);
+                        value_release(r);
+                        return res;
+                    }
                 }
             }
             return a.u.obj == b.u.obj;
@@ -2584,15 +2649,22 @@ static SxlValue eval_node(AstNode *n, SxlEnv *env, bool *ok) {
                     found = true;
                 }
                 else if (obj.u.obj->cls) {
-                    /* look up method on class env */
+                    /* v1.41.0: look up the attribute on the class env.
+                     * Functions bind as methods; class DATA attributes
+                     * (legs = 4) return raw - binding them produced
+                     * <bound method> for plain values. */
                     if (scope_get(obj.u.obj->cls->u.obj->class_env->locals, n->u.attr.attr, &out)) {
-                        /* bind */
-                        SxlObject *b = obj_new(VAL_BOUND);
-                        b->receiver = value_retain(obj);
-                        b->method = value_retain(out);
-                        value_release(out);
-                        SxlValue bv = {0}; bv.kind = VAL_BOUND; bv.u.obj = b;
-                        out = bv; found = true;
+                        if (out.kind == VAL_FUNC) {
+                            SxlObject *b = obj_new(VAL_BOUND);
+                            b->receiver = value_retain(obj);
+                            b->method = value_retain(out);
+                            value_release(out);
+                            SxlValue bv = {0}; bv.kind = VAL_BOUND; bv.u.obj = b;
+                            out = bv;
+                        } else {
+                            out = value_retain(out);
+                        }
+                        found = true;
                     }
                 }
             } else if (obj.kind == VAL_MODULE) {
@@ -4875,6 +4947,26 @@ static Flow eval_block(AstBlock *b, SxlEnv *env, bool *ok) {
 }
 
 /* ---------- builtins & stdlib modules ---------- */
+/* look up an attribute like the AST_ATTR evaluator does (instances,
+ * modules, classes, dicts) - shared by hasattr/getattr */
+static bool sxl_attr_lookup(SxlValue v, const char *nm, SxlValue *out) {
+    if (v.kind == VAL_INSTANCE) {
+        if (scope_get(v.u.obj->attrs->locals, nm, out)) return true;
+        return v.u.obj->cls &&
+               scope_get(v.u.obj->cls->u.obj->class_env->locals, nm, out);
+    }
+    if (v.kind == VAL_MODULE)
+        return scope_get(v.u.obj->module_env->locals, nm, out);
+    if (v.kind == VAL_CLASS)
+        return scope_get(v.u.obj->class_env->locals, nm, out);
+    if (v.kind == VAL_DICT) {
+        SxlValue key = make_string_c(nm);
+        bool f = dict_get(v, key, out);
+        value_release(key);
+        return f;
+    }
+    return false;
+}
 #include "builtins.inc"
 
 /* ---------- program entry ---------- */
@@ -5321,12 +5413,18 @@ bool sxl_rt_attr_get(SxlValue obj, const char *name, SxlValue *out) {
         if (obj.u.obj->cls) {
             SxlValue method;
             if (scope_get(obj.u.obj->cls->u.obj->class_env->locals, name, &method)) {
-                SxlObject *b = obj_new(VAL_BOUND);
-                b->receiver = value_retain(obj);
-                b->method = value_retain(method);
-                value_release(method);
-                SxlValue bv = {0}; bv.kind = VAL_BOUND; bv.u.obj = b;
-                *out = bv;
+                /* v1.41.0: only functions bind as methods; class DATA
+                 * attributes return raw (mirrors the evaluator fix) */
+                if (method.kind == VAL_FUNC) {
+                    SxlObject *b = obj_new(VAL_BOUND);
+                    b->receiver = value_retain(obj);
+                    b->method = value_retain(method);
+                    value_release(method);
+                    SxlValue bv = {0}; bv.kind = VAL_BOUND; bv.u.obj = b;
+                    *out = bv;
+                    return true;
+                }
+                *out = value_retain(method);
                 return true;
             }
         }
@@ -5389,15 +5487,33 @@ SxlValue sxl_rt_import(const char *name, SxlLoc loc, bool *ok) {
  * object, class_env chained to globals, methods added by name, and
  * inheritance as a flat copy of the base's non-overridden members. */
 SxlValue sxl_rt_new_class(SxlScope *globals, const char *name) {
-    (void)name;
     SxlObject *o = obj_new(VAL_CLASS);
-    o->class_node = NULL;
+    /* v1.41.0: carry a synthetic class node so type()/str() report the
+     * real class name on the IR path too (the evaluator's AST_CLASS
+     * path always had the parsed node; calloc zeroes the rest, which is
+     * exactly what the name-only readers want). */
+    if (name) {
+        AstNode *syn = calloc(1, sizeof(AstNode));
+        syn->kind = AST_CLASS;
+        syn->u.class_def.name = strdup(name);
+        syn->u.class_def.name_len = strlen(name);
+        o->class_node = syn;
+    } else {
+        o->class_node = NULL;
+    }
     o->class_env = env_new(globals);
     o->class_env->locals = scope_new(NULL);
     SxlValue cv = {0}; cv.kind = VAL_CLASS; cv.u.obj = o;
     return cv;
 }
 void sxl_rt_class_add_method(SxlValue cls, const char *name, SxlValue method) {
+    /* v1.41.0: carry the defining class on method values so super()
+     * resolves for the IR-built classes too (the AST path does this at
+     * class construction) */
+    if (method.kind == VAL_FUNC && method.u.obj && !method.u.obj->cls) {
+        method.u.obj->cls = malloc(sizeof(SxlValue));
+        method.u.obj->cls[0] = value_retain(cls);
+    }
     scope_set(cls.u.obj->class_env->locals, name, method);
 }
 /* v1.14.0 Phase B: the `in` operator with the evaluator's exact
@@ -6383,6 +6499,11 @@ SxlValue sxl_rt_call_value(SxlScope *globals, SxlValue fn,
         AstNode *fnode = fn.u.obj->func_node;
         SxlEnv *callenv = env_new(globals);
         callenv->locals = scope_new(fn.u.obj->closure ? fn.u.obj->closure->locals : NULL);
+        /* v1.41.0: inject __class__ like the evaluator's bound/ctor paths
+         * so super() resolves inside methods called through the VM/JIT
+         * fallback (imported-module classes hit this constantly) */
+        if (fn.u.obj->cls && fn.u.obj->cls[0].kind == VAL_CLASS)
+            scope_set(callenv->locals, "__class__", value_retain(fn.u.obj->cls[0]));
         for (size_t i = 0; i < fnode->u.func.param_count; i++) {
             const char *pname = fnode->u.func.params[i];
             if ((int)i < n_args) {
@@ -6448,6 +6569,12 @@ SxlValue sxl_rt_call_value(SxlScope *globals, SxlValue fn,
             return inst;
         }
         if (scope_get(fn.u.obj->class_env->locals, "__init__", &init)) {
+            /* v1.41.0: scope_get returns a BORROWED value - the trailing
+             * value_release used to over-release it, so the second
+             * instantiation of a class could read freed memory (ASan:
+             * heap-use-after-free in the __init__ recursion). Retain to
+             * balance the release below. */
+            init = value_retain(init);
             /* v1.14.0: IR-compiled __init__ runs on the VM with self as
              * param 0 (identical binding to the tree-walker's callenv) */
             if (init.kind == VAL_FUNC && init.u.obj->ir_func) {
@@ -6816,7 +6943,11 @@ static bool node_has_yield(AstNode *n) {
     switch (n->kind) {
         case AST_BINOP: return node_has_yield(n->u.binop.lhs) || node_has_yield(n->u.binop.rhs);
         case AST_LOGICAL: return node_has_yield(n->u.logical.lhs) || node_has_yield(n->u.logical.rhs);
-        case AST_UNARY: case AST_AWAIT: case AST_YIELD: return node_has_yield(n->u.await_expr.expr);
+        /* v1.41.0: AST_UNARY has its own union member {op, operand} -
+         * reading u.await_expr.expr here returned the opcode enum as a
+         * pointer (segfault on any `not x` in a def, exposed by ui_kit) */
+        case AST_UNARY: return node_has_yield(n->u.unary.operand);
+        case AST_AWAIT: case AST_YIELD: return node_has_yield(n->u.await_expr.expr);
         case AST_CALL: {
             if (node_has_yield(n->u.call.callee)) return true;
             for (size_t i = 0; i < n->u.call.arg_count; i++)
@@ -6868,7 +6999,8 @@ static bool node_has_biglit(AstNode *n) {
     switch (n->kind) {
         case AST_BINOP: return node_has_biglit(n->u.binop.lhs) || node_has_biglit(n->u.binop.rhs);
         case AST_LOGICAL: return node_has_biglit(n->u.logical.lhs) || node_has_biglit(n->u.logical.rhs);
-        case AST_UNARY: case AST_AWAIT: case AST_YIELD: return node_has_biglit(n->u.await_expr.expr);
+        case AST_UNARY: return node_has_biglit(n->u.unary.operand);
+        case AST_AWAIT: case AST_YIELD: return node_has_biglit(n->u.await_expr.expr);
         case AST_CALL: {
             if (node_has_biglit(n->u.call.callee)) return true;
             for (size_t i = 0; i < n->u.call.arg_count; i++)

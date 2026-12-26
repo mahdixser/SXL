@@ -1,0 +1,47 @@
+# tui_demo.sx - a complete SXL UI demo app (v1.41.0)
+#
+# Run live:  sxl run sxl_modules/tui_demo.sx
+# Headless:  SXL_TUI_HEADLESS=1 sxl run sxl_modules/tui_demo.sx
+import tui
+import ui_kit as ui
+
+state = {"todo": [], "done": []}
+
+class DemoApp(ui.App):
+    pass
+
+def add_todo(btn):
+    text = name_input.value
+    if len(text) > 0:
+        todo_list.items.append(text)
+        name_input.value = ""
+        name_input.cursor = 0
+        status.set_text("added: " + text + "  (items: " + str(len(todo_list.items)) + ")")
+
+def complete_item(lst):
+    if lst.current():
+        state["done"].append(lst.current())
+        status.set_text("done: " + lst.current())
+
+def quit_app(btn):
+    app.quit()
+
+app = ui.App("SXL UI Kit Demo - Tab to focus, ctrl+c to quit")
+
+panel = app.add(ui.Panel(1, 1, 46, 13, " Task Manager "))
+status = panel.add(ui.Label(3, 2, "welcome! pick a demo action"))
+panel.add(ui.Label(3, 3, "new task:"))
+name_input = panel.add(ui.Input(13, 3, 20, ""))
+add_btn = panel.add(ui.Button(36, 3, 6, "add", add_todo))
+todo_list = panel.add(ui.List(3, 5, 40, 5, ["learn SXL", "build UI", "ship v1.41"]))
+todo_list.on_select = complete_item
+quit_btn = panel.add(ui.Button(3, 11, 8, "quit", quit_app))
+bar = panel.add(ui.ProgressBar(3, 12, 30, 40))
+
+keys = ["m", "y", " ", "t", "a", "s", "k", "Tab", "Enter", "Down", "Enter", "Tab", "Enter"]
+app.run(keys, 200)
+print("todo items:", len(todo_list.items))
+print("done:", state["done"][0])
+print("status:", status.text)
+print("input cleared:", name_input.value == "")
+print("add clicks:", add_btn.clicks)

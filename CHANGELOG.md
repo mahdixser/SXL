@@ -2646,3 +2646,48 @@ core use cases.
 - Phase 4 (ownership/borrow checker, arena primitives, native refcounting):
   not started in this iteration.
 - Phases 5-7 (concurrency, ADTs/traits, package manager, LSP): not started.
+
+## v1.41.0 — OOP completion + Terminal UI system (2026-12-26)
+
+### OOP
+- class data attributes readable through instances (the v1.40 gate bound
+  every class-env value as a method; `a.legs` printed `<bound method>`)
+- `__str__` support: `print`/`str` render instances via the class's
+  `__str__` on every backend (evaluator, VM, JIT, AOT); non-string
+  results fall back to the structural form; recursion-guarded
+- `__eq__` override: `==`/`!=`/`in` honor a class-defined `__eq__`
+- `hasattr`/`getattr(obj, name[, default])` builtins (duck typing)
+- `isinstance` walks the base chain (Python semantics)
+- `type(instance)` reports the real class name on the IR path too
+  (synthetic class node in `sxl_rt_new_class`)
+- `super()` resolves inside methods called through the VM/JIT fallback:
+  `__class__` is now injected in `sxl_rt_call_value`, and IR-built
+  classes carry the defining class on their methods
+- fix: `__init__` was borrowed-then-released in `sxl_rt_call_value` —
+  the second instantiation of a class could read freed memory
+  (ASan-confirmed use-after-free)
+- fix (pre-existing, exposed by ui_kit): the generator/bigint-literal
+  scanners read the wrong union member for `AST_UNARY` — the opcode enum
+  was dereferenced as a node pointer, so any `not x` inside a def could
+  segfault
+
+### Terminal UI
+- new `tui` builtin module: double-buffered cell renderer with diff
+  flush (only changed cells hit the terminal), 16+256 colors, text
+  attributes, 4 border styles, raw-mode key decoding (arrows, F-keys,
+  ctrl/alt, UTF-8), and a headless driver (`SXL_TUI_HEADLESS=1` or no
+  tty: deterministic 80x24 grid + injectable key queue + `screen_text()`)
+- new `ui_kit` widget library (pure SXL, classes + super + polymorphic
+  dispatch): Label, Panel, Button, Input, List, ProgressBar, App with a
+  focus ring that sees through nested containers
+- `tui` is marked I/O-impure in the lowering gate: defs calling it stay
+  on the evaluator (like `fs`), so deopt replays never repeat UI calls
+- the side-effect gate is now class-aware: pure module namespaces
+  (string/math/re/statistics) lower again, `fs`/`tui` never do
+- AOT policy flag: `sxl build` lowers global-state writes (its deopt
+  replay is a fresh evaluator), `run`/`--jit` stay strict — restores
+  AOT builds of test_v119/test_v120 while keeping run-mode exactness
+
+### Tests
+- tests/test_v147_oop.sx (34) and tests/test_v147_tui.sx (49) added to
+  `make test`; the UI suite is CI-safe headless; full `make test` green

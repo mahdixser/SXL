@@ -50,6 +50,7 @@ SRC = \
     compiler/semantic/borrow.c \
     compiler/semantic/sxl_conc_rt.c \
     compiler/semantic/sxl_deflate.c \
+    compiler/semantic/tui.c \
     compiler/codegen/c_emit.c \
     compiler/core/aot_boot.c \
     compiler/semantic/eval.c \
@@ -100,6 +101,7 @@ SXLRT_SRC = \
     compiler/semantic/eval.c \
     compiler/semantic/sxl_conc_rt.c \
     compiler/semantic/sxl_deflate.c \
+    compiler/semantic/tui.c \
     compiler/ir/vm.c \
     compiler/jit/jit.c \
     compiler/ir/ir_build.c \
@@ -143,6 +145,10 @@ test: $(BIN) $(BINRT)
 	./$(BIN) test tests/test_v137_args.sx
 	./$(BIN) test tests/test_v138_super.sx
 	./$(BIN) test tests/test_v139_bigint.sx
+	# v1.41.0: OOP completion + the tui/UI module (the headless driver keeps
+	# the UI suite deterministic - no terminal required)
+	./$(BIN) test tests/test_v147_oop.sx
+	./$(BIN) test tests/test_v147_tui.sx
 	./$(BIN) test tests/test_v140_gen.sx
 	./$(BIN) test tests/test_v141_biglit.sx
 	./$(BIN) test tests/test_v142_next_send.sx
@@ -235,7 +241,7 @@ test: $(BIN) $(BINRT)
 	$(CC) $(CFLAGS) -w -o /tmp/sxl_enc_test tests/encoding_test.c \
 	    compiler/lexer/lexer.c compiler/ast/ast.c compiler/parser/parser.c \
 	    compiler/semantic/eval.c compiler/semantic/sxl_conc_rt.c \
-	    compiler/semantic/sxl_deflate.c \
+	    compiler/semantic/sxl_deflate.c compiler/semantic/tui.c \
 	    compiler/ir/vm.c compiler/ir/ir_build.c \
 	    compiler/ir/opt.c compiler/semantic/type.c compiler/core/sxl_arena.c $(LDLIBS)
 	/tmp/sxl_enc_test | tail -1

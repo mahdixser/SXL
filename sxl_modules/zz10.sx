@@ -1,0 +1,16 @@
+class L:
+    def __init__(self):
+        self.q = False
+    def loop(self, n):
+        i = 0
+        while not self.q and i < n:
+            i = i + 1
+            if i == 2:
+                continue
+            if i == 3:
+                break
+        return i
+class V:
+    def draw(self):
+        attr = 1 if self.focused else 0
+        return attr

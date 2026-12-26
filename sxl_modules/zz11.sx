@@ -1,0 +1,12 @@
+class Z:
+    def __init__(self):
+        self.items = [self]
+    def ping(self):
+        return "ping"
+    def draw(self):
+        i = 0
+        out = ""
+        while i < len(self.items):
+            out = out + self.items[i].ping()
+            i = i + 1
+        return out

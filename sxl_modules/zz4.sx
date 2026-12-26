@@ -1,0 +1,20 @@
+import tui
+class W:
+    can_focus = False
+    def __init__(self, x, y, w, h):
+        self.x = x
+        self.y = y
+        self.focused = False
+    def draw(self):
+        attr = tui.BOLD if self.focused else 0
+        tui.text(self.x, self.y, "W", tui.WHITE, tui.DEFAULT, attr)
+        return None
+class B(W):
+    can_focus = True
+    def __init__(self, x, y, w, label):
+        super().__init__(x, y, w, 1)
+        self.label = label
+    def draw(self):
+        attr = tui.BOLD if self.focused else 0
+        tui.text(self.x, self.y, "[" + self.label + "]", self.fg if False else tui.WHITE, tui.DEFAULT, attr)
+        return None

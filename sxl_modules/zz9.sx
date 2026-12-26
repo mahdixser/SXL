@@ -1,0 +1,1035 @@
+# ui_kit.sx - SXL widget framework on top of the `tui` module.  v1.41.0
+#
+# Pure-SX layer built with classes, inheritance, super() and polymorphic
+# dispatch - doubles as the OOP showcase for v1.41.0. The `tui` module
+# renders a diff-based double buffer (only changed cells hit the
+# terminal), so full redraws per frame stay cheap.
+#
+# Headless note: with SXL_TUI_HEADLESS=1 (or no tty) everything runs
+# against a deterministic 80x24 grid with an injectable key queue, so
+# apps and tests are reproducible without a terminal.
+import tui
+
+# ---------------------------------------------------------------- Widget
+class Widget:
+    can_focus = False
+
+    def __init__(self, x, y, w, h):
+        self.x = x
+        self.y = y
+        self.w = w
+        self.h = h
+        self.focused = False
+        self.visible = True
+        self.fg = tui.WHITE
+        self.bg = tui.DEFAULT
+
+    def contains(self, px, py):
+        return px >= self.x and px < self.x + self.w and py >= self.y and py < self.y + self.h
+
+    def draw(self):
+        return None
+
+    def handle(self, ev):
+        return False   # True = the event was consumed
+
+    def set_color(self, fg):
+        self.fg = fg
+        return self
+
+# ----------------------------------------------------------------- Label
+class Label(Widget):
+    def __init__(self, x, y, text):
+        super().__init__(x, y, len(text), 1)
+        self.text = text
+
+    def set_text(self, text):
+        self.text = text
+        return self
+
+    def draw(self):
+        if self.visible:
+            tui.text(self.x, self.y, self.text, self.fg, self.bg, 0)
+
+# ----------------------------------------------------------------- Panel
+# A bordered container; children draw inside it after the border.
+class Panel(Widget):
+    def __init__(self, x, y, w, h, title):
+        super().__init__(x, y, w, h)
+        self.title = title
+        self.style = tui.BOX_ROUNDED
+        self.children = []
+
+    def add(self, child):
+        self.children.append(child)
+        return child
+
+    def draw(self):
+        if not self.visible:
+            return None
+        tui.box(self.x, self.y, self.w, self.h, self.style,
+                self.title if self.title else None, self.fg, self.bg, 0)
+        i = 0
+        while i < len(self.children):
+            self.children[i].draw()
+            i = i + 1
+        return None
+
+    def handle(self, ev):
+        i = 0
+        while i < len(self.children):
+            if self.children[i].handle(ev):
+                return True
+            i = i + 1
+        return False
+
+    # every child is traversed polymorphically: draw/handle resolve to the
+    # subclass override at call time
+    def widgets(self):
+        out = []
+        i = 0
+        while i < len(self.children):
+            out.append(self.children[i])
+            i = i + 1
+        return out
+
+# ---------------------------------------------------------------- Button
+class Button(Widget):
+    can_focus = True
+
+    def __init__(self, x, y, w, label, on_click):
+        super().__init__(x, y, w, 1)
+        self.label = label
+        self.on_click = on_click
+        self.clicks = 0
+
+    def draw(self):
+        if not self.visible:
+            return None
+        attr = tui.BOLD if self.focused else 0
+        tui.text(self.x, self.y, "[" + self.label + "]", self.fg, self.bg, attr)
+        return None
+
+    def handle(self, ev):
+        if not self.visible:
+            return False
+        if self.focused and (ev.key == "Enter" or ev.key == " "):
+            self.clicks = self.clicks + 1
+            self.on_click(self)
+            return True
+        return False
+
+# ----------------------------------------------------------------- Input
+class Input(Widget):
+    can_focus = True
+
+    def __init__(self, x, y, w, value):
+        super().__init__(x, y, w, 1)
+        self.value = value
+        self.cursor = len(value)
+        self.on_change = None
+
+    def draw(self):
+        if not self.visible:
+            return None
+        shown = self.value
+        i = 0
+        vis = ""
+        while i < len(shown):
+            if i < self.w:
+                vis = vis + shown[i]
+            i = i + 1
+        attr = tui.REVERSE if self.focused else 0
+        tui.text(self.x, self.y, vis, self.fg, self.bg, attr)
+        return None
+
+    def handle(self, ev):
+        if not self.visible or not self.focused:
+            return False
+        k = ev.key
+        if k == "Backspace":
+            if self.cursor > 0:
+                new = ""
+                i = 0
+                while i < len(self.value):
+                    if i != self.cursor - 1:
+                        new = new + self.value[i]
+                    i = i + 1
+                self.value = new
+                self.cursor = self.cursor - 1
+        elif k == "Left":
+            if self.cursor > 0:
+                self.cursor = self.cursor - 1
+        elif k == "Right":
+            if self.cursor < len(self.value):
+                self.cursor = self.cursor + 1
+        elif k == "Home":
+            self.cursor = 0
+        elif k == "End":
+            self.cursor = len(self.value)
+        elif len(k) == 1 and ev.ctrl == False:
+            new = ""
+            i = 0
+            while i < len(self.value):
+                if i == self.cursor:
+                    new = new + k
+                new = new + self.value[i]
+                i = i + 1
+            if self.cursor >= len(self.value):
+                new = new + k
+            self.value = new
+            self.cursor = self.cursor + 1
+        else:
+            return False
+        if self.on_change:
+            self.on_change(self)
+        return True
+
+# ------------------------------------------------------------------ List
+class List(Widget):
+    can_focus = True
+
+    def __init__(self, x, y, w, h, items):
+        super().__init__(x, y, w, h)
+
+# the arena stress padding
+class Pad0:
+    tag0 = 0
+    def m0(self, a, b):
+        x = a + b * 0
+        if x > 10:
+            return x - 1
+        return x
+class Pad1:
+    tag1 = 1
+    def m1(self, a, b):
+        x = a + b * 1
+        if x > 10:
+            return x - 1
+        return x
+class Pad2:
+    tag2 = 2
+    def m2(self, a, b):
+        x = a + b * 2
+        if x > 10:
+            return x - 1
+        return x
+class Pad3:
+    tag3 = 3
+    def m3(self, a, b):
+        x = a + b * 3
+        if x > 10:
+            return x - 1
+        return x
+class Pad4:
+    tag4 = 4
+    def m4(self, a, b):
+        x = a + b * 4
+        if x > 10:
+            return x - 1
+        return x
+class Pad5:
+    tag5 = 5
+    def m5(self, a, b):
+        x = a + b * 5
+        if x > 10:
+            return x - 1
+        return x
+class Pad6:
+    tag6 = 6
+    def m6(self, a, b):
+        x = a + b * 6
+        if x > 10:
+            return x - 1
+        return x
+class Pad7:
+    tag7 = 7
+    def m7(self, a, b):
+        x = a + b * 7
+        if x > 10:
+            return x - 1
+        return x
+class Pad8:
+    tag8 = 8
+    def m8(self, a, b):
+        x = a + b * 8
+        if x > 10:
+            return x - 1
+        return x
+class Pad9:
+    tag9 = 9
+    def m9(self, a, b):
+        x = a + b * 9
+        if x > 10:
+            return x - 1
+        return x
+class Pad10:
+    tag10 = 10
+    def m10(self, a, b):
+        x = a + b * 10
+        if x > 10:
+            return x - 1
+        return x
+class Pad11:
+    tag11 = 11
+    def m11(self, a, b):
+        x = a + b * 11
+        if x > 10:
+            return x - 1
+        return x
+class Pad12:
+    tag12 = 12
+    def m12(self, a, b):
+        x = a + b * 12
+        if x > 10:
+            return x - 1
+        return x
+class Pad13:
+    tag13 = 13
+    def m13(self, a, b):
+        x = a + b * 13
+        if x > 10:
+            return x - 1
+        return x
+class Pad14:
+    tag14 = 14
+    def m14(self, a, b):
+        x = a + b * 14
+        if x > 10:
+            return x - 1
+        return x
+class Pad15:
+    tag15 = 15
+    def m15(self, a, b):
+        x = a + b * 15
+        if x > 10:
+            return x - 1
+        return x
+class Pad16:
+    tag16 = 16
+    def m16(self, a, b):
+        x = a + b * 16
+        if x > 10:
+            return x - 1
+        return x
+class Pad17:
+    tag17 = 17
+    def m17(self, a, b):
+        x = a + b * 17
+        if x > 10:
+            return x - 1
+        return x
+class Pad18:
+    tag18 = 18
+    def m18(self, a, b):
+        x = a + b * 18
+        if x > 10:
+            return x - 1
+        return x
+class Pad19:
+    tag19 = 19
+    def m19(self, a, b):
+        x = a + b * 19
+        if x > 10:
+            return x - 1
+        return x
+class Pad20:
+    tag20 = 20
+    def m20(self, a, b):
+        x = a + b * 20
+        if x > 10:
+            return x - 1
+        return x
+class Pad21:
+    tag21 = 21
+    def m21(self, a, b):
+        x = a + b * 21
+        if x > 10:
+            return x - 1
+        return x
+class Pad22:
+    tag22 = 22
+    def m22(self, a, b):
+        x = a + b * 22
+        if x > 10:
+            return x - 1
+        return x
+class Pad23:
+    tag23 = 23
+    def m23(self, a, b):
+        x = a + b * 23
+        if x > 10:
+            return x - 1
+        return x
+class Pad24:
+    tag24 = 24
+    def m24(self, a, b):
+        x = a + b * 24
+        if x > 10:
+            return x - 1
+        return x
+class Pad25:
+    tag25 = 25
+    def m25(self, a, b):
+        x = a + b * 25
+        if x > 10:
+            return x - 1
+        return x
+class Pad26:
+    tag26 = 26
+    def m26(self, a, b):
+        x = a + b * 26
+        if x > 10:
+            return x - 1
+        return x
+class Pad27:
+    tag27 = 27
+    def m27(self, a, b):
+        x = a + b * 27
+        if x > 10:
+            return x - 1
+        return x
+class Pad28:
+    tag28 = 28
+    def m28(self, a, b):
+        x = a + b * 28
+        if x > 10:
+            return x - 1
+        return x
+class Pad29:
+    tag29 = 29
+    def m29(self, a, b):
+        x = a + b * 29
+        if x > 10:
+            return x - 1
+        return x
+class Pad30:
+    tag30 = 30
+    def m30(self, a, b):
+        x = a + b * 30
+        if x > 10:
+            return x - 1
+        return x
+class Pad31:
+    tag31 = 31
+    def m31(self, a, b):
+        x = a + b * 31
+        if x > 10:
+            return x - 1
+        return x
+class Pad32:
+    tag32 = 32
+    def m32(self, a, b):
+        x = a + b * 32
+        if x > 10:
+            return x - 1
+        return x
+class Pad33:
+    tag33 = 33
+    def m33(self, a, b):
+        x = a + b * 33
+        if x > 10:
+            return x - 1
+        return x
+class Pad34:
+    tag34 = 34
+    def m34(self, a, b):
+        x = a + b * 34
+        if x > 10:
+            return x - 1
+        return x
+class Pad35:
+    tag35 = 35
+    def m35(self, a, b):
+        x = a + b * 35
+        if x > 10:
+            return x - 1
+        return x
+class Pad36:
+    tag36 = 36
+    def m36(self, a, b):
+        x = a + b * 36
+        if x > 10:
+            return x - 1
+        return x
+class Pad37:
+    tag37 = 37
+    def m37(self, a, b):
+        x = a + b * 37
+        if x > 10:
+            return x - 1
+        return x
+class Pad38:
+    tag38 = 38
+    def m38(self, a, b):
+        x = a + b * 38
+        if x > 10:
+            return x - 1
+        return x
+class Pad39:
+    tag39 = 39
+    def m39(self, a, b):
+        x = a + b * 39
+        if x > 10:
+            return x - 1
+        return x
+class Pad40:
+    tag40 = 40
+    def m40(self, a, b):
+        x = a + b * 40
+        if x > 10:
+            return x - 1
+        return x
+class Pad41:
+    tag41 = 41
+    def m41(self, a, b):
+        x = a + b * 41
+        if x > 10:
+            return x - 1
+        return x
+class Pad42:
+    tag42 = 42
+    def m42(self, a, b):
+        x = a + b * 42
+        if x > 10:
+            return x - 1
+        return x
+class Pad43:
+    tag43 = 43
+    def m43(self, a, b):
+        x = a + b * 43
+        if x > 10:
+            return x - 1
+        return x
+class Pad44:
+    tag44 = 44
+    def m44(self, a, b):
+        x = a + b * 44
+        if x > 10:
+            return x - 1
+        return x
+class Pad45:
+    tag45 = 45
+    def m45(self, a, b):
+        x = a + b * 45
+        if x > 10:
+            return x - 1
+        return x
+class Pad46:
+    tag46 = 46
+    def m46(self, a, b):
+        x = a + b * 46
+        if x > 10:
+            return x - 1
+        return x
+class Pad47:
+    tag47 = 47
+    def m47(self, a, b):
+        x = a + b * 47
+        if x > 10:
+            return x - 1
+        return x
+class Pad48:
+    tag48 = 48
+    def m48(self, a, b):
+        x = a + b * 48
+        if x > 10:
+            return x - 1
+        return x
+class Pad49:
+    tag49 = 49
+    def m49(self, a, b):
+        x = a + b * 49
+        if x > 10:
+            return x - 1
+        return x
+class Pad50:
+    tag50 = 50
+    def m50(self, a, b):
+        x = a + b * 50
+        if x > 10:
+            return x - 1
+        return x
+class Pad51:
+    tag51 = 51
+    def m51(self, a, b):
+        x = a + b * 51
+        if x > 10:
+            return x - 1
+        return x
+class Pad52:
+    tag52 = 52
+    def m52(self, a, b):
+        x = a + b * 52
+        if x > 10:
+            return x - 1
+        return x
+class Pad53:
+    tag53 = 53
+    def m53(self, a, b):
+        x = a + b * 53
+        if x > 10:
+            return x - 1
+        return x
+class Pad54:
+    tag54 = 54
+    def m54(self, a, b):
+        x = a + b * 54
+        if x > 10:
+            return x - 1
+        return x
+class Pad55:
+    tag55 = 55
+    def m55(self, a, b):
+        x = a + b * 55
+        if x > 10:
+            return x - 1
+        return x
+class Pad56:
+    tag56 = 56
+    def m56(self, a, b):
+        x = a + b * 56
+        if x > 10:
+            return x - 1
+        return x
+class Pad57:
+    tag57 = 57
+    def m57(self, a, b):
+        x = a + b * 57
+        if x > 10:
+            return x - 1
+        return x
+class Pad58:
+    tag58 = 58
+    def m58(self, a, b):
+        x = a + b * 58
+        if x > 10:
+            return x - 1
+        return x
+class Pad59:
+    tag59 = 59
+    def m59(self, a, b):
+        x = a + b * 59
+        if x > 10:
+            return x - 1
+        return x
+class Pad60:
+    tag60 = 60
+    def m60(self, a, b):
+        x = a + b * 60
+        if x > 10:
+            return x - 1
+        return x
+class Pad61:
+    tag61 = 61
+    def m61(self, a, b):
+        x = a + b * 61
+        if x > 10:
+            return x - 1
+        return x
+class Pad62:
+    tag62 = 62
+    def m62(self, a, b):
+        x = a + b * 62
+        if x > 10:
+            return x - 1
+        return x
+class Pad63:
+    tag63 = 63
+    def m63(self, a, b):
+        x = a + b * 63
+        if x > 10:
+            return x - 1
+        return x
+class Pad64:
+    tag64 = 64
+    def m64(self, a, b):
+        x = a + b * 64
+        if x > 10:
+            return x - 1
+        return x
+class Pad65:
+    tag65 = 65
+    def m65(self, a, b):
+        x = a + b * 65
+        if x > 10:
+            return x - 1
+        return x
+class Pad66:
+    tag66 = 66
+    def m66(self, a, b):
+        x = a + b * 66
+        if x > 10:
+            return x - 1
+        return x
+class Pad67:
+    tag67 = 67
+    def m67(self, a, b):
+        x = a + b * 67
+        if x > 10:
+            return x - 1
+        return x
+class Pad68:
+    tag68 = 68
+    def m68(self, a, b):
+        x = a + b * 68
+        if x > 10:
+            return x - 1
+        return x
+class Pad69:
+    tag69 = 69
+    def m69(self, a, b):
+        x = a + b * 69
+        if x > 10:
+            return x - 1
+        return x
+class Pad70:
+    tag70 = 70
+    def m70(self, a, b):
+        x = a + b * 70
+        if x > 10:
+            return x - 1
+        return x
+class Pad71:
+    tag71 = 71
+    def m71(self, a, b):
+        x = a + b * 71
+        if x > 10:
+            return x - 1
+        return x
+class Pad72:
+    tag72 = 72
+    def m72(self, a, b):
+        x = a + b * 72
+        if x > 10:
+            return x - 1
+        return x
+class Pad73:
+    tag73 = 73
+    def m73(self, a, b):
+        x = a + b * 73
+        if x > 10:
+            return x - 1
+        return x
+class Pad74:
+    tag74 = 74
+    def m74(self, a, b):
+        x = a + b * 74
+        if x > 10:
+            return x - 1
+        return x
+class Pad75:
+    tag75 = 75
+    def m75(self, a, b):
+        x = a + b * 75
+        if x > 10:
+            return x - 1
+        return x
+class Pad76:
+    tag76 = 76
+    def m76(self, a, b):
+        x = a + b * 76
+        if x > 10:
+            return x - 1
+        return x
+class Pad77:
+    tag77 = 77
+    def m77(self, a, b):
+        x = a + b * 77
+        if x > 10:
+            return x - 1
+        return x
+class Pad78:
+    tag78 = 78
+    def m78(self, a, b):
+        x = a + b * 78
+        if x > 10:
+            return x - 1
+        return x
+class Pad79:
+    tag79 = 79
+    def m79(self, a, b):
+        x = a + b * 79
+        if x > 10:
+            return x - 1
+        return x
+class Pad80:
+    tag80 = 80
+    def m80(self, a, b):
+        x = a + b * 80
+        if x > 10:
+            return x - 1
+        return x
+class Pad81:
+    tag81 = 81
+    def m81(self, a, b):
+        x = a + b * 81
+        if x > 10:
+            return x - 1
+        return x
+class Pad82:
+    tag82 = 82
+    def m82(self, a, b):
+        x = a + b * 82
+        if x > 10:
+            return x - 1
+        return x
+class Pad83:
+    tag83 = 83
+    def m83(self, a, b):
+        x = a + b * 83
+        if x > 10:
+            return x - 1
+        return x
+class Pad84:
+    tag84 = 84
+    def m84(self, a, b):
+        x = a + b * 84
+        if x > 10:
+            return x - 1
+        return x
+class Pad85:
+    tag85 = 85
+    def m85(self, a, b):
+        x = a + b * 85
+        if x > 10:
+            return x - 1
+        return x
+class Pad86:
+    tag86 = 86
+    def m86(self, a, b):
+        x = a + b * 86
+        if x > 10:
+            return x - 1
+        return x
+class Pad87:
+    tag87 = 87
+    def m87(self, a, b):
+        x = a + b * 87
+        if x > 10:
+            return x - 1
+        return x
+class Pad88:
+    tag88 = 88
+    def m88(self, a, b):
+        x = a + b * 88
+        if x > 10:
+            return x - 1
+        return x
+class Pad89:
+    tag89 = 89
+    def m89(self, a, b):
+        x = a + b * 89
+        if x > 10:
+            return x - 1
+        return x
+class Pad90:
+    tag90 = 90
+    def m90(self, a, b):
+        x = a + b * 90
+        if x > 10:
+            return x - 1
+        return x
+class Pad91:
+    tag91 = 91
+    def m91(self, a, b):
+        x = a + b * 91
+        if x > 10:
+            return x - 1
+        return x
+class Pad92:
+    tag92 = 92
+    def m92(self, a, b):
+        x = a + b * 92
+        if x > 10:
+            return x - 1
+        return x
+class Pad93:
+    tag93 = 93
+    def m93(self, a, b):
+        x = a + b * 93
+        if x > 10:
+            return x - 1
+        return x
+class Pad94:
+    tag94 = 94
+    def m94(self, a, b):
+        x = a + b * 94
+        if x > 10:
+            return x - 1
+        return x
+class Pad95:
+    tag95 = 95
+    def m95(self, a, b):
+        x = a + b * 95
+        if x > 10:
+            return x - 1
+        return x
+class Pad96:
+    tag96 = 96
+    def m96(self, a, b):
+        x = a + b * 96
+        if x > 10:
+            return x - 1
+        return x
+class Pad97:
+    tag97 = 97
+    def m97(self, a, b):
+        x = a + b * 97
+        if x > 10:
+            return x - 1
+        return x
+class Pad98:
+    tag98 = 98
+    def m98(self, a, b):
+        x = a + b * 98
+        if x > 10:
+            return x - 1
+        return x
+class Pad99:
+    tag99 = 99
+    def m99(self, a, b):
+        x = a + b * 99
+        if x > 10:
+            return x - 1
+        return x
+class Pad100:
+    tag100 = 100
+    def m100(self, a, b):
+        x = a + b * 100
+        if x > 10:
+            return x - 1
+        return x
+class Pad101:
+    tag101 = 101
+    def m101(self, a, b):
+        x = a + b * 101
+        if x > 10:
+            return x - 1
+        return x
+class Pad102:
+    tag102 = 102
+    def m102(self, a, b):
+        x = a + b * 102
+        if x > 10:
+            return x - 1
+        return x
+class Pad103:
+    tag103 = 103
+    def m103(self, a, b):
+        x = a + b * 103
+        if x > 10:
+            return x - 1
+        return x
+class Pad104:
+    tag104 = 104
+    def m104(self, a, b):
+        x = a + b * 104
+        if x > 10:
+            return x - 1
+        return x
+class Pad105:
+    tag105 = 105
+    def m105(self, a, b):
+        x = a + b * 105
+        if x > 10:
+            return x - 1
+        return x
+class Pad106:
+    tag106 = 106
+    def m106(self, a, b):
+        x = a + b * 106
+        if x > 10:
+            return x - 1
+        return x
+class Pad107:
+    tag107 = 107
+    def m107(self, a, b):
+        x = a + b * 107
+        if x > 10:
+            return x - 1
+        return x
+class Pad108:
+    tag108 = 108
+    def m108(self, a, b):
+        x = a + b * 108
+        if x > 10:
+            return x - 1
+        return x
+class Pad109:
+    tag109 = 109
+    def m109(self, a, b):
+        x = a + b * 109
+        if x > 10:
+            return x - 1
+        return x
+class Pad110:
+    tag110 = 110
+    def m110(self, a, b):
+        x = a + b * 110
+        if x > 10:
+            return x - 1
+        return x
+class Pad111:
+    tag111 = 111
+    def m111(self, a, b):
+        x = a + b * 111
+        if x > 10:
+            return x - 1
+        return x
+class Pad112:
+    tag112 = 112
+    def m112(self, a, b):
+        x = a + b * 112
+        if x > 10:
+            return x - 1
+        return x
+class Pad113:
+    tag113 = 113
+    def m113(self, a, b):
+        x = a + b * 113
+        if x > 10:
+            return x - 1
+        return x
+class Pad114:
+    tag114 = 114
+    def m114(self, a, b):
+        x = a + b * 114
+        if x > 10:
+            return x - 1
+        return x
+class Pad115:
+    tag115 = 115
+    def m115(self, a, b):
+        x = a + b * 115
+        if x > 10:
+            return x - 1
+        return x
+class Pad116:
+    tag116 = 116
+    def m116(self, a, b):
+        x = a + b * 116
+        if x > 10:
+            return x - 1
+        return x
+class Pad117:
+    tag117 = 117
+    def m117(self, a, b):
+        x = a + b * 117
+        if x > 10:
+            return x - 1
+        return x
+class Pad118:
+    tag118 = 118
+    def m118(self, a, b):
+        x = a + b * 118
+        if x > 10:
+            return x - 1
+        return x
+class Pad119:
+    tag119 = 119
+    def m119(self, a, b):
+        x = a + b * 119
+        if x > 10:
+            return x - 1
+        return x

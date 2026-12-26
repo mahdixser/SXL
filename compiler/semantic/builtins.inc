@@ -109,6 +109,36 @@ static SxlValue bi_input(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int n
     return v;
 }
 
+/* v1.41.0: duck-typing introspection - hasattr/getattr share the same
+ * attribute resolution the AST_ATTR evaluator uses (instances incl.
+ * class data attributes and methods, modules, classes, dict keys). */
+static SxlValue bi_hasattr(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    if (n != 2 || args[1].kind != VAL_STRING) {
+        set_error(g_err.loc, "hasattr() expects (object, name:string)");
+        *ok = false;
+        return make_none();
+    }
+    SxlValue tmp;
+    return make_bool(sxl_attr_lookup(args[0], args[1].u.obj->str, &tmp));
+}
+
+static SxlValue bi_getattr(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    if (n < 2 || args[1].kind != VAL_STRING) {
+        set_error(g_err.loc, "getattr() expects (object, name:string[, default])");
+        *ok = false;
+        return make_none();
+    }
+    SxlValue out;
+    if (sxl_attr_lookup(args[0], args[1].u.obj->str, &out))
+        return value_retain(out);
+    if (n >= 3) return value_retain(args[2]);
+    set_error(g_err.loc, "object has no attribute '%s'", args[1].u.obj->str);
+    *ok = false;
+    return make_none();
+}
+
 static SxlValue bi_len(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
     (void)env; (void)kw; (void)nkw;
     if (n < 1) { set_error(g_err.loc, "len() expects 1 argument"); *ok = false; return make_none(); }
@@ -2271,8 +2301,24 @@ static SxlValue bi_isinstance(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, 
             }
             return make_bool(result);
         }
-        bool result = v.kind == VAL_INSTANCE && v.u.obj->cls &&
-                      v.u.obj->cls->u.obj == t.u.obj;
+        /* v1.41.0: walk the base chain - isinstance(x, Base) is true for
+         * every ancestor class, Python semantics */
+        bool result = false;
+        SxlValue cur;
+        if (v.kind == VAL_INSTANCE && v.u.obj->cls)
+            cur = *v.u.obj->cls;
+        else if (v.kind == VAL_CLASS)
+            cur = v;
+        else
+            return make_bool(false);
+        for (int guard = 0; guard < 64 && !result; guard++) {
+            if (cur.u.obj == t.u.obj) result = true;
+            SxlValue basev;
+            if (!scope_get(cur.u.obj->class_env->locals, "__base__", &basev) ||
+                basev.kind != VAL_CLASS)
+                break;
+            cur = basev;
+        }
         return make_bool(result);
     }
     /* isinstance(x, int) style: type-check through the builtin constructor. */
@@ -3390,6 +3436,9 @@ static void register_builtins(SxlScope *globals) {
     reg_builtin(globals, "input", bi_input);
     reg_builtin(globals, "len", bi_len);
     reg_builtin(globals, "next", bi_next);
+    /* v1.41.0: duck-typing introspection */
+    reg_builtin(globals, "hasattr", bi_hasattr);
+    reg_builtin(globals, "getattr", bi_getattr);
     /* v1.37.0: standard exception classes (typed raise targets) */
     reg_builtin(globals, "ValueError", bi_exc_ValueError);
     reg_builtin(globals, "TypeError", bi_exc_TypeError);
@@ -3559,6 +3608,214 @@ static SxlScope *make_compression_module(void) {
 
 /* v1.31.0: filesystem module resolver (defined in eval.c, after this
  * include point) - the fallback behind SXP installs */
+
+/* =====================================================================
+ * v1.41.0: tui module - a smooth, fast terminal UI layer.
+ * The renderer lives in tui.c (double-buffer + diff flush, raw-mode key
+ * decoding, headless driver for tests). These wrappers just translate
+ * SxlValues across the boundary. SXL_TUI_HEADLESS=1 (or no tty) keeps
+ * everything deterministic for `make test`.
+ * ===================================================================== */
+#include "tui.h"
+
+static SxlValue bi_tui_init(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)args; (void)n; (void)kw; (void)nkw;
+    return make_bool(sxl_tui_init());
+}
+static SxlValue bi_tui_end(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)args; (void)n; (void)kw; (void)nkw;
+    sxl_tui_end();
+    return make_none();
+}
+static SxlValue bi_tui_headless(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)args; (void)n; (void)kw; (void)nkw;
+    return make_bool(sxl_tui_headless());
+}
+static SxlValue bi_tui_width(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)args; (void)n; (void)kw; (void)nkw;
+    return make_int(sxl_tui_w());
+}
+static SxlValue bi_tui_height(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)args; (void)n; (void)kw; (void)nkw;
+    return make_int(sxl_tui_h());
+}
+static SxlValue bi_tui_size(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)args; (void)n; (void)kw; (void)nkw;
+    SxlValue d = make_dict();
+    SxlValue k1 = make_string_c("w"), v1 = make_int(sxl_tui_w());
+    SxlValue k2 = make_string_c("h"), v2 = make_int(sxl_tui_h());
+    dict_set(d, k1, v1); dict_set(d, k2, v2);
+    value_release(k1); value_release(v1); value_release(k2); value_release(v2);
+    return d;
+}
+static SxlValue bi_tui_clear(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    int fg = n >= 1 && args[0].kind == VAL_INT ? (int)args[0].u.i : -1;
+    int bg = n >= 2 && args[1].kind == VAL_INT ? (int)args[1].u.i : -1;
+    sxl_tui_clear(fg, bg);
+    return make_none();
+}
+/* decode the first codepoint of an SX string argument */
+/* first-codepoint decoder for 1-char put() arguments */
+static uint32_t utf8_decode_tui(const unsigned char *s, size_t len, uint32_t *cp) {
+    if (!len) { *cp = ' '; return 0; }
+    if (s[0] < 0x80) { *cp = s[0]; return 1; }
+    int n; uint32_t v;
+    if ((s[0] & 0xE0) == 0xC0) { n = 2; v = s[0] & 0x1F; }
+    else if ((s[0] & 0xF0) == 0xE0) { n = 3; v = s[0] & 0x0F; }
+    else if ((s[0] & 0xF8) == 0xF0) { n = 4; v = s[0] & 0x07; }
+    else { *cp = s[0]; return 1; }
+    if ((int)len < n) { *cp = s[0]; return 1; }
+    for (int i = 1; i < n; i++) {
+        if ((s[i] & 0xC0) != 0x80) { *cp = s[0]; return 1; }
+        v = (v << 6) | (s[i] & 0x3F);
+    }
+    *cp = v ? v : ' ';
+    return n;
+}
+static uint32_t tui_arg_cp(SxlValue v) {
+    if (v.kind != VAL_STRING || v.u.obj->str_len == 0) return ' ';
+    uint32_t cp = ' ';
+    utf8_decode_tui((const unsigned char *)v.u.obj->str, v.u.obj->str_len, &cp);
+    return cp;
+}
+static SxlValue bi_tui_put(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    if (n < 6) { set_error(g_err.loc, "tui.put expects (x, y, ch, fg, bg, attr)"); *ok = false; return make_none(); }
+    sxl_tui_put(tui_arg_cp(args[2]), (int)args[0].u.i, (int)args[1].u.i,
+                (int)args[3].u.i, (int)args[4].u.i, (int)args[5].u.i);
+    return make_none();
+}
+static SxlValue bi_tui_text(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    if (n < 6 || args[2].kind != VAL_STRING) {
+        set_error(g_err.loc, "tui.text expects (x, y, text, fg, bg, attr)");
+        *ok = false; return make_none();
+    }
+    sxl_tui_text((int)args[0].u.i, (int)args[1].u.i, args[2].u.obj->str,
+                 (int)args[3].u.i, (int)args[4].u.i, (int)args[5].u.i);
+    return make_none();
+}
+static SxlValue bi_tui_fill(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    if (n < 7) { set_error(g_err.loc, "tui.fill expects (x, y, w, h, ch, fg, bg)"); *ok = false; return make_none(); }
+    sxl_tui_fill((int)args[0].u.i, (int)args[1].u.i, (int)args[2].u.i, (int)args[3].u.i,
+                 tui_arg_cp(args[4]), (int)args[5].u.i, (int)args[6].u.i, 0);
+    return make_none();
+}
+static SxlValue bi_tui_box(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    if (n < 9) { set_error(g_err.loc, "tui.box expects (x, y, w, h, style, title, fg, bg, attr)"); *ok = false; return make_none(); }
+    const char *title = args[5].kind == VAL_STRING ? args[5].u.obj->str : NULL;
+    sxl_tui_box((int)args[0].u.i, (int)args[1].u.i, (int)args[2].u.i, (int)args[3].u.i,
+                (int)args[4].u.i, title, (int)args[6].u.i, (int)args[7].u.i, (int)args[8].u.i);
+    return make_none();
+}
+static SxlValue bi_tui_render(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)args; (void)n; (void)kw; (void)nkw;
+    sxl_tui_render();
+    return make_none();
+}
+static SxlValue bi_tui_poll_key(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    int ms = n >= 1 && args[0].kind == VAL_INT ? (int)args[0].u.i : 100;
+    int code = sxl_tui_poll_key(ms);
+    if (code <= 0) return make_none();
+    SxlValue d = make_dict();
+    SxlValue k1 = make_string_c("type"), v1 = make_string_c("key");
+    SxlValue k2 = make_string_c("key"), v2 = make_string_c(sxl_tui_key_name(code));
+    char chbuf[8];
+    uint32_t cp = sxl_tui_key_cp(code);
+    size_t cl = cp ? 0 : 0;
+    (void)cl;
+    chbuf[0] = 0;
+    if (cp && cp < 0x80 && cp >= 32) { chbuf[0] = (char)cp; chbuf[1] = 0; }
+    SxlValue k3 = make_string_c("char"), v3 = make_string_c(chbuf);
+    SxlValue k4 = make_string_c("ctrl"), v4 = make_bool((sxl_tui_key_mods(code) & SXLK_MOD_CTRL) != 0);
+    SxlValue k5 = make_string_c("alt");
+    SxlValue v5 = make_bool((code >> 21) & SXLK_MOD_ALT ? true : false);
+    SxlValue k6 = make_string_c("shift"), v6 = make_bool(false);
+    dict_set(d, k1, v1); dict_set(d, k2, v2); dict_set(d, k3, v3);
+    dict_set(d, k4, v4); dict_set(d, k5, v5); dict_set(d, k6, v6);
+    value_release(k1); value_release(v1); value_release(k2); value_release(v2);
+    value_release(k3); value_release(v3); value_release(k4); value_release(v4);
+    value_release(k5); value_release(v5); value_release(k6); value_release(v6);
+    return d;
+}
+static SxlValue bi_tui_inject(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    if (n < 1 || args[0].kind != VAL_STRING) {
+        set_error(g_err.loc, "tui.inject expects a key name like \"a\"/\"Enter\"/\"ctrl+c\"");
+        *ok = false; return make_none();
+    }
+    sxl_tui_inject(args[0].u.obj->str);
+    return make_none();
+}
+static SxlValue bi_tui_screen_text(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)args; (void)n; (void)kw; (void)nkw;
+    return make_string_c(sxl_tui_screen_text());
+}
+static SxlValue bi_tui_sleep_ms(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    sxl_tui_sleep_ms(n >= 1 && args[0].kind == VAL_INT ? (int)args[0].u.i : 0);
+    return make_none();
+}
+static SxlValue bi_tui_title(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    if (n >= 1 && args[0].kind == VAL_STRING) sxl_tui_set_title(args[0].u.obj->str);
+    return make_none();
+}
+
+static SxlScope *make_tui_module(void) {
+    SxlScope *m = scope_new(NULL);
+    reg_builtin(m, "init", bi_tui_init);
+    reg_builtin(m, "end", bi_tui_end);
+    reg_builtin(m, "headless", bi_tui_headless);
+    reg_builtin(m, "width", bi_tui_width);
+    reg_builtin(m, "height", bi_tui_height);
+    reg_builtin(m, "size", bi_tui_size);
+    reg_builtin(m, "clear", bi_tui_clear);
+    reg_builtin(m, "put", bi_tui_put);
+    reg_builtin(m, "text", bi_tui_text);
+    reg_builtin(m, "fill", bi_tui_fill);
+    reg_builtin(m, "box", bi_tui_box);
+    reg_builtin(m, "render", bi_tui_render);
+    reg_builtin(m, "poll_key", bi_tui_poll_key);
+    reg_builtin(m, "inject", bi_tui_inject);
+    reg_builtin(m, "screen_text", bi_tui_screen_text);
+    reg_builtin(m, "sleep_ms", bi_tui_sleep_ms);
+    reg_builtin(m, "title", bi_tui_title);
+    /* palette: -1 default, 0-15 standard/bright, 16-255 xterm */
+    scope_set(m, "DEFAULT", make_int(-1));
+    scope_set(m, "BLACK", make_int(0));
+    scope_set(m, "RED", make_int(1));
+    scope_set(m, "GREEN", make_int(2));
+    scope_set(m, "YELLOW", make_int(3));
+    scope_set(m, "BLUE", make_int(4));
+    scope_set(m, "MAGENTA", make_int(5));
+    scope_set(m, "CYAN", make_int(6));
+    scope_set(m, "WHITE", make_int(7));
+    scope_set(m, "BRIGHT_BLACK", make_int(8));
+    scope_set(m, "BRIGHT_RED", make_int(9));
+    scope_set(m, "BRIGHT_GREEN", make_int(10));
+    scope_set(m, "BRIGHT_YELLOW", make_int(11));
+    scope_set(m, "BRIGHT_BLUE", make_int(12));
+    scope_set(m, "BRIGHT_MAGENTA", make_int(13));
+    scope_set(m, "BRIGHT_CYAN", make_int(14));
+    scope_set(m, "BRIGHT_WHITE", make_int(15));
+    /* text attributes */
+    scope_set(m, "BOLD", make_int(1));
+    scope_set(m, "DIM", make_int(2));
+    scope_set(m, "UNDERLINE", make_int(4));
+    scope_set(m, "REVERSE", make_int(8));
+    /* border styles */
+    scope_set(m, "BOX_LIGHT", make_int(0));
+    scope_set(m, "BOX_HEAVY", make_int(1));
+    scope_set(m, "BOX_ROUNDED", make_int(2));
+    scope_set(m, "BOX_ASCII", make_int(3));
+    return m;
+}
+
 static SxlValue fs_import_module(const char *name, SxlEnv *env, bool *ok);
 
 static SxlValue import_module(const char *name, SxlEnv *env, bool *ok) {
@@ -3567,6 +3824,7 @@ static SxlValue import_module(const char *name, SxlEnv *env, bool *ok) {
     SxlScope *m = NULL;
     if (strcmp(name, "math") == 0)        m = make_math_module();
     else if (strcmp(name, "fs") == 0)     m = make_fs_module();
+    else if (strcmp(name, "tui") == 0)   m = make_tui_module();
     else if (strcmp(name, "filesystem") == 0) m = make_fs_module();
     else if (strcmp(name, "string") == 0) m = make_string_module();
     else if (strcmp(name, "json") == 0)   m = make_json_module();

@@ -1,0 +1,6 @@
+class P:
+    def draw(self):
+        if not self.vis:
+            return None
+        attr = 1 if self.focused else 0
+        return attr

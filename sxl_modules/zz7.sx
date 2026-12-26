@@ -1,0 +1,193 @@
+# ui_kit.sx - SXL widget framework on top of the `tui` module.  v1.41.0
+#
+# Pure-SX layer built with classes, inheritance, super() and polymorphic
+# dispatch - doubles as the OOP showcase for v1.41.0. The `tui` module
+# renders a diff-based double buffer (only changed cells hit the
+# terminal), so full redraws per frame stay cheap.
+#
+# Headless note: with SXL_TUI_HEADLESS=1 (or no tty) everything runs
+# against a deterministic 80x24 grid with an injectable key queue, so
+# apps and tests are reproducible without a terminal.
+import tui
+
+# ---------------------------------------------------------------- Widget
+class Widget:
+    can_focus = False
+
+    def __init__(self, x, y, w, h):
+        self.x = x
+        self.y = y
+        self.w = w
+        self.h = h
+        self.focused = False
+        self.visible = True
+        self.fg = tui.WHITE
+        self.bg = tui.DEFAULT
+
+    def contains(self, px, py):
+        return px >= self.x and px < self.x + self.w and py >= self.y and py < self.y + self.h
+
+    def draw(self):
+        return None
+
+    def handle(self, ev):
+        return False   # True = the event was consumed
+
+    def set_color(self, fg):
+        self.fg = fg
+        return self
+
+# ----------------------------------------------------------------- Label
+class Label(Widget):
+    def __init__(self, x, y, text):
+        super().__init__(x, y, len(text), 1)
+        self.text = text
+
+    def set_text(self, text):
+        self.text = text
+        return self
+
+    def draw(self):
+        if self.visible:
+            tui.text(self.x, self.y, self.text, self.fg, self.bg, 0)
+
+# ----------------------------------------------------------------- Panel
+# A bordered container; children draw inside it after the border.
+class Panel(Widget):
+    def __init__(self, x, y, w, h, title):
+        super().__init__(x, y, w, h)
+        self.title = title
+        self.style = tui.BOX_ROUNDED
+        self.children = []
+
+    def add(self, child):
+        self.children.append(child)
+        return child
+
+    def draw(self):
+        if not self.visible:
+            return None
+        tui.box(self.x, self.y, self.w, self.h, self.style,
+                self.title if self.title else None, self.fg, self.bg, 0)
+        i = 0
+        while i < len(self.children):
+            self.children[i].draw()
+            i = i + 1
+        return None
+
+    def handle(self, ev):
+        i = 0
+        while i < len(self.children):
+            if self.children[i].handle(ev):
+                return True
+            i = i + 1
+        return False
+
+    # every child is traversed polymorphically: draw/handle resolve to the
+    # subclass override at call time
+    def widgets(self):
+        out = []
+        i = 0
+        while i < len(self.children):
+            out.append(self.children[i])
+            i = i + 1
+        return out
+
+# ---------------------------------------------------------------- Button
+class Button(Widget):
+    can_focus = True
+
+    def __init__(self, x, y, w, label, on_click):
+        super().__init__(x, y, w, 1)
+        self.label = label
+        self.on_click = on_click
+        self.clicks = 0
+
+    def draw(self):
+        if not self.visible:
+            return None
+        attr = tui.BOLD if self.focused else 0
+        tui.text(self.x, self.y, "[" + self.label + "]", self.fg, self.bg, attr)
+        return None
+
+    def handle(self, ev):
+        if not self.visible:
+            return False
+        if self.focused and (ev.key == "Enter" or ev.key == " "):
+            self.clicks = self.clicks + 1
+            self.on_click(self)
+            return True
+        return False
+
+# ----------------------------------------------------------------- Input
+class Input(Widget):
+    can_focus = True
+
+    def __init__(self, x, y, w, value):
+        super().__init__(x, y, w, 1)
+        self.value = value
+        self.cursor = len(value)
+        self.on_change = None
+
+    def draw(self):
+        if not self.visible:
+            return None
+        shown = self.value
+        i = 0
+        vis = ""
+        while i < len(shown):
+            if i < self.w:
+                vis = vis + shown[i]
+            i = i + 1
+        attr = tui.REVERSE if self.focused else 0
+        tui.text(self.x, self.y, vis, self.fg, self.bg, attr)
+        return None
+
+    def handle(self, ev):
+        if not self.visible or not self.focused:
+            return False
+        k = ev.key
+        if k == "Backspace":
+            if self.cursor > 0:
+                new = ""
+                i = 0
+                while i < len(self.value):
+                    if i != self.cursor - 1:
+                        new = new + self.value[i]
+                    i = i + 1
+                self.value = new
+                self.cursor = self.cursor - 1
+        elif k == "Left":
+            if self.cursor > 0:
+                self.cursor = self.cursor - 1
+        elif k == "Right":
+            if self.cursor < len(self.value):
+                self.cursor = self.cursor + 1
+        elif k == "Home":
+            self.cursor = 0
+        elif k == "End":
+            self.cursor = len(self.value)
+        elif len(k) == 1 and ev.ctrl == False:
+            new = ""
+            i = 0
+            while i < len(self.value):
+                if i == self.cursor:
+                    new = new + k
+                new = new + self.value[i]
+                i = i + 1
+            if self.cursor >= len(self.value):
+                new = new + k
+            self.value = new
+            self.cursor = self.cursor + 1
+        else:
+            return False
+        if self.on_change:
+            self.on_change(self)
+        return True
+
+# ------------------------------------------------------------------ List
+class List(Widget):
+    can_focus = True
+
+    def __init__(self, x, y, w, h, items):
+        super().__init__(x, y, w, h)

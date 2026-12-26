@@ -1,0 +1,133 @@
+# v1.41.0 test suite: the OOP completion.
+#
+# - class data attributes readable via instances (no bogus method binding)
+# - __str__ renders via print/str/concat (repr keeps the structural form)
+# - __eq__ overrides identity comparison (==, !=, in)
+# - hasattr / getattr duck typing, isinstance, type() = the real class name
+results = [0, 0]
+
+def expect(name, actual, expected):
+    if actual == expected:
+        results[0] = results[0] + 1
+    else:
+        print("FAIL:", name, "expected", expected, "got", actual)
+        results[1] = results[1] + 1
+
+def expect_true(name, cond):
+    if cond:
+        results[0] = results[0] + 1
+    else:
+        print("FAIL:", name, "expected truthy")
+        results[1] = results[1] + 1
+
+# ---- class data attributes ---------------------------------------------
+class Config:
+    version = 41
+    name = "sxl"
+
+    def __init__(self, tag):
+        self.tag = tag
+
+c = Config("a")
+expect("class attr via class", Config.version, 41)
+expect("class attr via instance", c.version, 41)
+expect("string class attr", c.name, "sxl")
+c.version = 99
+expect("instance shadow", c.version, 99)
+expect("class value intact", Config.version, 41)
+d = Config("b")
+expect("second instance sees class", d.version, 41)
+
+# methods still bind
+expect_true("method binds", hasattr(c, "tag") == True)
+
+# ---- __str__ -------------------------------------------------------------
+class Point:
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+    def __str__(self):
+        return "(" + str(self.x) + ", " + str(self.y) + ")"
+
+p = Point(3, 4)
+expect("__str__ via print", str(p), "(3, 4)")
+expect("__str__ chain", str(p) + "!", "(3, 4)!")
+
+class Weird:
+    def __str__(self):
+        return 42
+
+w = Weird()
+expect("non-string __str__ falls back", str(w), "<Weird instance>")
+
+# ---- __eq__ --------------------------------------------------------------
+class Money:
+    def __init__(self, cents):
+        self.cents = cents
+    def __eq__(self, other):
+        return self.cents == other.cents
+
+m1 = Money(100)
+m2 = Money(100)
+m3 = Money(200)
+expect("__eq__ equal", m1 == m2, True)
+expect("__eq__ not equal", m1 == m3, False)
+expect("__eq__ identity", m1 == m1, True)
+expect("__ne__", m1 != m3, True)
+expect("eq in list", m2 in [m1, m3], True)
+
+# plain instances stay identity-compared
+class Plain:
+    pass
+pa = Plain()
+pb = Plain()
+expect("plain identity", pa == pb, False)
+expect("plain self", pa == pa, True)
+
+# ---- hasattr / getattr ---------------------------------------------------
+expect("hasattr field", hasattr(p, "x"), True)
+expect("hasattr missing", hasattr(p, "zzz"), False)
+expect("hasattr method", hasattr(p, "__str__"), True)
+expect("hasattr class attr", hasattr(c, "name"), True)
+expect("getattr value", getattr(p, "x"), 3)
+expect("getattr default hit", getattr(p, "zzz", "dflt"), "dflt")
+expect("getattr method", hasattr(c, "tag"), True)
+
+d2 = {"k": 5}
+expect("hasattr dict key", hasattr(d2, "k"), True)
+expect("getattr dict", getattr(d2, "k"), 5)
+expect("hasattr module-ish fails safe", hasattr(5, "bit_length"), False)
+
+# ---- isinstance / type ---------------------------------------------------
+expect("isinstance yes", isinstance(p, Point), True)
+expect("isinstance no", isinstance(1, Point), False)
+expect("type name", type(p), "Point")
+expect("type enum-style", type(Config("x")), "Config")
+
+# ---- inheritance + super still green -------------------------------------
+class Animal:
+    legs = 4
+    def __init__(self, name):
+        self.name = name
+    def speak(self):
+        return "..."
+
+class Dog(Animal):
+    def __init__(self, name):
+        super().__init__(name)
+        self.kind = "dog"
+    def speak(self):
+        return "Woof"
+
+dx = Dog("rex")
+expect("super init", dx.name, "rex")
+expect("override", dx.speak(), "Woof")
+expect("inherited class attr", dx.legs, 4)
+expect("isinstance base", isinstance(dx, Animal), True)
+
+print("=========================================")
+print("Passed:", results[0], "Failed:", results[1])
+if results[1] > 0:
+    print("TEST SUITE FAILED")
+else:
+    print("ALL TESTS PASSED")

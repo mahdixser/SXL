@@ -1,0 +1,74 @@
+import tui
+# ---------------------------------------------------------------- Widget
+class Widget:
+    can_focus = False
+
+    def __init__(self, x, y, w, h):
+        self.x = x
+        self.y = y
+        self.w = w
+        self.h = h
+        self.focused = False
+        self.visible = True
+        self.fg = tui.WHITE
+        self.bg = tui.DEFAULT
+
+    def contains(self, px, py):
+        return px >= self.x and px < self.x + self.w and py >= self.y and py < self.y + self.h
+
+    def draw(self):
+        return None
+
+    def handle(self, ev):
+        return False   # True = the event was consumed
+
+    def set_color(self, fg):
+        self.fg = fg
+        return self
+
+# ---------------------------------------------------------------- Button
+class Button(Widget):
+    can_focus = True
+
+    def __init__(self, x, y, w, label, on_click):
+        super().__init__(x, y, w, 1)
+        self.label = label
+        self.on_click = on_click
+        self.clicks = 0
+
+    def draw(self):
+        if not self.visible:
+            return None
+        attr = tui.BOLD if self.focused else 0
+        tui.text(self.x, self.y, "[" + self.label + "]", self.fg, self.bg, attr)
+        return None
+
+    def handle(self, ev):
+        if not self.visible:
+            return False
+        if self.focused and (ev.key == "Enter" or ev.key == " "):
+            self.clicks = self.clicks + 1
+            self.on_click(self)
+            return True
+        return False
+
+class App:
+    def __init__(self, title):
+        self.title = title
+        self.widgets = []
+        self.focus_i = -1
+        self.quitting = False
+        self.frames = 0
+
+    def add(self, widget):
+        self.widgets.append(widget)
+        return widget
+
+    def draw(self):
+        tui.clear(tui.DEFAULT, tui.DEFAULT)
+        i = 0
+        while i < len(self.widgets):
+            self.widgets[i].draw()
+            i = i + 1
+        tui.render()
+

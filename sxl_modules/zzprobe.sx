@@ -1,0 +1,5 @@
+class C:
+    def __init__(self, f):
+        self.f = f
+    def go(self):
+        self.f(self)

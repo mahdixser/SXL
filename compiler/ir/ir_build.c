@@ -3102,7 +3102,8 @@ static NameSet g_gate_globals; /* names declared `global` in the fn */
  * deopt replay (1.39 lowered string/math calls inside AOT functions;
  * tests/test_v118_defs.sx use_all test). */
 static bool gate_module_pure(const char *nm) {
-    return nm && strcmp(nm, "fs") != 0;
+    /* fs and tui observe the world (files, the terminal) */
+    return nm && strcmp(nm, "fs") != 0 && strcmp(nm, "tui") != 0;
 }
 
 /* is obj.attr(...) observable across a deopt replay? */

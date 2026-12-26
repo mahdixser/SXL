@@ -1,0 +1,5 @@
+import tui
+class C:
+    def d(self):
+        tui.text(0, 0, "x", tui.WHITE, tui.DEFAULT, 0)
+        return 1

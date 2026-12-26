@@ -1,0 +1,20 @@
+import tui
+class W:
+    def __init__(self):
+        self.widgets = []
+    def draw(self):
+        return None
+class A2:
+    def __init__(self):
+        self.widgets = []
+    def add(self, w):
+        self.widgets.append(w)
+        return w
+    def draw(self):
+        tui.clear(tui.DEFAULT, tui.DEFAULT)
+        i = 0
+        while i < len(self.widgets):
+            self.widgets[i].draw()
+            i = i + 1
+        tui.render()
+        return None
