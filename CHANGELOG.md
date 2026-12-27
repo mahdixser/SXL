@@ -2727,3 +2727,23 @@ core use cases.
 - tests/test_v148.sx (38 checks): mouse handling for Button/List/
   Checkbox/RadioGroup, App dispatch through nested panels, draw forms.
   Full make test green (92 PASS suites).
+
+## v1.43.0 — Table/Modal/MenuBar widgets + render row-skip (2026-12-27)
+
+### Terminal UI
+- render: a whole unchanged row now costs one vector-friendly memcmp
+  instead of a per-cell scan; output verified byte-identical on a live
+  pty run (first end-to-end live-path verification, 80x24)
+- Table widget: even column split, bold header over a box separator,
+  keyboard scrolling (Up/Down/PageUp/PageDown/Home/End) + row click,
+  on_select via Enter/click, current_row()
+- Modal: centered overlay Panel with show/hide/center
+- MenuBar: REVERSE bar, dropdown per title, keyboard + mouse handling,
+  on_select exposing .cur/.item
+- App: overlay draw pass — is_overlay widgets (MenuBar, Modal) paint
+  after everything else so dropdowns and dialogs sit on top
+
+### Tests
+- tests/test_v149.sx (46 checks): the new widgets' draw forms, scroll
+  clamping, clip truncation, modal centering/overlay order, the menu
+  open/select/close flows via keys and mouse. make test green (93 PASS).

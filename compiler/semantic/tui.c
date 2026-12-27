@@ -336,10 +336,16 @@ void sxl_tui_render(void) {
         int cx = -1, cy = -1;
         int fg = -3, bg = -3;
         uint8_t attr = 0;
+        /* v1.43.0: a whole unchanged row costs one memcmp instead of a
+         * per-cell scan; static UIs skip nearly every row every frame */
+        size_t rowb = (size_t)g_w * sizeof(Cell);
         for (int y = 0; y < g_h; y++) {
+            Cell *rb = &g_back[(size_t)y * g_w];
+            Cell *rf = &g_front[(size_t)y * g_w];
+            if (!memcmp(rb, rf, rowb)) continue;
             for (int x = 0; x < g_w; x++) {
-                Cell *c = &g_back[(size_t)y * g_w + x];
-                Cell *f = &g_front[(size_t)y * g_w + x];
+                Cell *c = rb + x;
+                Cell *f = rf + x;
                 if (c->cp == f->cp && c->fg == f->fg &&
                     c->bg == f->bg && c->attr == f->attr) continue;
                 if (x != cx + 1 || y != cy) {

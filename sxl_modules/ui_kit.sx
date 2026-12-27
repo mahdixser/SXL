@@ -13,6 +13,7 @@ import tui
 # ---------------------------------------------------------------- Widget
 class Widget:
     can_focus = False
+    is_overlay = False
 
     def __init__(self, x, y, w, h):
         self.x = x
@@ -371,6 +372,263 @@ class RadioGroup(Widget):
             return False
         return True
 
+# ------------------------------------------------------------------ Table
+# columns split evenly across w; rows 2..h-1 show the scrolled slice.
+class Table(Widget):
+    can_focus = True
+
+    def __init__(self, x, y, w, h, headers, rows):
+        super().__init__(x, y, w, h)
+        self.headers = headers
+        self.rows = rows
+        self.selected = 0
+        self.top = 0
+        self.on_select = None
+        self.ncols = len(headers)
+        if self.ncols < 1:
+            self.ncols = 1
+
+    def colw(self):
+        c = self.w // self.ncols
+        if c < 4:
+            c = 4
+        return c
+
+    def _clip(self, text, n):
+        if len(text) > n:
+            return text[:n]
+        return text
+
+    def current_row(self):
+        if len(self.rows) == 0:
+            return None
+        if self.selected >= len(self.rows):
+            return None
+        return self.rows[self.selected]
+
+    def draw(self):
+        if not self.visible:
+            return None
+        cw = self.colw()
+        c = 0
+        while c < self.ncols and c < len(self.headers):
+            seg = self._clip(self.headers[c], cw - 1)
+            if c == 0:
+                seg = " " + seg[:cw - 2]
+            tui.text(self.x + c * cw, self.y, seg, self.fg, self.bg, tui.BOLD)
+            c = c + 1
+        sep = ""
+        k = 0
+        while k < self.w - 1:
+            sep = sep + "─"
+            k = k + 1
+        tui.text(self.x, self.y + 1, sep, self.fg, self.bg, 0)
+        vh = self.h - 2
+        r = 0
+        while r < vh and self.top + r < len(self.rows):
+            row = self.rows[self.top + r]
+            bold = 0
+            if self.top + r == self.selected and self.focused:
+                bold = tui.BOLD
+            c = 0
+            while c < self.ncols and c < len(row):
+                seg = self._clip(row[c], cw - 1)
+                if c == 0:
+                    seg = " " + seg[:cw - 2]
+                tui.text(self.x + c * cw, self.y + 2 + r, seg, self.fg, self.bg, bold)
+                c = c + 1
+            r = r + 1
+        return None
+
+    def handle(self, ev):
+        if not self.visible or not self.focused:
+            return False
+        vh = self.h - 2
+        if vh < 1:
+            vh = 1
+        n = len(self.rows)
+        if getattr(ev, "type", "") == "mouse":
+            if ev.action != "click" or not self.contains(ev.x, ev.y):
+                return False
+            row = ev.y - self.y - 2
+            if row >= 0 and row < n - self.top:
+                self.selected = self.top + row
+                if self.on_select:
+                    self.on_select(self)
+                return True
+            return False
+        if n == 0:
+            return False
+        if ev.key == "Up" and self.selected > 0:
+            self.selected = self.selected - 1
+        elif ev.key == "Down" and self.selected < n - 1:
+            self.selected = self.selected + 1
+        elif ev.key == "PageUp":
+            self.selected = self.selected - vh
+        elif ev.key == "PageDown":
+            self.selected = self.selected + vh
+        elif ev.key == "Home":
+            self.selected = 0
+        elif ev.key == "End":
+            self.selected = n - 1
+        elif ev.key == "Enter" and self.on_select:
+            self.on_select(self)
+            return True
+        else:
+            return False
+        if self.selected < 0:
+            self.selected = 0
+        if self.selected > n - 1:
+            self.selected = n - 1
+        if self.selected < self.top:
+            self.top = self.selected
+        if self.selected >= self.top + vh:
+            self.top = self.selected - vh + 1
+        return True
+
+# ------------------------------------------------------------------ Modal
+# a centered overlay Panel: show()/hide()/center(); add() content like
+# any Panel. Add to the App AFTER the normal widgets so it paints last.
+class Modal(Panel):
+    is_overlay = True
+
+    def __init__(self, w, h, title):
+        super().__init__(2, 2, w, h, title)
+        self.center()
+
+    def center(self):
+        self.x = (tui.width() - self.w) // 2
+        if self.x < 0:
+            self.x = 0
+        self.y = (tui.height() - self.h) // 2
+        if self.y < 0:
+            self.y = 0
+        return None
+
+    def show(self):
+        self.visible = True
+        self.center()
+        return None
+
+    def hide(self):
+        self.visible = False
+        return None
+
+# ---------------------------------------------------------------- MenuBar
+# a REVERSE bar of titles; Enter/Down or a title click opens a plain
+# dropdown listing items[open]; Enter or an item click fires on_select.
+# After selection read .cur (menu) and .item (entry).
+class MenuBar(Widget):
+    is_overlay = True
+    can_focus = True
+
+    def __init__(self, x, y, titles, items):
+        super().__init__(x, y, 2, 1)
+        self.titles = titles
+        self.items = items
+        self.open = -1
+        self.item = 0
+        self.cur = 0
+        self.on_select = None
+        w = 2
+        i = 0
+        while i < len(titles):
+            w = w + len(titles[i]) + 2
+            i = i + 1
+        self.w = w
+
+    def draw(self):
+        if not self.visible:
+            return None
+        px = self.x
+        i = 0
+        while i < len(self.titles):
+            lbl = " " + self.titles[i] + " "
+            attr = tui.REVERSE
+            if i == self.cur:
+                attr = tui.REVERSE + tui.BOLD
+            tui.text(px, self.y, lbl, self.fg, self.bg, attr)
+            px = px + len(lbl)
+            i = i + 1
+        pad = self.w - (px - self.x)
+        if pad > 0:
+            bar = ""
+            k = 0
+            while k < pad:
+                bar = bar + " "
+                k = k + 1
+            tui.text(px, self.y, bar, self.fg, self.bg, tui.REVERSE)
+        if self.open >= 0 and self.open < len(self.items):
+            opts = self.items[self.open]
+            j = 0
+            while j < len(opts):
+                mark = "  "
+                if j == self.item:
+                    mark = "> "
+                attr = 0
+                if j == self.item:
+                    attr = tui.BOLD
+                tui.text(self.x, self.y + 1 + j, mark + opts[j], self.fg, self.bg, attr)
+                j = j + 1
+        return None
+
+    def handle(self, ev):
+        if not self.visible or not self.focused:
+            return False
+        if getattr(ev, "type", "") == "mouse":
+            if ev.action != "click":
+                return False
+            if self.contains(ev.x, ev.y):
+                px = self.x
+                i = 0
+                while i < len(self.titles):
+                    lbl = len(self.titles[i]) + 2
+                    if ev.x >= px and ev.x < px + lbl:
+                        if self.open == i:
+                            self.open = -1
+                        else:
+                            self.open = i
+                            self.item = 0
+                        self.cur = i
+                        return True
+                    px = px + lbl
+                    i = i + 1
+                return True
+            if self.open >= 0 and ev.y > self.y:
+                idx = ev.y - self.y - 1
+                opts = self.items[self.open]
+                if idx >= 0 and idx < len(opts):
+                    self.item = idx
+                    if self.on_select:
+                        self.on_select(self)
+                    self.open = -1
+                    return True
+            return False
+        if ev.key == "Left" and self.cur > 0:
+            self.cur = self.cur - 1
+            self.open = -1
+        elif ev.key == "Right" and self.cur < len(self.titles) - 1:
+            self.cur = self.cur + 1
+            self.open = -1
+        elif ev.key == "Escape":
+            self.open = -1
+        elif ev.key == "Up" and self.open == self.cur and self.item > 0:
+            self.item = self.item - 1
+        elif ev.key == "Down" and self.open == self.cur:
+            if self.item < len(self.items[self.cur]) - 1:
+                self.item = self.item + 1
+        elif ev.key == "Enter" or ev.key == "Down":
+            if self.open == self.cur:
+                if self.on_select and len(self.items[self.cur]) > 0:
+                    self.on_select(self)
+                self.open = -1
+            else:
+                self.open = self.cur
+                self.item = 0
+        else:
+            return False
+        return True
+
 # ------------------------------------------------------------------- App
 # Root container + focus ring + the main loop.
 class App:
@@ -471,11 +729,19 @@ class App:
         hit.handle(ev)
         return None
 
+    # v1.43.0: the overlays (MenuBar dropdowns, Modal) paint after all
+    # the normal widgets so they sit on top of everything
     def draw(self):
         tui.clear(tui.DEFAULT, tui.DEFAULT)
         i = 0
         while i < len(self.widgets):
-            self.widgets[i].draw()
+            if not self.widgets[i].is_overlay:
+                self.widgets[i].draw()
+            i = i + 1
+        i = 0
+        while i < len(self.widgets):
+            if self.widgets[i].is_overlay:
+                self.widgets[i].draw()
             i = i + 1
         tui.render()
 

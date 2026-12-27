@@ -4,6 +4,25 @@ The `tui` builtin module plus the `ui_kit` widget library give SXL a
 complete, fast terminal-UI layer — the same program runs live in a
 terminal (Windows 10+ included) or fully headless for tests and CI.
 
+## v1.43.0 additions
+
+- **Render**: unchanged rows are skipped with one memcmp per row
+  instead of a per-cell scan (byte-identical output verified on a live
+  pty; static UIs skip nearly every row each frame).
+- **Table(x, y, w, h, headers, rows)**: columns split evenly across
+  `w`; header in bold over a `─` separator; Up/Down/PageUp/PageDown/
+  Home/End scroll with `top`, Enter and row-clicks fire `on_select`
+  (`current_row()` reads the selection).
+- **Modal(w, h, title)**: a centered overlay `Panel` — `show()`/
+  `hide()`/`center()`; add content like any Panel; paint last.
+- **MenuBar(x, y, titles, items)**: a REVERSE bar; Left/Right switch,
+  Enter/Down or a title click opens the plain dropdown, Up/Down move,
+  Enter or an item click fires `on_select` (then read `.cur`/`.item`),
+  Escape closes.
+- **App overlay pass**: widgets with `is_overlay = True` (MenuBar,
+  Modal) draw after all normal widgets so their dropdowns/dialogs sit
+  on top.
+
 ## v1.42.0 additions
 
 - **Mouse support (POSIX terminals)**: `tui.mouse(True)` enables SGR

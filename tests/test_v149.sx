@@ -1,0 +1,160 @@
+# v1.43.0 test suite: Table, Modal, MenuBar + the overlay draw pass.
+import tui
+
+results = [0, 0]
+
+def expect(name, actual, expected):
+    if actual == expected:
+        results[0] = results[0] + 1
+    else:
+        print("FAIL:", name, "expected", expected, "got", actual)
+        results[1] = results[1] + 1
+
+def expect_true(name, cond):
+    if cond:
+        results[0] = results[0] + 1
+    else:
+        print("FAIL:", name, "expected truthy")
+        results[1] = results[1] + 1
+
+def mouse(action, x, y, button):
+    return {"type": "mouse", "action": action, "button": button, "x": x, "y": y}
+
+tui.init()
+
+import ui_kit as ui
+
+# ---- Table ---------------------------------------------------------------
+rows = [
+    ["ada", "1815", "analytical"],
+    ["turing", "1912", "machines"],
+    ["hopper", "1906", "compilers"],
+    ["knuth", "1938", "art"],
+    ["dijkstra", "1930", "paths"],
+    ["hamming", "1915", "codes"],
+    ["shannon", "1916", "info"],
+    ["lovelace2", "2000", "future"],
+]
+tb = ui.Table(2, 3, 30, 8, ["name", "born", "field"], rows)
+expect("table ncols", tb.ncols, 3)
+expect("table colw", tb.colw(), 10)
+tb.focused = True
+tb.draw()
+lines = tui.screen_text().split("\n")
+expect("table header", lines[3][3:7], "name")
+expect("table row0", lines[5][3:6], "ada")
+expect("table sep char", lines[4][2], "\u2500")
+
+picked = [None]
+def on_pick(t):
+    picked[0] = t.current_row()
+tb.on_select = on_pick
+
+tb.handle({"key": "Down", "ctrl": False})
+tb.handle({"key": "Down", "ctrl": False})
+expect("table down x2", tb.selected, 2)
+tb.handle({"key": "End", "ctrl": False})
+expect("table end", tb.selected, 7)
+expect("table scrolled", tb.top, 2)
+tb.handle({"key": "Home", "ctrl": False})
+expect("table home", tb.selected, 0)
+expect("table top reset", tb.top, 0)
+tb.handle({"key": "PageDown", "ctrl": False})
+expect("table pagedown", tb.selected, 6)
+expect("table page scroll", tb.top, 1)
+tb.handle({"key": "Enter", "ctrl": False})
+expect("table enter picked", picked[0][0], "shannon")
+tb.handle({"key": "PageUp", "ctrl": False})
+expect("table pageup clamps", tb.selected, 0)
+
+# the mouse: the click on the visible row 1 = the rows[top+1]
+tb.handle({"key": "Home", "ctrl": False})
+expect_true("table mouse row", tb.handle(mouse("click", 5, 6, 0)))
+expect("table mouse selected", tb.selected, 1)
+expect("table mouse fired", picked[0][0], "turing")
+expect_true("table mouse outside ignored",
+            tb.handle(mouse("click", 70, 20, 0)) == False)
+
+# the clip: the long text truncates
+tb2 = ui.Table(0, 0, 12, 4, ["h"], [["abcdefghijklmnop"]])
+tb2.draw()
+lines = tui.screen_text().split("\n")
+expect("table clipped", lines[2][0:11], " abcdefghij")
+
+# ---- Modal ---------------------------------------------------------------
+app = ui.App("modal")
+panel = app.add(ui.Panel(0, 0, 40, 20, "main"))
+panel.add(ui.Button(3, 5, 8, "ok", None))
+dlg = app.add(ui.Modal(20, 6, "confirm"))
+dlg.add(ui.Button(2, 3, 6, "yes", None))
+expect("modal centered x", dlg.x, 30)
+expect("modal centered y", dlg.y, 9)
+expect_true("modal overlay flag", dlg.is_overlay)
+dlg.hide()
+expect("modal hidden", dlg.visible, False)
+dlg.show()
+expect("modal shown", dlg.visible, True)
+app._rebuild()
+app.draw()
+lines = tui.screen_text().split("\n")
+expect("modal title drawn", lines[9][33:40], "confirm")
+expect_true("modal over panel border", lines[11][30] == "\u2502")
+# the modal's child = in the focus ring + the flattened tree
+expect_true("modal child collected", len(app.all) >= 4)
+
+# ---- MenuBar -------------------------------------------------------------
+mb = ui.MenuBar(0, 0, ["File", "Edit"], [["New", "Open", "Quit"], ["Cut", "Copy"]])
+expect("menu width", mb.w, 14)
+expect_true("menu overlay flag", mb.is_overlay)
+app2 = ui.App("menu")
+app2.add(ui.Panel(0, 1, 40, 10, "body"))
+app2.add(mb)
+app2._rebuild()
+app2.draw()
+lines = tui.screen_text().split("\n")
+expect("menu bar drawn", lines[0][1:5], "File")
+sel = [None, None]
+def on_menu(m):
+    sel[0] = m.cur
+    sel[1] = m.item
+mb.on_select = on_menu
+mb.focused = True
+mb.handle({"key": "Enter", "ctrl": False})
+expect("menu opened", mb.open, 0)
+mb.draw()
+lines = tui.screen_text().split("\n")
+expect("menu item0", lines[1][0:5], "> New")
+mb.handle({"key": "Down", "ctrl": False})
+expect("menu item moved", mb.item, 1)
+mb.handle({"key": "Enter", "ctrl": False})
+expect("menu selected cur", sel[0], 0)
+expect("menu selected item", sel[1], 1)
+expect("menu closed after select", mb.open, -1)
+mb.handle({"key": "Right", "ctrl": False})
+expect("menu right", mb.cur, 1)
+mb.handle({"key": "Enter", "ctrl": False})
+expect("menu second opened", mb.open, 1)
+mb.handle({"key": "Escape", "ctrl": False})
+expect("menu escape closed", mb.open, -1)
+mb.handle({"key": "Left", "ctrl": False})
+expect("menu left", mb.cur, 0)
+
+# the menu mouse: the title click opens, the item click selects
+app2.draw()
+expect_true("menu title click", mb.handle(mouse("click", 2, 0, 0)))
+expect("menu click opened", mb.open, 0)
+expect_true("menu item click", mb.handle(mouse("click", 4, 3, 0)))
+expect("menu click selected", sel[1], 2)
+expect("menu click closed", mb.open, -1)
+
+# the overlay order: the menu = on top of the panel body
+app2.draw()
+lines = tui.screen_text().split("\n")
+expect_true("menu bar overlays panel", lines[0][7] == "E")
+
+print("=========================================")
+print("Passed:", results[0], "Failed:", results[1])
+if results[1] > 0:
+    print("TEST SUITE FAILED")
+else:
+    print("ALL TESTS PASSED")
