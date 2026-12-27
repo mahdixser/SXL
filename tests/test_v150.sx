@@ -1,0 +1,103 @@
+# v1.44.0 test suite: the ScrollBar widget (bound to a Table).
+import tui
+
+results = [0, 0]
+
+def expect(name, actual, expected):
+    if actual == expected:
+        results[0] = results[0] + 1
+    else:
+        print("FAIL:", name, "expected", expected, "got", actual)
+        results[1] = results[1] + 1
+
+def expect_true(name, cond):
+    if cond:
+        results[0] = results[0] + 1
+    else:
+        print("FAIL:", name, "expected truthy")
+        results[1] = results[1] + 1
+
+def mouse(action, x, y, button):
+    return {"type": "mouse", "action": action, "button": button, "x": x, "y": y}
+
+tui.init()
+
+import ui_kit as ui
+
+rows = [
+    ["ada", "1815"], ["turing", "1912"], ["hopper", "1906"],
+    ["knuth", "1938"], ["dijkstra", "1930"], ["hamming", "1915"],
+    ["shannon", "1916"], ["lovelace", "1816"],
+]
+tb = ui.Table(2, 3, 30, 8, ["name", "born"], rows)
+sb = ui.ScrollBar(35, 3, 8, tb)
+expect_true("sb not focusable", sb.can_focus == False)
+expect("sb size", sb.w, 1)
+
+# the top=0: the thumb = the rows 3..8 (tl = 6*8//8 = 6, tp = 0)
+tb.focused = True
+sb.draw()
+lines = tui.screen_text().split("\n")
+expect("sb thumb top", lines[3][35], "\u2588")
+expect("sb thumb bottom", lines[8][35], "\u2588")
+expect("sb trough below", lines[9][35], "\u2502")
+
+# scroll to the end: top = 2 → tp = 2*(8-6)//(8-6) = 2 → the thumb = 5..10
+tb.handle({"key": "End", "ctrl": False})
+expect("table at end", tb.top, 2)
+sb.draw()
+lines = tui.screen_text().split("\n")
+expect("sb thumb moved", lines[5][35], "\u2588")
+expect("sb trough above", lines[3][35], "\u2502")
+expect("sb thumb at end", lines[10][35], "\u2588")
+
+# the click below the thumb = page down: selected += 6 → clamps to 7
+tb.handle({"key": "Home", "ctrl": False})
+expect_true("sb click below", sb.handle(mouse("click", 35, 10, 0)))
+expect("sb pagedown selected", tb.selected, 6)
+expect("sb pagedown top", tb.top, 1)
+
+# the click above the thumb = page up: selected -= 6 → 1
+expect_true("sb click above", sb.handle(mouse("click", 35, 3, 0)))
+expect("sb pageup selected", tb.selected, 0)
+expect("sb pageup top", tb.top, 0)
+
+# the click on the thumb = keep
+tb.handle({"key": "Home", "ctrl": False})
+expect_true("sb click on thumb", sb.handle(mouse("click", 35, 5, 0)))
+expect("sb thumb keep selected", tb.selected, 0)
+
+# the non-click mouse = ignored
+expect_true("sb scroll ignored",
+            sb.handle(mouse("scroll", 35, 5, 0)) == False)
+# the click outside = ignored
+expect_true("sb outside ignored",
+            sb.handle(mouse("click", 20, 5, 0)) == False)
+
+# everything visible: the thumb spans the full bar
+tb3 = ui.Table(0, 0, 10, 5, ["a"], [["x"], ["y"], ["z"]])
+sb3 = ui.ScrollBar(11, 0, 5, tb3)
+sb3.draw()
+lines = tui.screen_text().split("\n")
+expect("sb full thumb 1", lines[0][11], "\u2588")
+expect("sb full thumb 2", lines[4][11], "\u2588")
+expect_true("sb full click noop", sb3.handle(mouse("click", 11, 2, 0)))
+expect("sb noop selected", tb3.selected, 0)
+
+# the App integration: the click scrolls the bound table
+app = ui.App("sb")
+panel = app.add(ui.Panel(0, 0, 40, 12, "data"))
+panel.add(tb)
+panel.add(sb)
+app._rebuild()
+fw = app.focused_widget()
+app._mouse(mouse("click", 35, 10, 0))
+expect("app dispatch pages down", tb.selected, 6)
+expect_true("sb does not steal focus", app.focused_widget() == fw)
+
+print("=========================================")
+print("Passed:", results[0], "Failed:", results[1])
+if results[1] > 0:
+    print("TEST SUITE FAILED")
+else:
+    print("ALL TESTS PASSED")

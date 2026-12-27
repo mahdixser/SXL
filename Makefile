@@ -153,6 +153,8 @@ test: $(BIN) $(BINRT)
 	./$(BIN) test tests/test_v148.sx
 	# v1.43.0: Table/Modal/MenuBar + the overlay draw pass
 	./$(BIN) test tests/test_v149.sx
+	# v1.44.0: the ScrollBar widget bound to a Table
+	./$(BIN) test tests/test_v150.sx
 	./$(BIN) test tests/test_v140_gen.sx
 	./$(BIN) test tests/test_v141_biglit.sx
 	./$(BIN) test tests/test_v142_next_send.sx

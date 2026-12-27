@@ -171,9 +171,14 @@ bool sxl_tui_init(void) {
             GetConsoleMode(g_hin, &g_inmode_saved)) {
             DWORD om = g_outmode_saved, im = g_inmode_saved;
             om |= ENABLE_VIRTUAL_TERMINAL_PROCESSING;
-            im |= ENABLE_VIRTUAL_TERMINAL_INPUT;
+            /* v1.44.0: raw record input - keys AND mouse come from
+             * ReadConsoleInputW, so the classic console gets mouse
+             * support too (VT input mode no longer needed) */
             im &= ~(DWORD)(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT |
                            ENABLE_PROCESSED_INPUT);
+            im |= ENABLE_EXTENDED_FLAGS | ENABLE_MOUSE_INPUT |
+                  ENABLE_WINDOW_INPUT;
+            im &= ~(DWORD)ENABLE_QUICK_EDIT_MODE;
             if (SetConsoleMode(g_hout, om) && SetConsoleMode(g_hin, im)) {
                 CONSOLE_SCREEN_BUFFER_INFO csbi;
                 if (GetConsoleScreenBufferInfo(g_hout, &csbi)) {
@@ -600,6 +605,74 @@ static int decode_key(const unsigned char *b, size_t len, size_t *consumed) {
     return (int)cp;
 }
 
+#ifdef _WIN32
+/* v1.44.0: one INPUT_RECORD -> key or mouse code (0 = ignored) */
+static int win_translate(const INPUT_RECORD *r) {
+    if (r->EventType == MOUSE_EVENT) {
+        const MOUSE_EVENT_RECORD *m = &r->Event.MouseEvent;
+        int action = 0, btn = 0;
+        DWORD st = m->dwButtonState;
+        if (m->dwEventFlags & MOUSE_WHEELED) {
+            action = 2;
+            short delta = (short)(st >> 16);
+            btn = delta > 0 ? 0 : 1;   /* up=0, down=1 like SGR 64/65 */
+        } else if (st == 0) {
+            return 0;                  /* release record: ignore */
+        } else {
+            /* press: left=0, middle=1, right=2 (SGR convention) */
+            if (st & 1) btn = 0;
+            else if (st & 4) btn = 1;
+            else if (st & 2) btn = 2;
+        }
+        int x = m->dwMousePosition.X;
+        int y = m->dwMousePosition.Y;
+        if (x > 8191) x = 8191;
+        if (y > 8191) y = 8191;
+        return (int)SXLK_MOUSE_BASE | (action << 28) | (btn << 24) |
+               (x << 13) | y;
+    }
+    if (r->EventType != KEY_EVENT) return 0;   /* resize etc: the
+                                                  render picks it up */
+    const KEY_EVENT_RECORD *k = &r->Event.KeyEvent;
+    if (!k->bKeyDown) return 0;
+    /* navigation / function keys via the virtual codes */
+    switch (k->wVirtualKeyCode) {
+    case VK_UP:     return SXLK_UP;
+    case VK_DOWN:   return SXLK_DOWN;
+    case VK_LEFT:   return SXLK_LEFT;
+    case VK_RIGHT:  return SXLK_RIGHT;
+    case VK_HOME:   return SXLK_HOME;
+    case VK_END:    return SXLK_END;
+    case VK_PRIOR:  return SXLK_PGUP;
+    case VK_NEXT:   return SXLK_PGDN;
+    case VK_INSERT: return SXLK_INS;
+    case VK_DELETE: return SXLK_DEL;
+    case VK_SHIFT: case VK_CONTROL: case VK_MENU: return 0;
+    default:
+        if (k->wVirtualKeyCode >= VK_F1 && k->wVirtualKeyCode <= VK_F12)
+            return SXLK_F1 + (k->wVirtualKeyCode - VK_F1);
+        break;
+    }
+    WCHAR ch = k->uChar.UnicodeChar;
+    if (ch) {
+        if (ch == L'\r' || ch == L'\n') return SXLK_ENTER;
+        if (ch == L'\t') return SXLK_TAB;
+        if (ch == 0x7f || ch == 0x08) return SXLK_BACKSPACE;
+        if (ch == 27) return SXLK_ESCAPE;
+        if (ch >= 1 && ch <= 26) return (int)ch;   /* ctrl+a..z */
+        if (ch < 0x80) return (int)ch;
+        return (int)ch;   /* non-ASCII unicode = the codepoint */
+    }
+    /* alt+letter arrives with a zero char: encode like the Unix path */
+    if (k->dwControlKeyState & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED)) {
+        int vk = k->wVirtualKeyCode;
+        if (vk >= 'A' && vk <= 'Z')
+            return (vk - 'A' + 'a') | (SXLK_MOD_ALT << 21);
+    }
+    return 0;
+}
+#endif
+
 int sxl_tui_poll_key(int ms) {
     if (!g_active) return -1;
     if (g_qhead) {   /* injected keys win on any backend (test driving) */
@@ -613,19 +686,19 @@ int sxl_tui_poll_key(int ms) {
     if (g_headless) { sxl_tui_sleep_ms(ms); return 0; }
 #ifdef _WIN32
     {
-        unsigned char buf[64];
         while (true) {
             DWORD wr = WaitForSingleObject(g_hin,
                                            ms < 0 ? INFINITE : (DWORD)ms);
             if (wr != WAIT_OBJECT_0) return 0;
+            INPUT_RECORD rec[16];
             DWORD rd = 0;
-            if (!ReadFile(g_hin, buf, (DWORD)sizeof(buf), &rd, NULL) || rd == 0)
+            if (!ReadConsoleInputW(g_hin, rec, 16, &rd) || rd == 0)
                 return -1;
-            size_t used = 0;
-            int code = decode_key(buf, (size_t)rd, &used);
-            if (code > 0) return code;
-            ms = 0;    /* swallowed bytes: keep draining */
-            if ((size_t)rd >= sizeof(buf)) return 0;
+            for (DWORD i = 0; i < rd; i++) {
+                int code = win_translate(&rec[i]);
+                if (code > 0) return code;
+            }
+            ms = 0;    /* records without a key: keep polling */
         }
     }
 #endif

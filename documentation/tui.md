@@ -4,6 +4,20 @@ The `tui` builtin module plus the `ui_kit` widget library give SXL a
 complete, fast terminal-UI layer — the same program runs live in a
 terminal (Windows 10+ included) or fully headless for tests and CI.
 
+## v1.44.0 additions
+
+- **Windows console input rework**: keys AND mouse now arrive through
+  `ReadConsoleInputW` (`KEY_EVENT`/`MOUSE_EVENT` records) instead of
+  the VT input mode — the mouse works on the classic console too and
+  the keyboard no longer depends on Windows 10 input VT. Output stays
+  VT (`ENABLE_VIRTUAL_TERMINAL_PROCESSING`); alt+letter encodes like
+  the Unix path; wheel/press buttons follow the SGR conventions.
+- **ScrollBar(x, y, h, src)**: a vertical scrollbar bound to a Table —
+  trough `│`, thumb `█` sized by visible/total and positioned by
+  `top`; clicks above the thumb page up, below it page down, on the
+  thumb keep. Not focusable: the App mouse dispatch scrolls without
+  stealing focus.
+
 ## v1.43.0 additions
 
 - **Render**: unchanged rows are skipped with one memcmp per row

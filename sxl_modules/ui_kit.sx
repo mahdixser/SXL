@@ -486,6 +486,85 @@ class Table(Widget):
             self.top = self.selected - vh + 1
         return True
 
+# -------------------------------------------------------------- ScrollBar
+# a vertical scrollbar bound to a Table: trough "│", thumb "█". Clicks
+# above the thumb page up, below it page down. Not focusable.
+class ScrollBar(Widget):
+    can_focus = False
+
+    def __init__(self, x, y, h, src):
+        super().__init__(x, y, 1, h)
+        self.src = src
+
+    def draw(self):
+        if not self.visible:
+            return None
+        total = len(self.src.rows)
+        vis = self.src.h - 2
+        if vis < 1:
+            vis = 1
+        i = 0
+        while i < self.h:
+            tui.text(self.x, self.y + i, "│", self.fg, self.bg, 0)
+            i = i + 1
+        if total <= vis:
+            i = 0
+            while i < self.h:
+                tui.text(self.x, self.y + i, "█", self.fg, self.bg, 0)
+                i = i + 1
+            return None
+        tl = vis * self.h // total
+        if tl < 1:
+            tl = 1
+        span = self.h - tl
+        if span < 0:
+            span = 0
+        tp = 0
+        if total - vis > 0:
+            tp = self.src.top * span // (total - vis)
+        i = 0
+        while i < tl and tp + i < self.h:
+            tui.text(self.x, self.y + tp + i, "█", self.fg, self.bg, tui.BOLD)
+            i = i + 1
+        return None
+
+    def handle(self, ev):
+        if not self.visible:
+            return False
+        if getattr(ev, "type", "") != "mouse" or ev.action != "click":
+            return False
+        if not self.contains(ev.x, ev.y):
+            return False
+        total = len(self.src.rows)
+        vis = self.src.h - 2
+        if vis < 1:
+            vis = 1
+        if total <= vis:
+            return True
+        row = ev.y - self.y
+        tl = vis * self.h // total
+        if tl < 1:
+            tl = 1
+        tp = 0
+        if total - vis > 0:
+            tp = self.src.top * (self.h - tl) // (total - vis)
+        if row < tp:
+            self.src.selected = self.src.selected - vis
+        elif row >= tp + tl:
+            self.src.selected = self.src.selected + vis
+        else:
+            return True   # on the thumb: keep (drag = future step)
+        n = total
+        if self.src.selected > n - 1:
+            self.src.selected = n - 1
+        if self.src.selected < 0:
+            self.src.selected = 0
+        if self.src.selected < self.src.top:
+            self.src.top = self.src.selected
+        if self.src.selected >= self.src.top + vis:
+            self.src.top = self.src.selected - vis + 1
+        return True
+
 # ------------------------------------------------------------------ Modal
 # a centered overlay Panel: show()/hide()/center(); add() content like
 # any Panel. Add to the App AFTER the normal widgets so it paints last.

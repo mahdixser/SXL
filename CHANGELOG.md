@@ -2747,3 +2747,22 @@ core use cases.
 - tests/test_v149.sx (46 checks): the new widgets' draw forms, scroll
   clamping, clip truncation, modal centering/overlay order, the menu
   open/select/close flows via keys and mouse. make test green (93 PASS).
+
+## v1.44.0 — Windows console mouse/keyboard rework + ScrollBar (2026-12-27)
+
+### Terminal UI
+- Windows input rework: ReadConsoleInputW records (KEY_EVENT +
+  MOUSE_EVENT) replace the VT input mode - the classic console gets
+  mouse support (press/wheel mapped to the SGR conventions) and the
+  keyboard works without the Windows 10 VT input; navigation and
+  F1-F12 via the virtual key codes, alt+letter encoded like Unix
+  (MOD_ALT<<21), alt/ctrl/shift-free chars via UnicodeChar; raw mode
+  disables QUICK_EDIT so the console does not swallow clicks
+- ScrollBar widget: bound to a Table (trough + proportional thumb);
+  click paging above/below the thumb via the App mouse dispatch
+  without stealing focus
+
+### Tests
+- tests/test_v150.sx (25 checks): the thumb geometry/movement, click
+  paging, no-op cases, everything-visible full thumb, the App dispatch
+  integration. make test green (94 PASS).
