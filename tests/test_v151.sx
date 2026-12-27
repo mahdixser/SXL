@@ -1,0 +1,105 @@
+# v1.45.0 test suite: mouse drag routing, Table wheel, ScrollBar thumb
+# drag, and the App resize hook (tui.set_size is headless-only).
+import tui
+
+results = [0, 0]
+
+def expect(name, actual, expected):
+    if actual == expected:
+        results[0] = results[0] + 1
+    else:
+        print("FAIL:", name, "expected", expected, "got", actual)
+        results[1] = results[1] + 1
+
+def expect_true(name, cond):
+    if cond:
+        results[0] = results[0] + 1
+    else:
+        print("FAIL:", name, "expected truthy")
+        results[1] = results[1] + 1
+
+def mouse(action, x, y, button):
+    return {"type": "mouse", "action": action, "button": button, "x": x, "y": y}
+
+tui.init()
+
+import ui_kit as ui
+
+rows = [
+    ["ada", "1815"], ["turing", "1912"], ["hopper", "1906"],
+    ["knuth", "1938"], ["dijkstra", "1930"], ["hamming", "1915"],
+    ["shannon", "1916"], ["lovelace", "1816"],
+]
+
+# ---- Table wheel via the App routing -------------------------------------
+app = ui.App("wheel")
+panel = app.add(ui.Panel(0, 0, 40, 12, "data"))
+tb = panel.add(ui.Table(2, 3, 30, 8, ["name", "born"], rows))
+sb = panel.add(ui.ScrollBar(35, 3, 8, tb))
+app._rebuild()
+app._mouse(mouse("scroll", 10, 6, 1))
+expect("wheel down selects", tb.selected, 1)
+app._mouse(mouse("scroll", 10, 6, 1))
+app._mouse(mouse("scroll", 10, 6, 1))
+expect("wheel down x3", tb.selected, 3)
+app._mouse(mouse("scroll", 10, 6, 0))
+expect("wheel up", tb.selected, 2)
+# the wheel over the scrollbar = routed to it: the scroll = no-op there
+app._mouse(mouse("scroll", 35, 6, 1))
+expect("wheel over sb harmless", tb.selected, 2)
+
+# ---- ScrollBar thumb drag -------------------------------------------------
+# from the selected=2/top=0: the drag at the row 6 (y=9) centers the thumb:
+# tl=6, span=2, nt=6-3=3 -> clamp 2 -> top = 2*2//2 = 2
+app._mouse(mouse("drag", 35, 9, 0))
+expect("drag moves top", tb.top, 2)
+expect("drag keeps selection in view", tb.selected, 2)
+# the drag at the row 0: nt = -3 -> 0 -> top = 0
+app._mouse(mouse("drag", 35, 3, 0))
+expect("drag top follows", tb.top, 0)
+# the drag at the bottom: nt = 7-3 = 4 -> clamp 2 -> top = 2
+app._mouse(mouse("drag", 35, 10, 0))
+expect("drag clamps to end", tb.top, 2)
+# the drag outside = no hit = nothing changes
+tb2 = ui.Table(2, 3, 30, 8, ["name", "born"], rows)
+app._mouse(mouse("drag", 10, 6, 0))
+expect("drag outside no-op", tb2.top, 0)
+
+# ---- Table direct wheel handle --------------------------------------------
+tb3 = ui.Table(2, 3, 30, 8, ["name", "born"], rows)
+tb3.focused = True
+expect_true("table wheel down", tb3.handle(mouse("scroll", 5, 6, 1)))
+expect("table wheel selected", tb3.selected, 1)
+expect_true("table wheel up", tb3.handle(mouse("scroll", 5, 6, 0)))
+expect("table wheel back", tb3.selected, 0)
+
+# ---- resize hook ----------------------------------------------------------
+fired = [None]
+def on_rs(a, w, h):
+    fired[0] = (w, h)
+dlg = app.add(ui.Modal(20, 6, "confirm"))
+app.on_resize = on_rs
+app._check_resize()          # the first call fires with 80x24
+expect("resize fired initial", fired[0], (80, 24))
+expect("modal centered x", dlg.x, 30)
+expect("modal centered y", dlg.y, 9)
+tui.set_size(60, 20)
+app._check_resize()
+expect("resize fired new size", fired[0], (60, 20))
+expect("modal recentered x", dlg.x, 20)
+expect("modal recentered y", dlg.y, 7)
+# no change = no fire
+fired[0] = None
+app._check_resize()
+expect("resize no spurious fire", fired[0], None)
+# the screen = the new size
+lines = tui.screen_text().split("\n")
+expect("grid resized", len(lines), 21)
+tui.set_size(80, 24)
+
+print("=========================================")
+print("Passed:", results[0], "Failed:", results[1])
+if results[1] > 0:
+    print("TEST SUITE FAILED")
+else:
+    print("ALL TESTS PASSED")

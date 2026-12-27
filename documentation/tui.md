@@ -4,6 +4,21 @@ The `tui` builtin module plus the `ui_kit` widget library give SXL a
 complete, fast terminal-UI layer — the same program runs live in a
 terminal (Windows 10+ included) or fully headless for tests and CI.
 
+## v1.45.0 additions
+
+- **Mouse drag**: motion with a held button is delivered as the
+  "drag" action (SGR `?1002` + the Windows `MOUSE_MOVED` records).
+  `App._mouse` routes drag and wheel events to the topmost widget over
+  the pointer without changing focus.
+- **ScrollBar thumb drag**: dragging centers the thumb on the pointer
+  and maps it to `src.top`, keeping the selection in view.
+- **Table wheel**: wheel up/down moves the selection one row (no focus
+  needed — pointer events require visibility only; keyboard still
+  requires focus).
+- **App.on_resize(self, w, h)**: fired when the terminal size changes;
+  overlays with `center()` re-center automatically. `tui.set_size(w, h)`
+  overrides the headless grid size for layout tests.
+
 ## v1.44.0 additions
 
 - **Windows console input rework**: keys AND mouse now arrive through

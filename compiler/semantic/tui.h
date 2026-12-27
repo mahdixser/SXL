@@ -43,6 +43,7 @@ bool       sxl_tui_init(void);   /* true = live terminal, false = headless */
 void       sxl_tui_end(void);
 bool       sxl_tui_active(void);
 bool       sxl_tui_headless(void);
+void       sxl_tui_set_size(int w, int h);   /* headless tests only */
 int        sxl_tui_w(void);
 int        sxl_tui_h(void);
 void       sxl_tui_clear(int fg, int bg);

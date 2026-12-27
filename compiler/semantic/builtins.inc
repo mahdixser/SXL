@@ -3648,6 +3648,14 @@ static SxlValue bi_tui_size(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, in
     value_release(k1); value_release(v1); value_release(k2); value_release(v2);
     return d;
 }
+/* v1.45.0: headless size override (tui.set_size) */
+static SxlValue bi_tui_set_size(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw; (void)ok;
+    int w = n >= 1 && args[0].kind == VAL_INT ? (int)args[0].u.i : 80;
+    int h = n >= 2 && args[1].kind == VAL_INT ? (int)args[1].u.i : 24;
+    sxl_tui_set_size(w, h);
+    return make_none();
+}
 static SxlValue bi_tui_clear(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
     (void)env; (void)kw; (void)nkw;
     int fg = n >= 1 && args[0].kind == VAL_INT ? (int)args[0].u.i : -1;
@@ -3731,7 +3739,8 @@ static SxlValue bi_tui_poll_key(SxlEnv *env, SxlValue *args, int n, SxlValue *kw
         SxlValue k1 = make_string_c("type"), v1 = make_string_c("mouse");
         SxlValue k2 = make_string_c("action"),
                  v2 = make_string_c(action == 1 ? "release"
-                                    : action == 2 ? "scroll" : "click");
+                                    : action == 2 ? "scroll"
+                                    : action == 3 ? "drag" : "click");
         SxlValue k3 = make_string_c("button"), v3 = make_int(btn);
         SxlValue k4 = make_string_c("x"), v4 = make_int(x);
         SxlValue k5 = make_string_c("y"), v5 = make_int(y);
@@ -3801,6 +3810,7 @@ static SxlScope *make_tui_module(void) {
     reg_builtin(m, "height", bi_tui_height);
     reg_builtin(m, "size", bi_tui_size);
     reg_builtin(m, "clear", bi_tui_clear);
+    reg_builtin(m, "set_size", bi_tui_set_size);
     reg_builtin(m, "put", bi_tui_put);
     reg_builtin(m, "text", bi_tui_text);
     reg_builtin(m, "fill", bi_tui_fill);

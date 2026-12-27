@@ -155,6 +155,8 @@ test: $(BIN) $(BINRT)
 	./$(BIN) test tests/test_v149.sx
 	# v1.44.0: the ScrollBar widget bound to a Table
 	./$(BIN) test tests/test_v150.sx
+	# v1.45.0: mouse drag/wheel routing, scrollbar drag, resize hook
+	./$(BIN) test tests/test_v151.sx
 	./$(BIN) test tests/test_v140_gen.sx
 	./$(BIN) test tests/test_v141_biglit.sx
 	./$(BIN) test tests/test_v142_next_send.sx

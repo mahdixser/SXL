@@ -15,6 +15,9 @@ class Widget:
     can_focus = False
     is_overlay = False
 
+    def center(self):
+        return None
+
     def __init__(self, x, y, w, h):
         self.x = x
         self.y = y
@@ -441,13 +444,25 @@ class Table(Widget):
         return None
 
     def handle(self, ev):
-        if not self.visible or not self.focused:
+        if not self.visible:
             return False
         vh = self.h - 2
         if vh < 1:
             vh = 1
         n = len(self.rows)
         if getattr(ev, "type", "") == "mouse":
+            if ev.action == "scroll":
+                if ev.button == 0 and self.selected > 0:
+                    self.selected = self.selected - 1
+                elif ev.button == 1 and self.selected < n - 1:
+                    self.selected = self.selected + 1
+                else:
+                    return True
+                if self.selected < self.top:
+                    self.top = self.selected
+                if self.selected >= self.top + vh:
+                    self.top = self.selected - vh + 1
+                return True
             if ev.action != "click" or not self.contains(ev.x, ev.y):
                 return False
             row = ev.y - self.y - 2
@@ -456,6 +471,8 @@ class Table(Widget):
                 if self.on_select:
                     self.on_select(self)
                 return True
+            return False
+        if not self.focused:
             return False
         if n == 0:
             return False
@@ -531,7 +548,9 @@ class ScrollBar(Widget):
     def handle(self, ev):
         if not self.visible:
             return False
-        if getattr(ev, "type", "") != "mouse" or ev.action != "click":
+        if getattr(ev, "type", "") != "mouse":
+            return False
+        if ev.action != "click" and ev.action != "drag":
             return False
         if not self.contains(ev.x, ev.y):
             return False
@@ -548,6 +567,22 @@ class ScrollBar(Widget):
         tp = 0
         if total - vis > 0:
             tp = self.src.top * (self.h - tl) // (total - vis)
+        if ev.action == "drag":
+            # v1.45.0: the thumb center follows the pointer
+            nt = row - tl // 2
+            span = self.h - tl
+            if span < 1:
+                span = 1
+            if nt < 0:
+                nt = 0
+            if nt > span:
+                nt = span
+            self.src.top = nt * (total - vis) // span
+            if self.src.selected < self.src.top:
+                self.src.selected = self.src.top
+            if self.src.selected >= self.src.top + vis:
+                self.src.selected = self.src.top + vis - 1
+            return True
         if row < tp:
             self.src.selected = self.src.selected - vis
         elif row >= tp + tl:
@@ -714,6 +749,9 @@ class App:
     def __init__(self, title):
         self.title = title
         self.widgets = []
+        self.on_resize = None
+        self._w = 0
+        self._h = 0
         self.all = []
         self.focus_i = -1
         self.quitting = False
@@ -785,6 +823,20 @@ class App:
     # point wins (the tree draws in order, so the later widgets overlay),
     # the click focuses it if focusable, then it handles the event.
     def _mouse(self, ev):
+        # v1.45.0: the drag and wheel events reach the topmost widget
+        # over the pointer without changing the focus
+        if ev.action == "drag" or ev.action == "scroll":
+            i = len(self.all) - 1
+            hit = None
+            while i >= 0:
+                wt = self.all[i]
+                if wt.visible and wt.contains(ev.x, ev.y):
+                    hit = wt
+                    break
+                i = i - 1
+            if hit != None:
+                hit.handle(ev)
+            return None
         if ev.action != "click" and ev.action != "release":
             return None
         i = len(self.all) - 1
@@ -826,6 +878,25 @@ class App:
 
     # the main loop. keys = an optional list of injected key names (the
     # headless tests); max_frames bounds the loop (the tests, the demos).
+    # v1.45.0: fire on_resize(self, w, h) when the terminal size
+    # changes and re-center the overlays that have center()
+    def _check_resize(self):
+        w = tui.width()
+        h = tui.height()
+        if w == self._w and h == self._h:
+            return None
+        self._w = w
+        self._h = h
+        i = 0
+        while i < len(self.widgets):
+            wt = self.widgets[i]
+            if wt.is_overlay:
+                wt.center()
+            i = i + 1
+        if self.on_resize:
+            self.on_resize(self, w, h)
+        return None
+
     def run(self, keys, max_frames):
         tui.init()
         tui.title(self.title)
@@ -840,6 +911,7 @@ class App:
             self.focus_first()
         frames = 0
         while not self.quitting and frames < max_frames:
+            self._check_resize()
             self.frames = self.frames + 1
             self.draw()
             ev = tui.poll_key(60)

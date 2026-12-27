@@ -379,6 +379,17 @@ void sxl_tui_render(void) {
     }
 }
 
+/* v1.45.0: headless-only size override - the live size always comes
+ * from the real tty (term_size_check) and is never overridden */
+void sxl_tui_set_size(int w, int h) {
+    if (!g_active || !g_headless) return;
+    if (w < 4) w = 4;
+    if (h < 2) h = 2;
+    if (w > 500) w = 500;
+    if (h > 200) h = 200;
+    grid_alloc(w, h);
+}
+
 const char *sxl_tui_screen_text(void) {
     if (!g_active) return "";
     /* a codepoint encodes to up to 4 UTF-8 bytes: size for the worst
@@ -524,7 +535,10 @@ static int decode_key(const unsigned char *b, size_t len, size_t *consumed) {
                     int action = (b[i] == 'm') ? 1 : 0;
                     int base = bnum & 63;
                     int btn = base & 3;
-                    if (base == 64 || base == 65) {  /* wheel */
+                    if (base >= 32 && base < 64) {   /* button-held move */
+                        action = 3;                  /* 3 = drag */
+                        btn = base - 32;
+                    } else if (base == 64 || base == 65) {  /* wheel */
                         action = 2;
                         btn = base - 64;
                     }
@@ -616,6 +630,8 @@ static int win_translate(const INPUT_RECORD *r) {
             action = 2;
             short delta = (short)(st >> 16);
             btn = delta > 0 ? 0 : 1;   /* up=0, down=1 like SGR 64/65 */
+        } else if (m->dwEventFlags & MOUSE_MOVED && st != 0) {
+            action = 3;                /* button-held move = drag */
         } else if (st == 0) {
             return 0;                  /* release record: ignore */
         } else {
@@ -740,14 +756,16 @@ void sxl_tui_set_title(const char *s) {
     out_flush();
 }
 
-/* v1.42.0: SGR mouse tracking (POSIX; the classic Windows console needs
- * ReadConsoleInputW and is not wired - the keyboard is full VT there) */
+/* v1.42.0: SGR mouse tracking on POSIX (1000 clicks, 1002 drag,
+ * 1006 SGR encoding); the classic Windows console gets its own mouse
+ * path through ReadConsoleInputW since v1.44.0 */
 void sxl_tui_mouse(bool on) {
     if (!g_active || g_headless) return;
 #ifdef _WIN32
     (void)on;
 #else
-    out_str(on ? "\x1b[?1000h\x1b[?1006h" : "\x1b[?1000l\x1b[?1006l");
+    out_str(on ? "\x1b[?1000h\x1b[?1002h\x1b[?1006h"
+               : "\x1b[?1000l\x1b[?1002l\x1b[?1006l");
     out_flush();
 #endif
 }

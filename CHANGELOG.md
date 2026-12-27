@@ -2766,3 +2766,27 @@ core use cases.
 - tests/test_v150.sx (25 checks): the thumb geometry/movement, click
   paging, no-op cases, everything-visible full thumb, the App dispatch
   integration. make test green (94 PASS).
+
+## v1.45.0 — mouse drag + wheel routing + resize hook (2026-12-27)
+
+### Terminal UI
+- decode: SGR 1002 button-event tracking enabled (POSIX) and the
+  Windows MOUSE_MOVED records mapped - motion with a held button is
+  now the "drag" action (3); the stale "ReadConsoleInputW not wired"
+  comment fixed
+- App._mouse: drag and wheel events route to the topmost widget over
+  the pointer without stealing focus; widgets ignore what they do not
+  handle
+- ScrollBar: thumb drag centers the thumb on the pointer and maps to
+  src.top with the selection kept in view
+- Table: wheel up/down moves the selection one row; pointer events now
+  require visibility only, keyboard still requires focus
+- App.on_resize hook + overlay re-center on resize; tui.set_size(w, h)
+  overrides the headless grid size for layout tests (live size always
+  comes from the tty)
+
+### Tests
+- tests/test_v151.sx (21 checks): the wheel routing and selection,
+  the scrollbar thumb drag/clamping, the drag no-ops, the resize hook
+  firing/re-center/no-spurious-fire, the grid resize. make test green
+  (95 PASS).
