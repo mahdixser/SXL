@@ -5,13 +5,20 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <unistd.h>   /* write(); llvm-mingw provides it on Windows too */
+#ifdef _WIN32
+#include <windows.h>
+/* live console state (VT processing, Windows 10+) */
+static HANDLE g_hin = NULL, g_hout = NULL;
+static DWORD g_inmode_saved = 0, g_outmode_saved = 0;
+static UINT g_cp_saved = 0;
+#endif
 #ifndef _WIN32
 #include <errno.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <time.h>
-#include <unistd.h>
 #endif
 
 /* ---- cell grid ---------------------------------------------------- */
@@ -114,6 +121,18 @@ static void out_add(const char *s, size_t n) {
 
 static void out_str(const char *s) { out_add(s, strlen(s)); }
 
+/* flush the pending escape buffer; g_out_len resets to 0 either way */
+static void out_flush(void) {
+    if (!g_out_len) return;
+#ifdef _WIN32
+    DWORD wr = 0;
+    WriteFile(g_hout, g_out, (DWORD)g_out_len, &wr, NULL);
+#else
+    write(1, g_out, g_out_len);
+#endif
+    g_out_len = 0;
+}
+
 /* ---- lifecycle ------------------------------------------------------ */
 bool sxl_tui_init(void) {
     if (g_active) return !g_headless;
@@ -130,14 +149,52 @@ bool sxl_tui_init(void) {
                 tcsetattr(0, TCSANOW, &raw);
                 g_raw = true;
             }
-            g_out_len = 0;
             out_str("\x1b[?1049h\x1b[?25l\x1b[2J");   /* alt screen, no cursor */
-            write(1, g_out, g_out_len);
-            g_out_len = 0;
+            out_flush();
             grid_alloc(ws.ws_col, ws.ws_row);
             g_headless = false;
             g_active = true;
             return true;
+        }
+    }
+#endif
+#ifdef _WIN32
+    /* live path: Windows 10+ consoles speak VT. Enable the output
+     * processing + the VT input (raw), UTF-8 output code page, then the
+     * SAME escape sequences as the Unix path drive the console. Any
+     * failure unwinds into the headless driver below. */
+    if (!g_headless) {
+        g_hin = GetStdHandle(STD_INPUT_HANDLE);
+        g_hout = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (g_hin != INVALID_HANDLE_VALUE && g_hout != INVALID_HANDLE_VALUE &&
+            GetConsoleMode(g_hout, &g_outmode_saved) &&
+            GetConsoleMode(g_hin, &g_inmode_saved)) {
+            DWORD om = g_outmode_saved, im = g_inmode_saved;
+            om |= ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+            im |= ENABLE_VIRTUAL_TERMINAL_INPUT;
+            im &= ~(DWORD)(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT |
+                           ENABLE_PROCESSED_INPUT);
+            if (SetConsoleMode(g_hout, om) && SetConsoleMode(g_hin, im)) {
+                CONSOLE_SCREEN_BUFFER_INFO csbi;
+                if (GetConsoleScreenBufferInfo(g_hout, &csbi)) {
+                    int w = csbi.srWindow.Right - csbi.srWindow.Left + 1;
+                    int h = csbi.srWindow.Bottom - csbi.srWindow.Top + 1;
+                    if (w > 2 && h > 2) {
+                        g_cp_saved = GetConsoleOutputCP();
+                        SetConsoleOutputCP(65001);   /* UTF-8 output */
+                        g_out_len = 0;
+                        out_str("\x1b[?1049h\x1b[?25l\x1b[2J");
+                        out_flush();
+                        grid_alloc(w, h);
+                        g_headless = false;
+                        g_active = true;
+                        return true;
+                    }
+                }
+                /* undo the half-enabled modes, fall back to headless */
+                SetConsoleMode(g_hout, g_outmode_saved);
+                SetConsoleMode(g_hin, g_inmode_saved);
+            }
         }
     }
 #endif
@@ -153,10 +210,13 @@ void sxl_tui_end(void) {
     if (!g_headless) {
         g_out_len = 0;
         out_str("\x1b[0m\x1b[?25h\x1b[?1049l");
-        write(1, g_out, g_out_len);
-        g_out_len = 0;
+        out_flush();
 #ifndef _WIN32
         if (g_raw) { tcsetattr(0, TCSANOW, &g_saved); g_raw = false; }
+#else
+        SetConsoleMode(g_hin, g_inmode_saved);
+        SetConsoleMode(g_hout, g_outmode_saved);
+        SetConsoleOutputCP(g_cp_saved);
 #endif
     }
     while (g_qhead) { KeyQ *n = g_qhead->next; free(g_qhead); g_qhead = n; }
@@ -238,7 +298,15 @@ void sxl_tui_box(int x, int y, int w, int h, int style,
 
 /* ---- render (diff flush) ---------------------------------------------- */
 static void term_size_check(void) {
-#ifndef _WIN32
+#ifdef _WIN32
+    CONSOLE_SCREEN_BUFFER_INFO csbi;
+    if (GetConsoleScreenBufferInfo(g_hout, &csbi)) {
+        int w = csbi.srWindow.Right - csbi.srWindow.Left + 1;
+        int h = csbi.srWindow.Bottom - csbi.srWindow.Top + 1;
+        if (w > 2 && h > 2 && (w != g_w || h != g_h))
+            grid_alloc(w, h);
+    }
+#else
     struct winsize ws;
     if (ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 2 && ws.ws_row > 2 &&
         ((int)ws.ws_col != g_w || (int)ws.ws_row != g_h))
@@ -293,10 +361,7 @@ void sxl_tui_render(void) {
                 cx = x; cy = y;
             }
         }
-        if (g_out_len) {
-            write(1, g_out, g_out_len);
-            g_out_len = 0;
-        }
+        out_flush();
     } else {
         size_t n = (size_t)g_w * (size_t)g_h;
         for (size_t i = 0; i < n; i++) g_front[i] = g_back[i];
@@ -386,6 +451,7 @@ static const char *special_name(int code) {
 const char *sxl_tui_key_name(int code) {
     static char buf[16];
     if (code <= 0) return "";
+    if (code >= SXLK_MOUSE_BASE) return "mouse";
     const char *sp = special_name(code);
     if (sp) return sp;
     uint32_t cp = (uint32_t)code;
@@ -415,8 +481,8 @@ int sxl_tui_key_mods(int code) {
     return 0;
 }
 
-#ifndef _WIN32
-/* decode one key from pre-read bytes; consumed = bytes used */
+/* decode one key from pre-read bytes; consumed = bytes used.
+ * Shared with the Windows VT-input path (same escape grammar). */
 static int decode_key(const unsigned char *b, size_t len, size_t *consumed) {
     if (!len) return 0;
     *consumed = 1;
@@ -425,6 +491,42 @@ static int decode_key(const unsigned char *b, size_t len, size_t *consumed) {
         if (len == 1) return SXLK_ESCAPE;
         if (b[1] == '[') {
             if (len < 3) return SXLK_ESCAPE;
+            /* v1.42.0: SGR mouse ESC [ < b ; x ; y (M = press, m = release) */
+            if (b[2] == '<') {
+                size_t i = 3;
+                int bnum = 0, px = 0, py = 0;
+                while (i < len && b[i] >= '0' && b[i] <= '9') {
+                    bnum = bnum * 10 + (b[i] - '0'); i++;
+                }
+                if (i < len && b[i] == ';') i++;
+                else { *consumed = len; return 0; }
+                while (i < len && b[i] >= '0' && b[i] <= '9') {
+                    px = px * 10 + (b[i] - '0'); i++;
+                }
+                if (i < len && b[i] == ';') i++;
+                else { *consumed = len; return 0; }
+                while (i < len && b[i] >= '0' && b[i] <= '9') {
+                    py = py * 10 + (b[i] - '0'); i++;
+                }
+                if (i < len && (b[i] == 'M' || b[i] == 'm')) {
+                    *consumed = i + 1;
+                    int action = (b[i] == 'm') ? 1 : 0;
+                    int base = bnum & 63;
+                    int btn = base & 3;
+                    if (base == 64 || base == 65) {  /* wheel */
+                        action = 2;
+                        btn = base - 64;
+                    }
+                    int x = px > 0 ? px - 1 : 0;   /* 1-based -> cell 0-based */
+                    int y = py > 0 ? py - 1 : 0;
+                    if (x > 8191) x = 8191;
+                    if (y > 8191) y = 8191;
+                    return (int)SXLK_MOUSE_BASE | (action << 28) |
+                           (btn << 24) | (x << 13) | y;
+                }
+                *consumed = len;   /* the partial mouse event: swallow */
+                return 0;
+            }
             if (b[2] >= 'A' && b[2] <= 'D') {
                 *consumed = 3;
                 static const int ar[] = { SXLK_UP, SXLK_DOWN, SXLK_RIGHT, SXLK_LEFT };
@@ -485,13 +587,12 @@ static int decode_key(const unsigned char *b, size_t len, size_t *consumed) {
     }
     if (c == '\r' || c == '\n') return SXLK_ENTER;
     if (c == '\t') return SXLK_TAB;
-    if (c == 0x7f) return SXLK_BACKSPACE;
+    if (c == 0x7f || c == 0x08) return SXLK_BACKSPACE;  /* 0x08: Windows */
     if (c >= 1 && c <= 26) return c;   /* ctrl+a..z */
     uint32_t cp;
     *consumed = (size_t)utf8_decode(b, len, &cp);
     return (int)cp;
 }
-#endif
 
 int sxl_tui_poll_key(int ms) {
     if (!g_active) return -1;
@@ -504,6 +605,24 @@ int sxl_tui_poll_key(int ms) {
         return code;
     }
     if (g_headless) { sxl_tui_sleep_ms(ms); return 0; }
+#ifdef _WIN32
+    {
+        unsigned char buf[64];
+        while (true) {
+            DWORD wr = WaitForSingleObject(g_hin,
+                                           ms < 0 ? INFINITE : (DWORD)ms);
+            if (wr != WAIT_OBJECT_0) return 0;
+            DWORD rd = 0;
+            if (!ReadFile(g_hin, buf, (DWORD)sizeof(buf), &rd, NULL) || rd == 0)
+                return -1;
+            size_t used = 0;
+            int code = decode_key(buf, (size_t)rd, &used);
+            if (code > 0) return code;
+            ms = 0;    /* swallowed bytes: keep draining */
+            if ((size_t)rd >= sizeof(buf)) return 0;
+        }
+    }
+#endif
 #ifndef _WIN32
     struct pollfd pf = { 0, POLLIN, 0 };
     unsigned char buf[64];
@@ -529,6 +648,8 @@ void sxl_tui_sleep_ms(int ms) {
 #ifndef _WIN32
     struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
     nanosleep(&ts, NULL);
+#else
+    Sleep((DWORD)ms);
 #endif
 }
 
@@ -536,5 +657,18 @@ void sxl_tui_set_title(const char *s) {
     if (g_headless || !g_active) return;
     char buf[512];
     int n = snprintf(buf, sizeof(buf), "\x1b]0;%s\x07", s ? s : "");
-    write(1, buf, (size_t)n);
+    out_add(buf, (size_t)n);
+    out_flush();
+}
+
+/* v1.42.0: SGR mouse tracking (POSIX; the classic Windows console needs
+ * ReadConsoleInputW and is not wired - the keyboard is full VT there) */
+void sxl_tui_mouse(bool on) {
+    if (!g_active || g_headless) return;
+#ifdef _WIN32
+    (void)on;
+#else
+    out_str(on ? "\x1b[?1000h\x1b[?1006h" : "\x1b[?1000l\x1b[?1006l");
+    out_flush();
+#endif
 }

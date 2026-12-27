@@ -28,17 +28,19 @@ def quit_app(btn):
 
 app = ui.App("SXL UI Kit Demo - Tab to focus, ctrl+c to quit")
 
-panel = app.add(ui.Panel(1, 1, 46, 13, " Task Manager "))
+panel = app.add(ui.Panel(1, 1, 46, 14, " Task Manager "))
 status = panel.add(ui.Label(3, 2, "welcome! pick a demo action"))
 panel.add(ui.Label(3, 3, "new task:"))
 name_input = panel.add(ui.Input(13, 3, 20, ""))
 add_btn = panel.add(ui.Button(36, 3, 6, "add", add_todo))
 todo_list = panel.add(ui.List(3, 5, 40, 5, ["learn SXL", "build UI", "ship v1.41"]))
 todo_list.on_select = complete_item
-quit_btn = panel.add(ui.Button(3, 11, 8, "quit", quit_app))
+autosave = panel.add(ui.Checkbox(3, 11, "autosave", False))
+quit_btn = panel.add(ui.Button(15, 11, 8, "quit", quit_app))
 bar = panel.add(ui.ProgressBar(3, 12, 30, 40))
+panel.add(ui.RadioGroup(28, 11, ["low", "hi"], 0))
 
-keys = ["m", "y", " ", "t", "a", "s", "k", "Tab", "Enter", "Down", "Enter", "Tab", "Enter"]
+keys = ["m", "y", " ", "t", "a", "s", "k", "Tab", "Enter", "Down", "Enter", "Tab", "Enter", "Escape"]
 app.run(keys, 200)
 print("todo items:", len(todo_list.items))
 print("done:", state["done"][0])

@@ -113,6 +113,12 @@ class Button(Widget):
     def handle(self, ev):
         if not self.visible:
             return False
+        if getattr(ev, "type", "") == "mouse":
+            if ev.action == "click" and self.contains(ev.x, ev.y):
+                self.clicks = self.clicks + 1
+                self.on_click(self)
+                return True
+            return False
         if self.focused and (ev.key == "Enter" or ev.key == " "):
             self.clicks = self.clicks + 1
             self.on_click(self)
@@ -218,6 +224,16 @@ class List(Widget):
     def handle(self, ev):
         if not self.visible or not self.focused:
             return False
+        if getattr(ev, "type", "") == "mouse":
+            if ev.action != "click" or not self.contains(ev.x, ev.y):
+                return False
+            row = ev.y - self.y
+            if row >= 0 and row < len(self.items):
+                self.selected = row
+                if self.on_select:
+                    self.on_select(self)
+                return True
+            return False
         if ev.key == "Up" and self.selected > 0:
             self.selected = self.selected - 1
         elif ev.key == "Down" and self.selected < len(self.items) - 1:
@@ -254,6 +270,106 @@ class ProgressBar(Widget):
         bar = bar + "] " + str(self.value) + "%"
         tui.text(self.x, self.y, bar, self.fg, self.bg, tui.BOLD)
         return None
+
+# -------------------------------------------------------------- Checkbox
+class Checkbox(Widget):
+    can_focus = True
+
+    def __init__(self, x, y, label, checked):
+        super().__init__(x, y, len(label) + 4, 1)
+        self.label = label
+        self.checked = checked
+
+    def toggle(self):
+        self.checked = not self.checked
+        return self.checked
+
+    def draw(self):
+        if not self.visible:
+            return None
+        mark = "[x] "
+        if not self.checked:
+            mark = "[ ] "
+        attr = tui.BOLD if self.focused else 0
+        tui.text(self.x, self.y, mark + self.label, self.fg, self.bg, attr)
+        return None
+
+    def handle(self, ev):
+        if not self.visible or not self.focused:
+            return False
+        if getattr(ev, "type", "") == "mouse":
+            if ev.action == "click" and self.contains(ev.x, ev.y):
+                self.toggle()
+                return True
+            return False
+        if ev.key == " " or ev.key == "Enter":
+            self.toggle()
+            return True
+        return False
+
+# ------------------------------------------------------------ RadioGroup
+class RadioGroup(Widget):
+    can_focus = True
+
+    def __init__(self, x, y, options, selected):
+        super().__init__(x, y, 4, len(options))
+        self.options = options
+        self.selected = selected
+        self.on_select = None
+        w = 4
+        i = 0
+        while i < len(options):
+            if len(options[i]) + 4 > w:
+                w = len(options[i]) + 4
+            i = i + 1
+        self.w = w
+
+    def current(self):
+        if len(self.options) == 0:
+            return None
+        return self.options[self.selected]
+
+    def draw(self):
+        if not self.visible:
+            return None
+        i = 0
+        while i < len(self.options):
+            if i >= self.h:
+                return None
+            mark = "( ) "
+            if i == self.selected:
+                mark = "(o) "
+            attr = tui.BOLD if (self.focused and i == self.selected) else 0
+            tui.text(self.x, self.y + i, mark + self.options[i], self.fg, self.bg, attr)
+            i = i + 1
+        return None
+
+    def handle(self, ev):
+        if not self.visible or not self.focused:
+            return False
+        if getattr(ev, "type", "") == "mouse":
+            if ev.action != "click" or not self.contains(ev.x, ev.y):
+                return False
+            row = ev.y - self.y
+            if row >= 0 and row < len(self.options):
+                self.selected = row
+                if self.on_select:
+                    self.on_select(self)
+                return True
+            return False
+        if ev.key == "Up" and self.selected > 0:
+            self.selected = self.selected - 1
+        elif ev.key == "Down" and self.selected < len(self.options) - 1:
+            self.selected = self.selected + 1
+        elif ev.key == "Home":
+            self.selected = 0
+        elif ev.key == "End":
+            self.selected = len(self.options) - 1
+        elif ev.key == "Enter" and self.on_select:
+            self.on_select(self)
+        else:
+            return False
+        return True
 
 # ------------------------------------------------------------------- App
 # Root container + focus ring + the main loop.
@@ -328,6 +444,33 @@ class App:
     def quit(self):
         self.quitting = True
 
+    # v1.42.0: the mouse dispatch - the topmost widget containing the
+    # point wins (the tree draws in order, so the later widgets overlay),
+    # the click focuses it if focusable, then it handles the event.
+    def _mouse(self, ev):
+        if ev.action != "click" and ev.action != "release":
+            return None
+        i = len(self.all) - 1
+        hit = None
+        while i >= 0:
+            w = self.all[i]
+            if w.visible and w.contains(ev.x, ev.y):
+                hit = w
+                break
+            i = i - 1
+        if hit == None:
+            return None
+        idx = -1
+        j = 0
+        while j < len(self.all):
+            if self.all[j] == hit:
+                idx = j
+            j = j + 1
+        if idx >= 0 and hit.can_focus:
+            self._set_focus(idx)
+        hit.handle(ev)
+        return None
+
     def draw(self):
         tui.clear(tui.DEFAULT, tui.DEFAULT)
         i = 0
@@ -342,6 +485,7 @@ class App:
         tui.init()
         tui.title(self.title)
         self._rebuild()
+        tui.mouse(True)
         if keys:
             i = 0
             while i < len(keys):
@@ -367,6 +511,9 @@ class App:
             if k == "Tab":
                 self.focus_next()
                 continue
+            if getattr(ev, "type", "") == "mouse":
+                self._mouse(ev)
+                continue
             f = self.focused_widget()
             if f and f.handle(ev):
                 continue
@@ -374,5 +521,6 @@ class App:
             if k == "q":
                 self.quit()
                 break
+        tui.mouse(False)
         tui.end()
         return self.frames

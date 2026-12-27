@@ -2691,3 +2691,39 @@ core use cases.
 ### Tests
 - tests/test_v147_oop.sx (34) and tests/test_v147_tui.sx (49) added to
   `make test`; the UI suite is CI-safe headless; full `make test` green
+
+## v1.42.0 — Windows live TUI + mouse events + new widgets (2026-12-27)
+
+### Terminal UI
+- **Windows 10+ live console**: tui now runs the same ANSI/VT code path
+  on Windows via ENABLE_VIRTUAL_TERMINAL_PROCESSING +
+  ENABLE_VIRTUAL_TERMINAL_INPUT (raw keys, UTF-8 output code page,
+  GetConsoleScreenBufferInfo resize tracking, Sleep-based waits); any
+  failed capability check unwinds into the headless driver. Fixes the
+  v1.41.0 gap where Windows was headless-only.
+- **Mouse events (POSIX)**: `tui.mouse(True/False)` toggles SGR mouse
+  tracking (?1000/?1006); poll_key returns
+  {type:"mouse", action:"click"/"release"/"scroll", button, x, y}
+  with 0-based cell coordinates (buttons 0-2, wheel = scroll 0/1).
+- **App mouse dispatch**: clicks route to the topmost widget containing
+  the point (reverse draw order), focus it when focusable, then handle;
+  scroll events are ignored by default.
+- **New widgets**: Checkbox (space/Enter/click toggles, draws [x]/[ ])
+  and RadioGroup (Up/Down/Home/End, Enter/click fires on_select, draws
+  (o)/( )).
+- shared key decoder un-gated from the Unix build so the Windows VT
+  input path uses the identical grammar; 0x08 = Backspace (Windows)
+- widget handlers read event type via getattr default (tolerates
+  hand-built key dicts without a type field)
+
+### Build
+- build_win script now extracts the source list from the Makefile SRC
+  block dynamically (the v1.41.0 tui.c insertion had pushed main.c out
+  of its hardcoded 45-62 line window; WinMain link errors)
+- re-lands the v1.41.0 mingw fix (unistd.h outside the _WIN32 guard)
+  in the repo - it was in the released exe but missed the source archive
+
+### Tests
+- tests/test_v148.sx (38 checks): mouse handling for Button/List/
+  Checkbox/RadioGroup, App dispatch through nested panels, draw forms.
+  Full make test green (92 PASS suites).

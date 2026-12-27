@@ -149,6 +149,8 @@ test: $(BIN) $(BINRT)
 	# the UI suite deterministic - no terminal required)
 	./$(BIN) test tests/test_v147_oop.sx
 	./$(BIN) test tests/test_v147_tui.sx
+	# v1.42.0: mouse events + Checkbox/RadioGroup widgets (headless)
+	./$(BIN) test tests/test_v148.sx
 	./$(BIN) test tests/test_v140_gen.sx
 	./$(BIN) test tests/test_v141_biglit.sx
 	./$(BIN) test tests/test_v142_next_send.sx

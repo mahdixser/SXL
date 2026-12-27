@@ -29,6 +29,11 @@ enum {
     SXLK_F7, SXLK_F8, SXLK_F9, SXLK_F10, SXLK_F11, SXLK_F12,
 };
 
+/* mouse event codes are packed ints:
+ *   code = SXLK_MOUSE_BASE | (action<<28) | (button<<24) | (x<<13) | y
+ * action: 0 click, 1 release, 2 scroll. x/y are 0-based cell coords. */
+#define SXLK_MOUSE_BASE 0x40000000
+
 /* modifier bits */
 #define SXLK_MOD_CTRL  1
 #define SXLK_MOD_ALT   2
@@ -55,6 +60,7 @@ int        sxl_tui_poll_key(int ms);  /* code, 0 = timeout, -1 = EOF */
 const char *sxl_tui_key_name(int code);
 uint32_t   sxl_tui_key_cp(int code);
 int        sxl_tui_key_mods(int code);
+void       sxl_tui_mouse(bool on);
 void       sxl_tui_sleep_ms(int ms);
 void       sxl_tui_set_title(const char *s);
 

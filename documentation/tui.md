@@ -2,7 +2,25 @@
 
 The `tui` builtin module plus the `ui_kit` widget library give SXL a
 complete, fast terminal-UI layer — the same program runs live in a
-terminal or fully headless for tests and CI.
+terminal (Windows 10+ included) or fully headless for tests and CI.
+
+## v1.42.0 additions
+
+- **Mouse support (POSIX terminals)**: `tui.mouse(True)` enables SGR
+  tracking; `poll_key` then returns dicts like
+  `{type:"mouse", action:"click"/"release"/"scroll", button, x, y}` with
+  0-based cell coordinates. `App` dispatches clicks to the topmost
+  widget containing the point and focuses it if focusable; Button and
+  List handle clicks, Checkbox toggles.
+- **Windows 10+ live console**: the same ANSI/VT code path as Unix is
+  driven through `ENABLE_VIRTUAL_TERMINAL_PROCESSING` +
+  `ENABLE_VIRTUAL_TERMINAL_INPUT` with a UTF-8 output code page; older
+  consoles fall back to the headless driver automatically. (Mouse
+  events on the classic Windows console are not wired — keyboard is
+  full VT.)
+- **New widgets**: `Checkbox(x, y, label, checked)` — space/Enter/click
+  toggles; `RadioGroup(x, y, options, selected)` — Up/Down/Home/End,
+  Enter/click fires `on_select`.
 
 ## Two layers
 
@@ -19,9 +37,9 @@ BOX_LIGHT, BOX_HEAVY, BOX_ROUNDED, BOX_ASCII.
 **`import ui_kit` — widgets (pure SXL, built with classes)**
 
 `Widget` → `Label`, `Panel` (container), `Button`, `Input`, `List`,
-`ProgressBar`, plus `App` (the focus ring over nested containers, the
-event dispatch, the main loop). Polymorphic `draw()`/`handle()` — the
-kit doubles as the OOP showcase.
+`ProgressBar`, `Checkbox`, `RadioGroup`, plus `App` (the focus ring
+over nested containers, the event dispatch, the main loop).
+Polymorphic `draw()`/`handle()` — the kit doubles as the OOP showcase.
 
 ## Headless mode
 
@@ -46,7 +64,8 @@ ev = tui.poll_key(20)           # ev.key == "Enter"
 put(x,y,ch,fg,bg,attr) text(x,y,s,fg,bg,attr) fill(x,y,w,h,ch,fg,bg)
 box(x,y,w,h,style,title,fg,bg,attr) render() poll_key([ms]) inject(name)
 screen_text() sleep_ms(ms) title(s)` — `poll_key` returns a dict
-`{type:"key", key, char, ctrl, alt, shift}` or `None` on timeout.
+`{type:"key", key, char, ctrl, alt, shift}` or a mouse dict
+`{type:"mouse", action, button, x, y}` or `None` on timeout.
 
 `ui_kit`: `Widget(x,y,w,h)` — `set_color(fg) contains(px,py) draw()
 handle(ev)`; `Panel.add(child)`; `Button(label, on_click)`; `Input(value)`

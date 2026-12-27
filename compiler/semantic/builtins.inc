@@ -3721,6 +3721,27 @@ static SxlValue bi_tui_poll_key(SxlEnv *env, SxlValue *args, int n, SxlValue *kw
     int ms = n >= 1 && args[0].kind == VAL_INT ? (int)args[0].u.i : 100;
     int code = sxl_tui_poll_key(ms);
     if (code <= 0) return make_none();
+    if (code >= SXLK_MOUSE_BASE) {
+        /* v1.42.0: mouse event - {type:"mouse", action, button, x, y} */
+        int action = (code >> 28) & 3;
+        int btn = (code >> 24) & 15;
+        int x = (code >> 13) & 8191;
+        int y = code & 8191;
+        SxlValue d = make_dict();
+        SxlValue k1 = make_string_c("type"), v1 = make_string_c("mouse");
+        SxlValue k2 = make_string_c("action"),
+                 v2 = make_string_c(action == 1 ? "release"
+                                    : action == 2 ? "scroll" : "click");
+        SxlValue k3 = make_string_c("button"), v3 = make_int(btn);
+        SxlValue k4 = make_string_c("x"), v4 = make_int(x);
+        SxlValue k5 = make_string_c("y"), v5 = make_int(y);
+        dict_set(d, k1, v1); dict_set(d, k2, v2); dict_set(d, k3, v3);
+        dict_set(d, k4, v4); dict_set(d, k5, v5);
+        value_release(k1); value_release(v1); value_release(k2); value_release(v2);
+        value_release(k3); value_release(v3); value_release(k4); value_release(v4);
+        value_release(k5); value_release(v5);
+        return d;
+    }
     SxlValue d = make_dict();
     SxlValue k1 = make_string_c("type"), v1 = make_string_c("key");
     SxlValue k2 = make_string_c("key"), v2 = make_string_c(sxl_tui_key_name(code));
@@ -3765,6 +3786,11 @@ static SxlValue bi_tui_title(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, i
     if (n >= 1 && args[0].kind == VAL_STRING) sxl_tui_set_title(args[0].u.obj->str);
     return make_none();
 }
+static SxlValue bi_tui_mouse(SxlEnv *env, SxlValue *args, int n, SxlValue *kw, int nkw, bool *ok) {
+    (void)env; (void)kw; (void)nkw;
+    sxl_tui_mouse(n >= 1 && args[0].kind == VAL_BOOL ? args[0].u.b : false);
+    return make_none();
+}
 
 static SxlScope *make_tui_module(void) {
     SxlScope *m = scope_new(NULL);
@@ -3785,6 +3811,7 @@ static SxlScope *make_tui_module(void) {
     reg_builtin(m, "screen_text", bi_tui_screen_text);
     reg_builtin(m, "sleep_ms", bi_tui_sleep_ms);
     reg_builtin(m, "title", bi_tui_title);
+    reg_builtin(m, "mouse", bi_tui_mouse);
     /* palette: -1 default, 0-15 standard/bright, 16-255 xterm */
     scope_set(m, "DEFAULT", make_int(-1));
     scope_set(m, "BLACK", make_int(0));

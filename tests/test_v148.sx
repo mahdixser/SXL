@@ -1,0 +1,140 @@
+# v1.42.0 test suite: mouse events + the Checkbox/RadioGroup widgets.
+#
+# The mouse dicts use the same shape poll_key returns
+# ({type:"mouse", action, button, x, y}) so the widget handlers and the
+# App dispatch are tested headlessly, deterministically.
+import tui
+
+results = [0, 0]
+
+def expect(name, actual, expected):
+    if actual == expected:
+        results[0] = results[0] + 1
+    else:
+        print("FAIL:", name, "expected", expected, "got", actual)
+        results[1] = results[1] + 1
+
+def expect_true(name, cond):
+    if cond:
+        results[0] = results[0] + 1
+    else:
+        print("FAIL:", name, "expected truthy")
+        results[1] = results[1] + 1
+
+def mouse(action, x, y, button):
+    return {"type": "mouse", "action": action, "button": button, "x": x, "y": y}
+
+tui.init()
+
+# ---- tui.mouse(on) is callable in headless (no-op) ---------------------
+tui.mouse(True)
+expect_true("tui.mouse no-op headless", True)
+
+# ---- Checkbox -----------------------------------------------------------
+import ui_kit as ui
+
+cb = ui.Checkbox(2, 3, "auto", False)
+expect("checkbox width", cb.w, 8)
+cb.draw()
+rows = tui.screen_text().split("\n")
+expect("checkbox unchecked", rows[3][2:5], "[ ]")
+cb.focused = True
+expect_true("checkbox space toggles", cb.handle({"key": " ", "ctrl": False}))
+expect("checkbox now checked", cb.checked, True)
+cb.draw()
+rows = tui.screen_text().split("\n")
+expect("checkbox drawn checked", rows[3][2:5], "[x]")
+expect_true("checkbox click toggles", cb.handle(mouse("click", 3, 3, 0)))
+expect("checkbox click unchecked", cb.checked, False)
+expect_true("checkbox click outside ignored",
+            cb.handle(mouse("click", 60, 20, 0)) == False)
+expect("still unchecked", cb.checked, False)
+cb.handle({"key": "Enter", "ctrl": False})
+expect("enter toggles", cb.checked, True)
+
+# ---- RadioGroup ---------------------------------------------------------
+rg = ui.RadioGroup(2, 6, ["red", "green", "blue"], 0)
+expect("radio width fits longest", rg.w, 9)
+expect("radio first", rg.current(), "red")
+rg.focused = True
+rg.handle({"key": "Down", "ctrl": False})
+expect("radio down", rg.current(), "green")
+rg.handle({"key": "End", "ctrl": False})
+expect("radio end", rg.current(), "blue")
+rg.handle({"key": "Down", "ctrl": False})
+expect("radio clamps", rg.current(), "blue")
+picked = [None]
+def on_pick(g):
+    picked[0] = g.current()
+rg.on_select = on_pick
+rg.handle({"key": "Enter", "ctrl": False})
+expect("radio enter selects", picked[0], "blue")
+rg.handle({"key": "Home", "ctrl": False})
+expect("radio home", rg.current(), "red")
+rg.draw()
+rows = tui.screen_text().split("\n")
+expect("radio marker", rows[6][2:5], "(o)")
+
+# the radio mouse: the click on the row 1 selects "green"
+expect_true("radio mouse row click", rg.handle(mouse("click", 5, 7, 0)))
+expect("radio mouse selects", rg.current(), "green")
+expect("radio on_select fired", picked[0], "green")
+expect_true("radio mouse outside ignored",
+            rg.handle(mouse("click", 5, 20, 0)) == False)
+
+# ---- Button mouse -------------------------------------------------------
+clicks = [0]
+def hit(b):
+    clicks[0] = clicks[0] + 1
+btn = ui.Button(4, 12, 8, "go", hit)
+btn.focused = True
+expect_true("button mouse click", btn.handle(mouse("click", 6, 12, 0)))
+expect("button clicked", clicks[0], 1)
+expect_true("button mouse release ignored",
+            btn.handle(mouse("release", 6, 12, 0)) == False)
+expect("still 1 click", clicks[0], 1)
+expect_true("button mouse outside ignored",
+            btn.handle(mouse("click", 60, 3, 0)) == False)
+expect("clicks unchanged", clicks[0], 1)
+
+# ---- List mouse ---------------------------------------------------------
+lst = ui.List(4, 14, 10, 3, ["a", "b", "c"])
+lst.focused = True
+sel = [None]
+def on_sel(l):
+    sel[0] = l.current()
+lst.on_select = on_sel
+expect_true("list mouse row 2", lst.handle(mouse("click", 5, 16, 0)))
+expect("list row selected", lst.current(), "c")
+expect("list select fired", sel[0], "c")
+
+# ---- App mouse dispatch through nested panels ---------------------------
+app = ui.App("mouse")
+p = app.add(ui.Panel(0, 0, 40, 20, "root"))
+inner = p.add(ui.Panel(1, 1, 20, 12, "inner"))
+nbtn = inner.add(ui.Button(3, 5, 8, "press", hit))
+ncb = inner.add(ui.Checkbox(3, 7, "opt", False))
+nrg = inner.add(ui.RadioGroup(3, 9, ["x", "y"], 0))
+
+app.run([], 2)   # primes the tree + the focus
+# the click on the button through the two panels: the focus moves + fires
+app._mouse(mouse("click", 5, 5, 0))
+expect("dispatch clicks nested button", clicks[0], 2)
+expect_true("click focuses button", app.focused_widget() == nbtn)
+# the click on the checkbox: focuses + toggles
+app._mouse(mouse("click", 4, 7, 0))
+expect("dispatch toggles nested checkbox", ncb.checked, True)
+expect_true("click focuses checkbox", app.focused_widget() == ncb)
+# the click on empty space: no crash, no focus change
+app._mouse(mouse("click", 38, 19, 0))
+expect_true("empty click keeps focus", app.focused_widget() == ncb)
+# the scroll: ignored by dispatch
+app._mouse(mouse("scroll", 5, 5, 0))
+expect("scroll does nothing", clicks[0], 2)
+
+print("=========================================")
+print("Passed:", results[0], "Failed:", results[1])
+if results[1] > 0:
+    print("TEST SUITE FAILED")
+else:
+    print("ALL TESTS PASSED")
