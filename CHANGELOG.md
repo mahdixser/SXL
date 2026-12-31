@@ -4,88 +4,58 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
-## [1.47.0] - 2026-12-31 (beta) (JIT speed work: native dynamic arithmetic and typed-list stores)
+## [1.47.0] - 2026-12-31 (beta) (stability release: the honest pull-back)
 
 ### Changed
-- **Native dynamic arithmetic (`BIN_DYN`).** The JIT no longer falls back to
-  the interpreter for every dynamic operation: int ADD/SUB/MUL compile to one
-  instruction with a `JO` overflow site (the v1.39.0 deopt contract - the
-  evaluator re-runs the op with exact bigint semantics), and every INT/FLOAT
-  mix of ADD/SUB/MUL/DIV compiles to SSE2 (`cvtsi2sd` +
-  `addsd`/`subsd`/`mulsd`/`divsd`), with DIV escaping to the helper when the
-  divisor compares equal to zero (SXL raises `ZeroDivisionError` for int 0
-  AND float 0.0). Every other op/type shape still falls back to
-  `sxl_rt_arith`, the exact-semantics authority.
-- **Native typed-list stores (`SET_LIST_I/F/O`).** Typed-list assignment no
-  longer round-trips through the shared op helper: the fast path retains the
-  new value (obj kinds, `SXL_REF_IMMORTAL` guarded), releases the old element
-  (kind-guarded, memory-form dec, free-at-zero), stores the box inline, and
-  keeps the flat i64 mirror truthful - an inline `flat[idx] = payload` for
-  INT/BOOL stores within `flat_cap`, a `SXH_FLAT_KILL` helper call
-  otherwise. Retain-before-release makes `xs[i] = xs[j]` self-alias stores
-  safe exactly like the VM. `SXH_FLAT_KILL` is plumbed through
-  `aot_reloc.h`, the JIT helper resolver and the AOT boot table.
-- **Hot-loop environment flags are cached once per process** (`SXL_FF`,
-  `SXL_VMSP`, `SXL_TD`, `SXL_NO_TIER`, `SXL_OSR`, `SXL_VMTRACE`): `getenv`
-  scans the whole environ block on every call, and `frame_free` plus the
-  `OP_LT_I` trace paid that per frame / per compare. `SXL_ARITH_DEBUG` is
-  cached the same way.
+- **The native JIT arithmetic/store work was pulled from this beta after
+  post-release verification.** Cross-checking against v1.45.0 while
+  preparing the public drop showed that the native `BIN_DYN` fast path
+  routes every INT→BIG promotion through the interpreter fallback, whose
+  frame-slot release path leaks roughly 2.1 GB per 1M promoted operations
+  - the speedtest popcount/loop_lcg/wordcount legs died OOM (exit -9,
+  3.4 GB RSS). The probe loop (`state = next(state)` over an LCG) leaked
+  2.2 GB at n=1M on the beta build and runs in 7 MB on this one. The
+  v1.45.0-known-good JIT emitter ships instead; the native paths return
+  in 1.48 once the slot-release discipline is fixed. The annotated
+  commit stays in git history.
+- **What this beta still carries on top of v1.45.0:**
+  - the per-process environment-flag cache (`SXL_FF`, `SXL_VMSP`,
+    `SXL_TD`, `SXL_NO_TIER`, `SXL_OSR`, `SXL_VMTRACE`, `SXL_ARITH_DEBUG`):
+    `getenv` scans the whole environ on every call and `frame_free` plus
+    the `OP_LT_I` trace paid it per frame / per compare (popcount 6.5s →
+    2.3s at 5M iterations);
+  - `sxl_rt_list_set` actually releases the old element now
+    (retain-before-release, `xs[i] = xs[j]` self-alias safe, matching the
+    documented contract);
+  - three machine-code refcount corrections re-applied on the v1.45
+    emitter: the `SXL_REF_IMMORTAL`-guarded memory-form element retain in
+    `emit_get_list_obj` (the old register-form `inc r11` never touched a
+    refcount and corrupted the container pointer) and two memory-form
+    `dec` sites (a register-form dec never moves a refcount);
+  - `SXH_FLAT_KILL` plumbed through `aot_reloc.h`, the JIT helper
+    resolver and the AOT boot table, ready for the 1.48 native stores.
+- **Known limitation (pre-existing at v1.45.0, documented):** untyped
+  int×int overflow under the JIT wraps silently - typed functions, the
+  evaluator (`--no-vm`) and AOT promote to exact bigints. The per-op
+  exact promotion rework is the 1.48 headline.
 - **The release source ships comment-free** (beta drop request): every
-  comment was removed from the tracked `.c`/`.h` sources by a string-aware
-  stripper (verified idempotent, zero comment starts remain, byte-identical
-  test results before and after). The annotated history stays in git. The
-  sweep was then completed over the remaining code files - the Makefile and
-  every tracked `.py`/`.sh` script (benchmarks, packaging, speedtest) - with
-  shebangs preserved, and the stale `1.40.0` version refs in the Makefile
-  and the packaging README were aligned to `1.47.0` - the version string itself stays plain, the beta label lives beside it (release tag `v1.47.0-beta`), not inside it.
+  comment removed from the tracked `.c`/`.h` sources, the Makefile and
+  every tracked `.py`/`.sh` script by a string-aware stripper (shebangs
+  preserved), and the stale `1.40.0` version refs aligned to `1.47.0`.
+  The version string is plain `1.47.0`; `beta` is the release label
+  beside it (tag `v1.47.0-beta`).
 
 ### Fixed
-- **The flat-mirror store bug.** The first native store emitter bypassed the
-  mirror maintenance that `sxl_rt_list_set` performs, so a typed store
-  followed by a fast typed read returned the stale pre-store value under
-  `--jit`. The native emitter now maintains the mirror inline or kills it.
-- **`emit_get_list_obj`'s retain was a REGISTER-form `inc r11`** (`FF /0`
-  with mod=3): it never touched any refcount and corrupted the container
-  pointer register instead. It is now the `SXL_REF_IMMORTAL`-guarded
-  memory-form increment of the element pointer - the same dance the VM's
-  `frame_load_obj` does.
-- **Two register-form `dec rcx` sites** (same `FF /1` mod=3 bug family): the
-  old-element release in the native paths now decrements the refcount in
-  memory, so release-to-zero actually frees.
-- **`sxl_rt_list_set` leaked the old element**: the header contract says
-  "releases old" but the body only retained the new value. It releases now
-  (retain-before-release), and the tree-walker's compensating explicit
-  pre-release was removed before it could become a double-free.
-- **Four machine-code emitter bugs found by the five-backend matrix and the
-  JIT dumps while landing the native paths** (any one of them would have
-  shipped silently): a `jmp rel8` skipping 8 bytes of a 10-byte `movsd`
-  block; two operand-selector `je +10` that landed on the trailing `jmp`
-  instead of the `movsd` (the FLOAT path executed with a stale xmm register
-  - `v * 4` returned 0.0); a stray disp8 byte after a `mod=0` /
-  SIB-base=`rsp` `movsd` that executed as code (segfault one byte past the
-  park store); and the mirror-update capacity compare clobbering the INT
-  payload register (`xs[0] = 3` read back `2*flat_cap` - 16 and 262144 in
-  the repro), fixed with correctly REX.R/B-encoded r10 forms.
+- **JIT-mode memory blow-up on bigint-heavy loops** (the pull-back above):
+  probe loop 2.2 GB → 7 MB RSS at n=1M, popcount OOM-killed → 7 MB RSS
+  and 2.3s at 5M iterations, checksums byte-identical with C/Rust/CPython.
+- **`sxl_rt_list_set` leaked the old element** (see above).
 
-### Verified
-- `make test`: 126 PASS, exit 0 - evaluator / VM (opt 0+2) / JIT byte-
-  identical, and the AOT native output byte-identical - run twice, before
-  AND after the comment strip.
-- JIT == VM byte-identical on focused probes: overflow deopt (the v1.45
-  suite's test_v145_overflow covers the JO deopt path), float/int dynamic
-  arithmetic, typed-list stores including the flat mirror, bigint cold-path
-  arithmetic.
-- ASan over the probe and regression set: no use-after-free, no
-  double-free; the LeakSanitizer report is the pre-existing
-  process-lifetime set (globals, registry, IR, JIT code pool) and appears
-  on the evaluator path too.
-
-### Known (beta)
-- The vs-Rust speedtest matrix has NOT been re-measured for this build; the
-  `benchmarks/speedtest/results.csv` numbers predate the native paths.
-  The kvparse/httpparse timeouts and the hashmap checksum mismatch from the
-  v1.45.0 baseline are still open.
-- Beta means the tag says so: expect rough edges.
+### Verification
+- clean build; `make test` exit 0 (95 PASS, no FAIL)
+- popcount/probe checksums byte-identical with the C, C++, Rust and
+  CPython implementations
+- AOT-clean parity leg byte-identical with the JIT run (13/13 checks)
 
 ## [1.40.0] - 2026-12-26 (part 8 - side effects happen exactly once)
 
