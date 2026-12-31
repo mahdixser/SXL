@@ -1,21 +1,110 @@
-MIT License
+SX LANG PUBLIC SOURCE LICENSE (SXL-PSL 1.0)
 
-Copyright (c) 2026 SX Lang Contributors
+Copyright (c) 2026 XserGod & SX Team. All rights reserved.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+This license governs the SX Lang (SXL) compiler, runtime, standard
+library, documentation and all other source files in this repository.
+By using, modifying or redistributing any part of this project you
+accept every term below.
 
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
+--------------------------------------------------------------------
+1. WHAT YOU MAY DO
+--------------------------------------------------------------------
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
+1.1  USE - You may download, build, install and use SXL for any
+     personal, educational, research or commercial purpose.
+
+1.2  STUDY & MODIFY - You may read the source, study it, and make any
+     edits, experiments, patches and research modifications to your
+     local copy. Research, learning and experimentation are explicitly
+     encouraged.
+
+1.3  CONTRIBUTE - You may submit your changes to the official
+     repository (pull requests). Once accepted, they become part of
+     SXL under this same license, credited to their author.
+
+1.4  SHARE - You may redistribute SXL, in original or modified form,
+     ONLY under ALL of the conditions in section 2.
+
+--------------------------------------------------------------------
+2. WHAT YOU MUST NOT DO (HARD LIMITS)
+--------------------------------------------------------------------
+
+2.1  NO REBRANDING - You must NEVER publish, distribute or present
+     SXL or any modified version of its source code under your own
+     name, your own project name, or any name other than
+     "SX Lang (SXL)".
+
+2.2  NO OWNERSHIP CLAIM - Regardless of how much you change the
+     source - even if your modifications exceed 50%, 80%, or 99% of
+     the code - the original authorship of XserGod & SX Team is never
+     transferable. You may not claim, imply, or allow others to
+     believe that you are the author, creator, or owner of the
+     language, its compiler, its runtime, or its source code.
+
+2.3  ATTRIBUTION MUST SURVIVE - Every copy or derived version you
+     share must retain, unmodified:
+       a) this license text in full;
+       b) the copyright line "Copyright (c) 2026 XserGod & SX Team";
+       c) a prominent statement that the original project is SX Lang
+          (SXL) by XserGod & SX Team, together with the official
+          repository link;
+       d) a clear notice describing, in reasonable detail, what you
+          changed relative to the original.
+
+2.4  NO ATTRIBUTION STRIPPING - You must not remove, alter, obscure
+     or weaken any copyright, credit, license or authorship notice
+     contained in the source, the binaries, the documentation, or the
+     runtime output.
+
+2.5  You may describe your modifications as "a fork/derivative/patch
+     of SX Lang (SXL)" - you may NOT describe them as an independent
+     language or a new project built "from scratch".
+
+--------------------------------------------------------------------
+3. WHAT YOU MUST DO WHEN SHARING
+--------------------------------------------------------------------
+
+3.1  Same license: your modified version carries this exact license
+     (SXL-PSL) - no relicensing under MIT, GPL, Apache, BSD,
+     proprietary terms or any other license.
+
+3.2  Source transparency: if you share binaries, you must offer the
+     complete corresponding modified source on the same terms.
+
+3.3  No misleading endorsement: nothing in your distribution may
+     suggest that XserGod & SX Team endorse your modified version.
+
+--------------------------------------------------------------------
+4. WARRANTY AND LIABILITY
+--------------------------------------------------------------------
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OF OTHER DEALINGS IN THE
+SOFTWARE.
+
+--------------------------------------------------------------------
+5. CONTACT
+--------------------------------------------------------------------
+
+Questions, contributions and usage problems:
+
+  Discord : https://discord.gg/7xFkMg6apF  (StarX Development Official)
+  Creator : XserGod & SX Team
+
+If you want to use SXL in a way this license does not clearly allow,
+ask us on Discord first - we are friendly and reasonable.
+
+--------------------------------------------------------------------
+SUMMARY (non-binding, the full text above is the law)
+
+  - Research, study, modification: ALLOWED and encouraged.
+  - Sharing with attribution, same license, honest change notes: ALLOWED.
+  - Publishing the source under your own name: NEVER allowed,
+    no matter how much you edit it.
+--------------------------------------------------------------------
