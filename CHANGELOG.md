@@ -4,7 +4,7 @@ All notable changes to SX Lang are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
-## [1.47.0-beta] - 2026-12-31 (JIT speed work: native dynamic arithmetic and typed-list stores)
+## [1.47.0] - 2026-12-31 (beta) (JIT speed work: native dynamic arithmetic and typed-list stores)
 
 ### Changed
 - **Native dynamic arithmetic (`BIN_DYN`).** The JIT no longer falls back to
@@ -37,7 +37,7 @@ adheres to [Semantic Versioning](https://semver.org/).
   sweep was then completed over the remaining code files - the Makefile and
   every tracked `.py`/`.sh` script (benchmarks, packaging, speedtest) - with
   shebangs preserved, and the stale `1.40.0` version refs in the Makefile
-  and the packaging README were aligned to `1.47.0-beta`.
+  and the packaging README were aligned to `1.47.0` - the version string itself stays plain, the beta label lives beside it (release tag `v1.47.0-beta`), not inside it.
 
 ### Fixed
 - **The flat-mirror store bug.** The first native store emitter bypassed the

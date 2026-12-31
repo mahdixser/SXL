@@ -1,5 +1,5 @@
 
-VERSION := 1.47.0-beta
+VERSION := 1.47.0
 
 CC      ?= gcc
 CFLAGS  ?= -std=c17 -D_GNU_SOURCE -O2 -ffunction-sections -fdata-sections -Wall -Wextra -Wno-unused-parameter -Wno-unused-but-set-variable -Wno-unused-result -Wno-unused-function -Icompiler -Icompiler/lexer -Icompiler/ast -Icompiler/parser -Icompiler/semantic -Icompiler/codegen -Icompiler/ir -Icompiler/jit -Icompiler/core -Itools/sxl

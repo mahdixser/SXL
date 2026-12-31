@@ -19,7 +19,7 @@ typedef double   sxl_f64;
 #define SXL_VERSION_MAJOR 1
 #define SXL_VERSION_MINOR 32
 #define SXL_VERSION_PATCH 0
-#define SXL_VERSION_STRING "1.47.0-beta"
+#define SXL_VERSION_STRING "1.47.0"
 
 #define SXL_EXIT_OK        0
 #define SXL_EXIT_USAGE     1

@@ -1,4 +1,4 @@
-SXL 1.47.0-beta (SX Lang) — Setup
+SXL 1.47.0 (SX Lang) — Setup
 =============================
 
 Contents
@@ -8,12 +8,12 @@ Contents
   uninstall.sh standalone uninstaller
 
 Install
-  tar xzf sxl-1.47.0-beta-setup.tar.gz && cd sxl-1.47.0-beta-setup
+  tar xzf sxl-1.47.0-setup.tar.gz && cd sxl-1.47.0-setup
   sh install.sh                  # installs to ~/.local/bin
   sh install.sh /custom/prefix   # or anywhere
 
 Verify
-  sxl version                    # -> SXL 1.47.0-beta
+  sxl version                    # -> SXL 1.47.0
   sxl run examples/hello.sx
 
 Build a native executable (AOT)
