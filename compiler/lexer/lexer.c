@@ -1,19 +1,3 @@
-/*
- * SXL - Lexer implementation.
- *
- * See lexer.h for the design overview. This file is a single forward scan.
- * The tricky parts are:
- *
- *   - Indentation handling. At the start of each logical line we compute the
- *     current indentation in columns (tabs are not allowed as indentation -
- *     mixing tabs and spaces is a classic source of bugs, so we reject them
- *     with a clear error). We compare against an indent stack and emit zero
- *     or more INDENT/DEDENT tokens.
- *   - Implicit line continuation inside (), [] and {} brackets. While the
- *     bracket depth is > 0, newlines are skipped rather than emitted.
- *   - String escape decoding. We decode the common escapes here so the
- *     parser and evaluator never see a backslash.
- */
 #include "lexer.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,9 +15,9 @@ typedef struct {
 
     int  indent_stack[256];
     int  indent_top;
-    int  paren_depth;       /* (), [], {} combined depth */
-    bool at_line_start;     /* true if next char begins a logical line */
-    bool pending_newline;   /* emit a NEWLINE before next INDENT/DEDENT? */
+    int  paren_depth;
+    bool at_line_start;
+    bool pending_newline;
 
     SxlTokenArray *out;
     char          *error;
@@ -71,10 +55,7 @@ static bool is_ident(char c) {
     return is_ident_start(c) || (c >= '0' && c <= '9');
 }
 
-/* Map an identifier to a keyword token kind, or T_NAME if it is not a
- * reserved word. */
 static SxlTokKind keyword_lookup(const char *s, size_t n) {
-    /* A small table-driven lookup keeps this O(n) but with tiny n. */
     static const struct { const char *kw; SxlTokKind k; } table[] = {
         {"True", T_TRUE}, {"False", T_FALSE}, {"None", T_NONE},
         {"and", T_AND}, {"or", T_OR}, {"not", T_NOT},
@@ -97,21 +78,17 @@ static SxlTokKind keyword_lookup(const char *s, size_t n) {
     return T_NAME;
 }
 
-/* Decode a string literal starting at lx->pos (which points at the opening
- * quote). Writes the decoded bytes into a fresh heap buffer and stores it on
- * the emitted token. Supports both ' and " and triple-quoted forms. */
 static void lex_string(Lexer *lx) {
-    char quote = advance(lx); /* consume opening quote */
+    char quote = advance(lx);
     bool triple = (peek(lx) == quote && peek2(lx) == quote);
     if (triple) { advance(lx); advance(lx); }
 
-    /* We grow a buffer as we decode. */
     size_t cap = 16, len = 0;
     char *buf = malloc(cap);
 
     while (true) {
         char c = peek(lx);
-        if (c == '\r') { advance(lx); continue; } /* normalize CRLF sources */
+        if (c == '\r') { advance(lx); continue; }
         if (c == '\0') { lex_error(lx, "Unterminated string literal"); free(buf); return; }
         if (!triple && c == '\n') { lex_error(lx, "Unterminated string literal"); free(buf); return; }
         if (c == quote) {
@@ -149,7 +126,6 @@ static void lex_string(Lexer *lx) {
                     break;
                 }
                 case 'u': {
-                    /* Decode 4 hex digits into a UTF-8 sequence. */
                     char hex[5];
                     for (int i = 0; i < 4; i++) hex[i] = advance(lx);
                     hex[4] = 0;
@@ -167,8 +143,8 @@ static void lex_string(Lexer *lx) {
                     }
                     continue;
                 }
-                case '\n': continue; /* line continuation */
-                case '\r': continue; /* CRLF line continuation */
+                case '\n': continue;
+                case '\r': continue;
                 default: dec = e; break;
             }
             if (len + 1 >= cap) { cap *= 2; buf = realloc(buf, cap); }
@@ -188,19 +164,13 @@ static void lex_string(Lexer *lx) {
     push_tok(lx, t);
 }
 
-/* Lex an f-string template. Called with lx positioned on the `f` prefix and
- * the opening quote directly ahead. The template text is stored RAW (escapes
- * and {{ / }} untouched); the parser splits it into literal parts and
- * embedded expressions. */
 static void lex_fstring(Lexer *lx) {
-    /* NOTE: the `f` prefix has already been consumed by the identifier
-     * scanner; lx sits on the opening quote. */
-    char quote = advance(lx);  /* consume opening quote */
+    char quote = advance(lx);
     size_t cap = 32, len = 0;
     char *buf = malloc(cap);
     while (true) {
         char c = peek(lx);
-        if (c == '\r') { advance(lx); continue; } /* normalize CRLF sources */
+        if (c == '\r') { advance(lx); continue; }
         if (c == '\0' || c == '\n') {
             lex_error(lx, "Unterminated f-string literal");
             free(buf);
@@ -208,7 +178,6 @@ static void lex_fstring(Lexer *lx) {
         }
         if (c == quote) { advance(lx); break; }
         if (c == '\\') {
-            /* keep escapes raw for the parser's literal parts */
             if (len + 2 >= cap) { cap *= 2; buf = realloc(buf, cap); }
             buf[len++] = advance(lx);
             if (peek(lx) == '\0') break;
@@ -228,7 +197,6 @@ static void lex_fstring(Lexer *lx) {
     push_tok(lx, t);
 }
 
-/* Parse a numeric literal. Handles int (dec/hex/bin/oct) and float. */
 static void lex_number(Lexer *lx) {
     size_t start = lx->pos;
     bool is_float = false;
@@ -270,7 +238,6 @@ static void lex_number(Lexer *lx) {
         return;
     }
 
-    /* Decimal int or float. */
     while (isdigit(peek(lx)) || peek(lx) == '_') advance(lx);
     if (peek(lx) == '.' && !is_ident_start(peek2(lx))) {
         is_float = true;
@@ -283,7 +250,6 @@ static void lex_number(Lexer *lx) {
         if (peek(lx) == '+' || peek(lx) == '-') advance(lx);
         while (isdigit(peek(lx))) advance(lx);
     }
-    /* type suffixes: ignore i32/i64 etc as a hint (parsed by type checker) */
     size_t end = lx->pos;
     char *tmp = malloc(end - start + 1);
     size_t j = 0;
@@ -297,10 +263,6 @@ static void lex_number(Lexer *lx) {
         t.kind = T_FLOAT;
         t.fval = strtod(tmp, NULL);
     } else {
-        /* v1.37.0-wip: an integer literal that does not fit i64 becomes a
-         * big-integer token - the digit text rides in str (like T_STRING,
-         * owned by the token array) and the parser stores it verbatim.
-         * Python-parity: 1267650600228229401496703205376 is an exact int. */
         errno = 0;
         sxl_i64 v = strtoll(tmp, NULL, 10);
         if (errno == ERANGE) {
@@ -317,10 +279,7 @@ static void lex_number(Lexer *lx) {
     push_tok(lx, t);
 }
 
-/* Process the whitespace and comments at the start of a logical line, and
- * emit any INDENT/DEDENT tokens needed. Returns false on error. */
 static bool handle_line_start(Lexer *lx) {
-    /* Count indentation columns. Only spaces are allowed for indentation. */
     int indent = 0;
     while (true) {
         char c = peek(lx);
@@ -330,10 +289,8 @@ static bool handle_line_start(Lexer *lx) {
             return false;
         } else break;
     }
-    /* Blank line or comment-only line: skip without affecting indent state. */
     char c = peek(lx);
     if (c == '\n' || c == '\r' || c == '\0' || c == '#') {
-        /* consume rest of line */
         while (peek(lx) && peek(lx) != '\n') advance(lx);
         return true;
     }
@@ -383,7 +340,6 @@ SxlLexResult sxl_lex(const char *source, const char *file_name) {
             if (!handle_line_start(&lx)) break;
             lx.at_line_start = false;
             if (lx.pos >= lx.len) break;
-            /* handle_line_start may have consumed a blank/comment line */
             char c = peek(&lx);
             if (c == '\n') { advance(&lx); lx.at_line_start = true; continue; }
             if (c == '\0') break;
@@ -392,7 +348,6 @@ SxlLexResult sxl_lex(const char *source, const char *file_name) {
 
         char c = peek(&lx);
 
-        /* Skip spaces, tabs and CR between tokens (CR: CRLF sources). */
         if (c == ' ' || c == '\t' || c == '\r') { advance(&lx); continue; }
         if (c == '#') {
             while (peek(&lx) && peek(&lx) != '\n') advance(&lx);
@@ -405,7 +360,6 @@ SxlLexResult sxl_lex(const char *source, const char *file_name) {
         if (c == '\n') {
             advance(&lx);
             if (lx.paren_depth == 0) {
-                /* emit NEWLINE only if last token is not already NEWLINE/INDENT/DEDENT */
                 size_t n = lx.out->count;
                 if (n > 0) {
                     SxlTokKind k = lx.out->items[n-1].kind;
@@ -421,7 +375,6 @@ SxlLexResult sxl_lex(const char *source, const char *file_name) {
             continue;
         }
 
-        /* Line continuation: backslash-newline. */
         if (c == '\\') { advance(&lx); continue; }
 
         SxlLoc loc = SXL_LOC_HERE(lx.file, lx.line, lx.col);
@@ -434,7 +387,6 @@ SxlLexResult sxl_lex(const char *source, const char *file_name) {
             size_t s = lx.pos;
             while (is_ident(peek(&lx))) advance(&lx);
             size_t n = lx.pos - s;
-            /* f-string prefix: f"..." or f'...' */
             if (n == 1 && (peek(&lx) == '"' || peek(&lx) == '\'')) {
                 lex_fstring(&lx);
                 continue;
@@ -452,12 +404,8 @@ SxlLexResult sxl_lex(const char *source, const char *file_name) {
             continue;
         }
 
-        /* Operators and punctuation. */
         char nx = peek2(&lx);
         #define TT(kk) do { SxlToken t = {0}; t.kind = (kk); t.loc = loc; push_tok(&lx, t); } while (0)
-        /* TT2 emits a two-character token and continues the main for-loop.
-         * We use a plain block (not do-while) so `continue` targets the
-         * enclosing for-loop rather than an inner do-while(0). */
         #define TT2(kk) { advance(&lx); advance(&lx); SxlToken t = {0}; t.kind = (kk); t.loc = loc; push_tok(&lx, t); continue; }
 
         switch (c) {
@@ -469,8 +417,6 @@ SxlLexResult sxl_lex(const char *source, const char *file_name) {
             case '}': advance(&lx); if (lx.paren_depth>0) lx.paren_depth--; TT(T_RBRACE); continue;
             case ',': advance(&lx); TT(T_COMMA); continue;
             case ':':
-                /* `::` used to lex as one token, but that breaks slices like
-                 * s[::-1]. Colons are now always single tokens. */
                 advance(&lx); TT(T_COLON); continue;
             case '.': advance(&lx); TT(T_DOT); continue;
             case ';': advance(&lx); TT(T_SEMI); continue;
@@ -499,10 +445,6 @@ SxlLexResult sxl_lex(const char *source, const char *file_name) {
                 if (nx == '>') TT2(T_ARROW);
                 advance(&lx); TT(T_MINUS); continue;
             case '*':
-                /* peek() is the CURRENT char, peek2() the NEXT one: after
-                 * consuming the first '*', the '=' check must use peek2()
-                 * (v1.34.0 fix - '**=' never lexed before, the '=' came
-                 * out as a separate T_ASSIGN and broke the parser). */
                 if (nx == '*') {
                     advance(&lx);
                     if (peek2(&lx) == '=') { advance(&lx); advance(&lx); TT(T_DSTAREQ); }
@@ -534,7 +476,6 @@ SxlLexResult sxl_lex(const char *source, const char *file_name) {
         #undef TT2
     }
 
-    /* Flush a final NEWLINE if needed, then DEDENT back to level 0. */
     if (!lx.error) {
         size_t n = lx.out->count;
         if (n > 0) {

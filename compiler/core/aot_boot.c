@@ -1,16 +1,3 @@
-/* ---- v1.12.0 Phase A: AOT boot loader ----
- *
- * `sxl build` appends a payload (native code + serialized program image)
- * to this template executable. At startup the template detects the
- * payload, rebuilds the IR registry from the image, applies the code
- * relocations against the rebuilt addresses (W^X: map RW, patch, then
- * mprotect RX), and calls the entry function through the exact same
- * frame machinery `sxl run` uses.
- *
- * This file is part of the prebuilt toolchain runtime: it contains no
- * per-program generated code of any kind. The user's program exists here
- * only as already-compiled machine bytes, produced by the shared code
- * generator in compiler/jit/jit.c. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,7 +15,6 @@
 #include "../ir/ir.h"
 #include "../ir/aot_reloc.h"
 
-/* mirrors ir/vm.c's registry (exported there) */
 extern IrFunc **g_ir_registry;
 extern int      g_ir_registry_n;
 void sxl_vm_registry_reset(void);
@@ -39,12 +25,6 @@ SxlValue sxl_vm_call(IrFunc *fn, SxlValue *args, int n_args,
 
 static int g_verbose = 0;
 
-/* ---- payload discovery ----
- * The trailer sits at the very end of the file: magic, payload offset,
- * payload length. Everything between the ELF image and the trailer is
- * the payload proper. Appending data after the last PT_LOAD segment is
- * ignored by the kernel's ELF loader, so the template stays a perfectly
- * normal executable. */
 static int read_self(unsigned char **out, size_t *out_len) {
     unsigned char pathbuf[4096];
     ssize_t n = readlink("/proc/self/exe", (char *)pathbuf, sizeof(pathbuf) - 1);
@@ -83,15 +63,12 @@ int sxl_aot_try_run_appended(void) {
     const unsigned char *code = file + tr.payload_off + sizeof(ph);
     const unsigned char *image = code + ph.code_len;
     const unsigned char *srcb = image + ph.image_len;
-    /* v1.15.0: code_len == 0 is legal - a program whose every function is
-     * interpret-only (try/except) ships image only. */
     if (ph.image_len == 0 ||
         sizeof(ph) + ph.code_len + ph.image_len + ph.src_len != tr.payload_len) { free(file); return -2; }
 
     return sxl_aot_run_payload(code, ph.code_len, image, ph.image_len, srcb, ph.src_len);
 }
 
-/* ---- image reader ---- */
 typedef struct { const unsigned char *p; size_t n, at; } Rd;
 static int rd_take(Rd *r, void *out, size_t n) {
     if (r->at + n > r->n) return -1;
@@ -111,7 +88,6 @@ static int rd_str(Rd *r, char **out) {
     return 0;
 }
 
-/* runs the payload; returns the process exit code */
 int sxl_aot_run_payload(const unsigned char *code, size_t code_len,
                         const unsigned char *image, size_t image_len,
                         const unsigned char *srcb, uint32_t src_len) {
@@ -124,8 +100,6 @@ int sxl_aot_run_payload(const unsigned char *code, size_t code_len,
         return 3;
     }
 
-    /* W^X: map RW, patch, then flip to RX before anything executes.
-     * code_len == 0 (all-interpret payload) skips the mapping entirely. */
     size_t mapped = (code_len + 4095) & ~(size_t)4095;
     void *mem = NULL;
     if (code_len > 0) {
@@ -134,7 +108,6 @@ int sxl_aot_run_payload(const unsigned char *code, size_t code_len,
         memcpy(mem, code, code_len);
     }
 
-    /* ---- rebuild the IR registry from the image ---- */
     sxl_vm_registry_reset();
     sxl_vm_stats_reset();
     IrFunc **fns = calloc((size_t)ih.n_fns, sizeof(IrFunc *));
@@ -188,7 +161,7 @@ int sxl_aot_run_payload(const unsigned char *code, size_t code_len,
                 char *s = malloc((size_t)slen + 1);
                 if (!s || (slen && rd_take(&r, s, slen) != 0)) goto corrupt;
                 s[slen] = 0;
-                fn->consts[k] = sxl_rt_make_string(s, slen);  /* immortal pool */
+                fn->consts[k] = sxl_rt_make_string(s, slen);
                 free(s);
             } else if (kind == VAL_BOOL) {
                 uint32_t bv;
@@ -215,14 +188,12 @@ int sxl_aot_run_payload(const unsigned char *code, size_t code_len,
             fn->builtins[k].name = bn;
             fn->builtins[k].fn = sxl_rt_builtin_lookup(bn);
         }
-        /* v1.14.0 closures: hidden capture params (image version 2) */
         int32_t n_caps;
         if (rd_i32(&r, &n_caps) != 0 || n_caps < 0) goto corrupt;
         fn->n_caps = n_caps;
         fn->caps_name_idx = calloc((size_t)(n_caps ? n_caps : 1), sizeof(s32));
         for (s32 k = 0; k < n_caps; k++)
             if (rd_i32(&r, &fn->caps_name_idx[k]) != 0) goto corrupt;
-        /* v1.14.0 default parameters (image version 3) */
         fn->param_has_default = calloc((size_t)(fn->n_params ? fn->n_params : 1), 1);
         fn->param_defaults = calloc((size_t)(fn->n_params ? fn->n_params : 1), sizeof(SxlValue));
         for (s32 p = 0; p < fn->n_params; p++) {
@@ -250,14 +221,11 @@ int sxl_aot_run_payload(const unsigned char *code, size_t code_len,
             }
         }
         fns[idx] = fn;
-        code_off[idx] = 0;   /* resolved in the pass below */
+        code_off[idx] = 0;
     }
 
-    /* map fns into the registry (order == image order == compile order) */
     for (int idx = 0; idx < ih.n_fns; idx++) sxl_vm_registry_add(fns[idx]);
 
-    /* debug: dump the rebuilt IR for byte-level comparison with the
-     * compiler's own dump (SXL_AOT_IRDump + SXL_AOT_VERBOSE) */
     if (getenv("SXL_AOT_IRDump")) {
         for (int idx = 0; idx < ih.n_fns; idx++) {
             IrFunc *fn = fns[idx];
@@ -272,7 +240,6 @@ int sxl_aot_run_payload(const unsigned char *code, size_t code_len,
         }
     }
 
-    /* ---- apply relocations ---- */
     uint32_t n_relocs;
     if (rd_u32(&r, &n_relocs) != 0) goto corrupt;
     for (uint32_t ri = 0; ri < n_relocs; ri++) {
@@ -282,7 +249,6 @@ int sxl_aot_run_payload(const unsigned char *code, size_t code_len,
         switch (rel.kind) {
             case PREF_HELPER: {
                 static const void *tbl[SXH_MAX] = { 0 };
-                /* resolved via weak externs below - see helper table */
                 extern int sxl_jit_step(SxlVmFrame *, IrFunc *, SxlScope *, bool *, SxlLoc *, int);
                 extern int sxl_jit_op(SxlVmFrame *, IrInstr *, IrFunc *, SxlScope *, SxlLoc *, bool *);
                 extern int sxl_jit_call_user(SxlVmFrame *, int, IrFunc *, int, int, SxlScope *, SxlLoc *, bool *);
@@ -305,11 +271,11 @@ int sxl_aot_run_payload(const unsigned char *code, size_t code_len,
                     tbl[SXH_BOX_I] = (const void *)sxl_jit_box_i;
                     tbl[SXH_BOX_F] = (const void *)sxl_jit_box_f;
                     tbl[SXH_BOX_NONE] = (const void *)sxl_jit_box_none;
-extern void sxl_jit_ovf_mark(void);   /* v1.39.0 */
+extern void sxl_jit_ovf_mark(void);
                     tbl[SXH_RET_OBJ] = (const void *)sxl_jit_ret_obj;
                     tbl[SXH_REL_ZERO] = (const void *)sxl_rt_release_assume_zero;
                     tbl[SXH_OVF] = (const void *)sxl_jit_ovf_mark;
-extern void sxl_rt_flat_kill(SxlObject *o);   /* v1.47.0-wip: native SET_LIST mirror kill */
+extern void sxl_rt_flat_kill(SxlObject *o);
                     tbl[SXH_FLAT_KILL] = (const void *)sxl_rt_flat_kill;
                     inited = 1;
                 }
@@ -335,13 +301,9 @@ extern void sxl_rt_flat_kill(SxlObject *o);   /* v1.47.0-wip: native SET_LIST mi
                     ri, n_relocs, rel.patch_off, rel.kind, rel.a);
     }
 
-    /* function entry points into the code buffer */
-    int force_interp = getenv("SXL_AOT_INTERP") != NULL;   /* debug: run all fns interpreted */
+    int force_interp = getenv("SXL_AOT_INTERP") != NULL;
     for (int idx = 0; idx < ih.n_fns; idx++)
         if (fns[idx]) fns[idx]->jit_entry = NULL;
-    /* offsets: 0xFFFFFFFF marks an interpret-only function (try/except -
-     * the interpreter owns the handler stack and error unwind); anything
-     * else is the byte offset of the function's native entry. */
     {
         int32_t n_offs;
         if (rd_i32(&r, &n_offs) != 0 || n_offs != ih.n_fns) goto corrupt;
@@ -369,11 +331,7 @@ extern void sxl_rt_flat_kill(SxlObject *o);   /* v1.47.0-wip: native SET_LIST mi
                 ih.n_fns, code_len, nr, ih.entry_idx);
     }
 
-    /* ---- run ---- */
     SxlScope *globals = sxl_rt_globals_init();
-    /* v1.14.0: bind every module fn as a globals value - the evaluator
-     * env_set's top-level defs, so first-class uses (apply(factorial, 6))
-     * must see them */
     for (int idx = 0; idx < ih.n_fns; idx++) {
         if (fns[idx] && fns[idx]->name && strcmp(fns[idx]->name, "__top__") != 0)
             sxl_rt_global_set(globals, fns[idx]->name, sxl_rt_make_ir_func_value(fns[idx]));
@@ -387,12 +345,7 @@ extern void sxl_rt_flat_kill(SxlObject *o);   /* v1.47.0-wip: native SET_LIST mi
     SxlValue result = sxl_vm_call(fns[ih.entry_idx], NULL, 0, globals, loc, &ok);
     (void)result;
 
-    /* v1.39.0: a typed i64 overflow deopts the call - re-run the whole
-     * program on the evaluator from the payload's source text, where the
-     * bigint promotion is exact. The partial run's output was buffered
-     * and discarded. */
     if (sxl_deopt_requested() && src_len > 0) {
-        /* the flag overrides a garbage error from the partial native run */
         ok = true;
         sxl_deopt_clear();
         char *srcc = malloc((size_t)src_len + 1);

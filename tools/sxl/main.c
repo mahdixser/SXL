@@ -1,11 +1,3 @@
-/*
- * SXL - Command-line entry point.
- *
- * Implements the SXL CLI: run, build, check, format, init, version, help and
- * the various subcommands. The execution path for v1.0.0 is the tree-walking
- * interpreter; `build` reports that ahead-of-time compilation is on the
- * roadmap.
- */
 #include "common.h"
 #include "../ir/aot_reloc.h"
 #include "../ir/ir.h"
@@ -42,9 +34,6 @@ void sxl_vm_registry_reset(void);
 #endif
 #include <time.h>
 
-/* Phase 5c: runtime arena allocator flag. Defined in eval.c. When set via
- * --arena, the runtime activates a process-wide scratch arena and reports
- * its statistics alongside the IR stats. */
 extern int sxl_arena_enabled;
 
 static void print_version(void) {
@@ -113,8 +102,6 @@ static void print_error(const char *kind, const char *file, SxlLoc loc, const ch
     fprintf(stderr, "%s\n", msg ? msg : "(no message)");
 }
 
-/* Error sink for the static type checker: prints one diagnostic per error,
- * in the same format as the lexer/parser/runtime errors. */
 static void typecheck_error_sink(const char *file, int line, const char *msg, void *ud) {
     (void)ud;
     SxlLoc loc = {0};
@@ -122,21 +109,12 @@ static void typecheck_error_sink(const char *file, int line, const char *msg, vo
     print_error("Type Error", file, loc, msg);
 }
 
-/* Run the static type checker over a parsed program. Returns the number of
- * errors found; 0 means the program is well-typed. When strict_types is false
- * this is a no-op, so existing dynamically-typed programs keep their behaviour
- * and their performance (the checker is never invoked). */
 static int run_typecheck(const SxlParseResult *pr, const char *file, bool strict_types) {
     if (!strict_types) return 0;
     if (!pr->program) return 0;
     return sxl_typecheck_program(pr->program, file, typecheck_error_sink, NULL);
 }
 
-/* Run the ownership / borrow checker (Phase 5, v1.7.0). Opt-in via
- * --borrow-check. Reports use-after-move, double-move, use-after-free and
- * double-free at compile time. Independent of --strict-types: a program can
- * be dynamically typed yet still borrow-checked. The error sink is shared
- * with the type checker so the output format is identical. */
 static int run_borrow_check(const SxlParseResult *pr, const char *file, bool borrow_check) {
     if (!borrow_check) return 0;
     if (!pr->program) return 0;
@@ -169,8 +147,6 @@ static int run_source_ex(const char *source, const char *file, bool verbose,
         sxl_lex_free(&lr);
         return SXL_EXIT_COMPILE;
     }
-    /* Static type checking (opt-in). Runs before evaluation so type errors
-     * are caught before any code executes. */
     if (strict_types) {
         if (verbose) fprintf(stderr, "[sxl] type-checking\n");
         int nerrs = run_typecheck(&pr, file, true);
@@ -214,7 +190,7 @@ static int cmd_run(int argc, char **argv) {
         else if (strcmp(argv[i], "--borrow-check") == 0) borrow_check = true;
         else if (strcmp(argv[i], "--arena") == 0) { sxl_arena_enabled = 1; sxl_ir_stats = 1; }
         else if (strcmp(argv[i], "--no-vm") == 0) sxl_vm_enabled = 0;
-        else if (strcmp(argv[i], "--jit") == 0) sxl_jit_enabled = 1;   /* v1.39.0: stats are opt-in via --ir-stats */
+        else if (strcmp(argv[i], "--jit") == 0) sxl_jit_enabled = 1;
         else if (strcmp(argv[i], "--no-jit") == 0) sxl_jit_enabled = 0;
         else if (strcmp(argv[i], "--ir-stats") == 0) sxl_ir_stats = 1;
         else if (strcmp(argv[i], "--ir-dump") == 0) sxl_ir_dump_flag = 1;
@@ -264,16 +240,12 @@ static int cmd_check(int argc, char **argv) {
     return rc;
 }
 
-/* v1.32.0: lex+parse a source string in one step (formatter self-check) */
 static SxlParseResult sxl_parse_from_source(const char *src, const char *file) {
     if (getenv("SXL_DBG_FMT_PARSE")) fprintf(stderr, "FMT-OUT<<<%s>>>END\n", src);
     SxlLexResult lr = sxl_lex(src, file);
-    /* v1.35.0: a failed lex leaves a token array that may lack the EOF
-     * sentinel - parsing it re-served the last token forever (stack
-     * overflow). Surface the lex error instead of parsing. */
     if (lr.error) {
         SxlParseResult pr = { 0 };
-        pr.error.message = lr.error;   /* adopts the malloc'd message */
+        pr.error.message = lr.error;
         sxl_lex_free(&lr);
         return pr;
     }
@@ -282,19 +254,13 @@ static SxlParseResult sxl_parse_from_source(const char *src, const char *file) {
     return pr;
 }
 
-/* v1.32.0: real formatter - token-based reflow. Keeps every token's
- * text exactly (strings, f-strings, numbers are never touched), but
- * rebuilds layout: one statement per line, 4-space indent levels from
- * the INDENT/DEDENT stream, blank lines collapsed to at most one, and
- * single spaces around operators/call commas. */
 static const char *sxl_fmt_token_text(const SxlToken *t, const char *src) {
     switch (t->kind) {
         case T_STRING: case T_FSTRING: return t->str;
-        case T_INT: case T_FLOAT:      return NULL;   /* fval/ival -> formatted */
+        case T_INT: case T_FLOAT:      return NULL;
         default:
-            /* names AND keywords carry .name pointing into the source */
             if (t->name) return t->name;
-            return NULL;   /* punctuation handled by kind */
+            return NULL;
     }
 }
 
@@ -317,7 +283,6 @@ static char *sxl_fmt_source(const char *src, const char *file) {
     int at_line_start = 1;
     SxlTokKind prev_kind = T_EOF;
 
-    /* punctuation spelling table */
     struct Punct { SxlTokKind k; const char *s; };
     static const struct Punct P[] = {
         { T_LPAREN, "(" }, { T_RPAREN, ")" }, { T_LBRACKET, "[" }, { T_RBRACKET, "]" },
@@ -335,7 +300,7 @@ static char *sxl_fmt_source(const char *src, const char *file) {
 
     for (size_t i = 0; i < lr.tokens.count; i++) {
         const SxlToken *t = &lr.tokens.items[i];
-        if (t->kind == T_EOF) break;   /* never emit the EOF token */
+        if (t->kind == T_EOF) break;
         switch (t->kind) {
             case T_INDENT:
                 depth++;
@@ -344,8 +309,6 @@ static char *sxl_fmt_source(const char *src, const char *file) {
                 if (depth > 0) depth--;
                 continue;
             case T_NEWLINE: {
-                /* trim trailing space of the line, then newline; blank
-                 * runs collapse to one empty line */
                 while (len > 0 && out[len - 1] == ' ') len--;
                 sxl_fmt_emit(&out, &cap, &len, "\n");
                 at_line_start = 1;
@@ -356,9 +319,6 @@ static char *sxl_fmt_source(const char *src, const char *file) {
         }
 
         if (at_line_start) {
-            /* blank-line preservation: a DEDENT immediately followed by
-             * NEWLINE NEWLINE-ish sequences already collapsed; emit one
-             * blank line between top-level defs for readability */
             for (int d = 0; d < depth; d++) sxl_fmt_emit(&out, &cap, &len, "    ");
             at_line_start = 0;
             prev_kind = T_EOF;
@@ -367,12 +327,10 @@ static char *sxl_fmt_source(const char *src, const char *file) {
         char buf[64];
         const char *text = NULL;
         size_t text_len = 0;
-        /* 1. punctuation by kind (t->name is NOT set for these) */
         for (size_t p = 0; p < sizeof(P) / sizeof(P[0]); p++) {
             if (P[p].k == t->kind) { text = P[p].s; break; }
         }
         if (text) text_len = strlen(text);
-        /* 2. numbers */
         if (!text && t->kind == T_INT) {
             text_len = (size_t)snprintf(buf, sizeof(buf), "%lld", (long long)t->ival);
             text = buf;
@@ -380,16 +338,7 @@ static char *sxl_fmt_source(const char *src, const char *file) {
             text_len = (size_t)snprintf(buf, sizeof(buf), "%g", t->fval);
             text = buf;
         }
-        /* 3. strings and f-strings: the token stores the RAW CONTENT -
-         * re-add the quotes (escaping inner double quotes); explicit
-         * lengths: identifier text is not NUL-terminated in the source */
         if (!text && (t->kind == T_STRING || t->kind == T_FSTRING)) {
-            /* v1.35.0: the token stores the DECODED content - a "\n" source
-             * string carries a real 0x0A byte, so re-quoting it raw produced
-             * a broken literal (newline inside quotes) whose re-lex failed
-             * and crashed the self-check. Escape for real: backslash, quote
-             * and control bytes; printable bytes pass through. Long content
-             * still truncates at the 64-byte staging buffer. */
             size_t cl = 0;
             if (t->kind == T_FSTRING) buf[cl++] = 'f';
             buf[cl++] = '"';
@@ -419,7 +368,6 @@ static char *sxl_fmt_source(const char *src, const char *file) {
             text_len = cl;
         }
         if (!text && t->name) { text = t->name; text_len = t->name_len; }
-        /* 4. anything unmodelled: kind tag so it can never silently pass */
         if (!text) {
             text_len = (size_t)snprintf(buf, sizeof(buf), "[%s]", sxl_tok_kind_name(t->kind));
             text = buf;
@@ -429,14 +377,10 @@ static char *sxl_fmt_source(const char *src, const char *file) {
                          t->kind == T_DSTAR || t->kind == T_EQ || t->kind == T_NE ||
                          t->kind == T_LT || t->kind == T_GT || t->kind == T_LE ||
                          t->kind == T_GE || t->kind == T_PIPE);
-        /* a space goes BEFORE this token unless it hugs the previous one;
-         * operators/commas already emit their own trailing space */
         int no_space_before = (t->kind == T_COMMA || t->kind == T_RPAREN ||
                                t->kind == T_RBRACKET || t->kind == T_RBRACE ||
                                t->kind == T_COLON || t->kind == T_DOT ||
                                t->kind == T_SEMI);
-        /* call/index parens hug a preceding name: add(, xs[0] - but a
-         * keyword keeps its space (def add(...)) */
         int hugs = (t->kind == T_LPAREN || t->kind == T_LBRACKET) && prev_kind == T_NAME;
         int prev_wordy = !(prev_kind == T_EOF || prev_kind == T_LPAREN ||
                            prev_kind == T_LBRACKET || prev_kind == T_LBRACE ||
@@ -460,7 +404,6 @@ static char *sxl_fmt_source(const char *src, const char *file) {
                            t->kind == T_PERCENTEQ || t->kind == T_DSTAREQ || t->kind == T_ARROW);
         sxl_fmt_emit_n(&out, &cap, &len, text, text_len);
         prev_kind = t->kind;
-        /* single space after , : and operators */
         if (t->kind == T_COMMA || t->kind == T_COLON || binary_op || assign_like)
             sxl_fmt_emit(&out, &cap, &len, " ");
     }
@@ -483,12 +426,9 @@ static int cmd_format(int argc, char **argv) {
     char *formatted = sxl_fmt_source(src, file);
     int code = SXL_EXIT_OK;
     if (!formatted) {
-        /* lex error already reported by the lexer? no message plumbing
-         * here - report generically */
         fprintf(stderr, "SXL fmt: lexical error in %s\n", file);
         code = SXL_EXIT_COMPILE;
     } else {
-        /* verify the formatted output still parses */
         SxlParseResult pr = sxl_parse_from_source(formatted, file);
         if (pr.error.message) {
             print_error("Syntax Error", file, pr.error.loc, pr.error.message);
@@ -531,8 +471,6 @@ static int cmd_init(int argc, char **argv) {
     return SXL_EXIT_OK;
 }
 
-/* Error sink for the C emitter: prints one diagnostic per emission error
- * (e.g. an unsupported node), in the same format as the other SXL errors. */
 static void c_emit_error_sink(const char *file, int line, const char *msg, void *ud) {
     (void)ud;
     SxlLoc loc = {0};
@@ -540,9 +478,6 @@ static void c_emit_error_sink(const char *file, int line, const char *msg, void 
     print_error("Native Codegen Error", file, loc, msg);
 }
 
-/* Detect a usable system C compiler. Returns the compiler string (cc, gcc,
- * clang, or tcc) in a static buffer, or NULL if none is found. We try them
- * in order of preference; tcc last because it is the least common. */
 static const char *find_c_compiler(void) {
     static char buf[16];
     const char *cands[] = {"cc", "gcc", "clang", "tcc", NULL};
@@ -558,9 +493,6 @@ static const char *find_c_compiler(void) {
     return NULL;
 }
 
-/* Cross-platform popen/pclose. On Windows MinGW the names are _popen/_pclose
- * and they live in <stdio.h>; on POSIX they are popen/pclose in <stdio.h>
- * via _POSIX_C_SOURCE / _GNU_SOURCE (which the Makefile sets). */
 #ifdef _WIN32
   #define sxl_popen  _popen
   #define sxl_pclose _pclose
@@ -569,10 +501,6 @@ static const char *find_c_compiler(void) {
   #define sxl_pclose pclose
 #endif
 
-/* Build a path for the temp C file. Uses the platform temp dir (TMPDIR /
- * TEMP / TMP), falling back to /tmp on POSIX or . on Windows. The path does
- * not depend on getpid() (which is not portable across MinGW/MSVC), so we
- * use a process-unique counter instead. */
 static void make_temp_c_path(char *out, size_t out_sz) {
     static long counter = 0;
     long id = __sync_add_and_fetch(&counter, 1);
@@ -588,14 +516,6 @@ static void make_temp_c_path(char *out, size_t out_sz) {
 #endif
 }
 
-/* ---- v1.17.0 D1: AOT binary cache ----
- * `sxl build` reuses the previous capsule (template + compiled payload)
- * when the source AND the toolchain bytes are unchanged. The key is a
- * 64-bit FNV-1a over (compiler version string, sxlrt template bytes,
- * source bytes); the cache stores the exact output capsule under
- * $SXL_CACHE_DIR or ~/.cache/sxl/aot/<key>.sxlbin. A 64-bit key means a
- * collision needs ~2^32 distinct builds to matter - acceptable for a
- * per-user cache; SXL_CACHE_DIR or --no-cache escapes it entirely. */
 extern char **environ;
 
 static uint64_t fnv1a64_update(uint64_t h, const unsigned char *p, size_t n) {
@@ -613,7 +533,6 @@ static void cache_dir(char *dst, size_t cap) {
     else snprintf(dst, cap, ".sxl-cache/aot");
 }
 static void cache_mkdir(const char *dir) {
-    /* best effort: create each path level, ignore EEXIST */
     char tmp[1100]; snprintf(tmp, sizeof(tmp), "%s", dir);
     for (char *p = tmp + (tmp[0] == '/' ? 1 : 0); *p; p++) {
         if (*p == '/') { *p = 0; mkdir(tmp, 0755); *p = '/'; }
@@ -630,12 +549,6 @@ static int read_whole(const char *path, unsigned char **out, long *out_len) {
 }
 
 static int cmd_build(int argc, char **argv) {
-    /* v1.12.0 Phase A: the native AOT compiler. Pipeline: parse -> IR ->
-     * full optimizer -> SHARED code generator in object-file mode ->
-     * payload appended to the template executable. There is NO C
-     * emission anywhere in this path (the v1.10-and-earlier transpiler
-     * is deleted); a language construct the IR cannot express is a
-     * compile-time rejection with a diagnostic, never a fallback. */
     const char *file = NULL;
     const char *out_name = NULL;
     bool verbose = false;
@@ -652,8 +565,6 @@ static int cmd_build(int argc, char **argv) {
     char *src = read_file(file, &len);
     if (!src) { fprintf(stderr, "SXL: cannot open '%s'\n", file); return SXL_EXIT_NOTFOUND; }
 
-    /* The template is part of the output capsule and of the cache key, so
-     * read it up front (the later assembly step reuses these bytes). */
     char tpl_path[1024] = {0};
     {
         const char *env_tpl = getenv("SXL_TEMPLATE");
@@ -675,17 +586,10 @@ static int cmd_build(int argc, char **argv) {
         return SXL_EXIT_COMPILE;
     }
 
-    /* v1.17.0 D1: cache lookup before any compiling. */
     uint64_t bkey = 1469598103934665603ULL;
     bkey = fnv1a64_str(bkey, "sxl-aot-cache/" SXL_VERSION_STRING);
     bkey = fnv1a64_update(bkey, tpl_buf, (size_t)tpl_len);
     bkey = fnv1a64_update(bkey, (const unsigned char *)src, len);
-    /* v1.18.0: the running compiler's own bytes are build inputs too.
-     * The key hashed the version STRING, so a rebuilt compiler with an
-     * unchanged string served stale capsules from the previous build -
-     * found when the AOT entry fix passed a manual run while the
-     * Makefile matrix kept failing on cached pre-fix capsules. Fold
-     * /proc/self/exe (skip silently where it does not exist). */
     {
         unsigned char *self_buf = NULL; long self_len = 0;
         if (read_whole("/proc/self/exe", &self_buf, &self_len) == 0) {
@@ -693,15 +597,6 @@ static int cmd_build(int argc, char **argv) {
             free(self_buf);
         }
     }
-    /* Build-affecting environment belongs in the key: SXL_NO_REGALLOC,
-     * SXL_NO_OPT, SXL_SKIP_PASS and friends flip compile decisions, and
-     * a key that ignores them serves a binary from the wrong
-     * configuration (found the hard way when an SXL_NO_REGALLOC build
-     * picked up the allocator-ON capsule and the benchmark went dark).
-     * Rule: fold EVERY SXL_* var - over-folding only costs extra cache
-     * entries, under-folding costs correctness. Skips: SXL_CACHE_DIR
-     * (names the cache location, not the output) and SXL_TEMPLATE (its
-     * bytes are hashed above). */
     for (char **e = environ; e && *e; e++) {
         if (strncmp(*e, "SXL_", 4) != 0) continue;
         if (strncmp(*e, "SXL_CACHE_DIR=", 14) == 0 ||
@@ -736,12 +631,9 @@ static int cmd_build(int argc, char **argv) {
     SxlParseResult pr = sxl_parse(lr.tokens.items, lr.tokens.count, file);
     if (pr.error.message) { print_error("Syntax Error", file, pr.error.loc, pr.error.message); sxl_parse_free(&pr); sxl_lex_free(&lr); free(src); return SXL_EXIT_COMPILE; }
 
-    /* Lower every function plus the top-level statements to IR. The
-     * optimzer runs inside sxl_ir_build_* (Phase 2 pipeline). A lowering
-     * bail is a hard rejection: list every reason, never fall back. */
     sxl_vm_registry_reset();
     sxl_vm_stats_reset();
-    extern int sxl_ir_gate_aot_lenient;   /* v1.40.0a: see rt_bridge.h */
+    extern int sxl_ir_gate_aot_lenient;
     sxl_ir_gate_aot_lenient = 1;
     if (verbose) fprintf(stderr, "[sxl] lowering to typed IR\n");
     sxl_ir_program_scan(pr.program);
@@ -779,7 +671,6 @@ static int cmd_build(int argc, char **argv) {
         return SXL_EXIT_COMPILE;
     }
 
-    /* Shared codegen, object-file mode. */
     if (verbose) fprintf(stderr, "[sxl] generating native code (shared AOT/JIT backend)\n");
     SxlAotObject obj;
     const char *fail_fn = NULL, *fail_why = NULL;
@@ -789,12 +680,7 @@ static int cmd_build(int argc, char **argv) {
         return SXL_EXIT_COMPILE;
     }
 
-    /* The template bytes were read up front (they are part of the cache
-     * key); tpl_buf/tpl_len are live here. */
 
-    /* Assemble the capsule: template + [payload hdr | code | image | source] + trailer.
-     * v1.39.0: the source rides along so a typed-overflow deopt can re-run
-     * the program on the evaluator inside the AOT binary. */
     size_t payload_len = sizeof(SxlAotPayloadHdr) + obj.code_len + obj.image_len + len;
     size_t out_len = (size_t)tpl_len + payload_len + sizeof(SxlAotTrailer);
     unsigned char *out_buf = malloc(out_len);
@@ -815,7 +701,6 @@ static int cmd_build(int argc, char **argv) {
     fclose(of);
     chmod(out, 0755);
 
-    /* v1.17.0 D1: store the fresh capsule in the cache (tmp + rename). */
     if (use_cache) {
         cache_mkdir(cdir);
         FILE *cf = fopen(ctmp, "wb");
@@ -905,12 +790,6 @@ static bool looks_like_source(const char *s) {
            (n > 2 && strcmp(s + n - 2, ".x") == 0);
 }
 
-/*
- * Is stdin an interactive terminal? On Windows we also treat the case where
- * stdin is not redirected (a freshly opened console window from a double
- * click) as interactive, because GetConsoleMode succeeds there even though
- * isatty() is sometimes reported as false for the new console host.
- */
 static bool stdin_is_tty(void) {
 #ifdef _WIN32
     HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
@@ -924,17 +803,8 @@ static bool stdin_is_tty(void) {
 #endif
 }
 
-/*
- * Keep the console window open after running an action, so the user (who
- * launched sxl.exe by double-clicking) can read the result. We pause for
- * input on Windows when the console will close with us; on Linux we leave
- * the terminal alone because the user opened it themselves.
- */
 static void keep_window_open_if_needed(void) {
 #ifdef _WIN32
-    /* If launched from Explorer (double click), the console window is owned
-     * by this process and will close the moment we exit. Detect that by
-     * checking whether the console was just created for us. */
     HWND con = GetConsoleWindow();
     if (con) {
         DWORD pid = 0;
@@ -943,7 +813,7 @@ static void keep_window_open_if_needed(void) {
             printf("\nPress Enter to close this window...");
             fflush(stdout);
             int c;
-            while ((c = getchar()) != EOF && c != '\n') { /* drain */ }
+            while ((c = getchar()) != EOF && c != '\n') {  }
         }
     }
 #else
@@ -951,21 +821,6 @@ static void keep_window_open_if_needed(void) {
 #endif
 }
 
-/*
- * Interactive welcome menu, shown when sxl.exe is launched with no arguments
- * from an interactive console (typically: double-clicked in Explorer).
- *
- * Lets a brand-new user install SXL onto the PATH, see what is installed,
- * open a REPL or get help - without having to know the CLI. Each action runs
- * and then the window stays open so the user can read the output.
- */
-/* ---------- v1.31.0: SXP - the SXL package manager ----------
- *
- * Packages live in a registry directory (SXP_REGISTRY env, default
- * ~/.sxp/registry) as <name>/sxp.toml + <name>/<name>.sx. `sxp install`
- * copies packages (plus their transitive dependencies) into the
- * project's ./sxl_modules/ - which `import` resolves from the
- * filesystem - and writes sxp.lock with the resolved versions. */
 
 typedef struct {
     char *name;
@@ -980,8 +835,6 @@ static void sxp_trim(char *s) {
     if (i) memmove(s, s + i, n - i + 1);
 }
 
-/* minimal TOML reader: collects key = "value" pairs, remembering the
- * current [section]. Returns malloc'd entries; count in *n. */
 static SxpEntry *sxp_parse_toml(const char *path, char **section_out, int *n) {
     size_t len;
     char *text = read_file(path, &len);
@@ -1066,7 +919,6 @@ static void sxp_record_install(const char *name, const char *ver) {
     sxp_installed_n++;
 }
 
-/* v1.31.0: write resolved versions back into sxp.toml's [dependencies] */
 static void sxp_update_manifest(void) {
     FILE *f = fopen("sxp.toml", "rb");
     if (!f) return;
@@ -1097,7 +949,6 @@ static void sxp_update_manifest(void) {
     printf("sxp: updated sxp.toml [dependencies]\n");
 }
 
-/* depth-first install of `name` and its transitive dependencies */
 static int sxp_install_one(const char *name, int depth) {
     if (depth > 16) { fprintf(stderr, "sxp: dependency chain too deep at '%s'\n", name); return 1; }
     char reg[1024];
@@ -1115,14 +966,12 @@ static int sxp_install_one(const char *name, int depth) {
     const char *ver = sxp_lookup(items, n, "package", "version");
     if (!ver) ver = "0.0.0";
 
-    /* transitive dependencies first */
     int rc = 0;
     for (int i = 0; i < n && rc == 0; i++) {
         if (strncmp(items[i].name, "dependencies.", 13) == 0)
             rc = sxp_install_one(items[i].name + 13, depth + 1);
     }
 
-    /* copy the package file into ./sxl_modules/ */
     if (rc == 0) {
         snprintf(dst_path, sizeof(dst_path), "sxl_modules/%s.sx", name);
         size_t len;
@@ -1175,7 +1024,6 @@ static int cmd_sxp(int argc, char **argv) {
             for (int i = 1; i < argc && rc == 0; i++)
                 rc = sxp_install_one(argv[i], 0);
         } else {
-            /* install everything in the manifest's [dependencies] */
             int n = 0;
             SxpEntry *items = sxp_parse_toml("sxp.toml", NULL, &n);
             if (!items) { fprintf(stderr, "sxp: no sxp.toml in this directory\n"); return SXL_EXIT_NOTFOUND; }
@@ -1205,7 +1053,6 @@ static int cmd_sxp(int argc, char **argv) {
         } else {
             printf("no sxp.toml here\n");
         }
-        /* installed modules */
         printf("installed in sxl_modules/:\n");
 #ifdef _WIN32
         WIN32_FIND_DATAA fd;
@@ -1231,7 +1078,6 @@ static int cmd_sxp(int argc, char **argv) {
     return SXL_EXIT_USAGE;
 }
 
-/* ---------- v1.32.0: sxl doc - markdown API reference ---------- */
 
 static void doc_anno(AstNode *a, char *out, size_t outn) {
     if (!a) { snprintf(out, outn, ""); return; }
@@ -1340,7 +1186,6 @@ static int cmd_doc(int argc, char **argv) {
     return code;
 }
 
-/* ---------- v1.32.0: sxl dbg - breakpoints, stepping, expressions ---------- */
 
 static int cmd_dbg(int argc, char **argv) {
     const char *file = NULL;
@@ -1403,7 +1248,7 @@ static int cmd_welcome(void) {
         char *args[2];
         switch (choice) {
             case 1:
-                args[0] = (char *)"--yes"; /* auto-confirm fresh install / update */
+                args[0] = (char *)"--yes";
                 sxl_cmd_install(1, args);
                 break;
             case 2:
@@ -1431,17 +1276,9 @@ static int cmd_welcome(void) {
 }
 
 int main(int argc, char **argv) {
-    /* v1.12.0: an `sxl build` product is this same binary family with an
-     * appended program payload. When present, this process IS the user's
-     * compiled program - run it and exit. */
     int aot_rc = sxl_aot_try_run_appended();
     if (aot_rc != -2) return aot_rc;
     if (argc < 2) {
-        /* No arguments. If launched interactively (e.g. by double-clicking
-         * sxl.exe on Windows), show a friendly menu instead of printing help
-         * and closing the window before the user can read it. Script users and
-         * CI (no TTY) still get the classic help text and the usage exit
-         * code, so automation is unaffected. */
         if (stdin_is_tty()) {
             int rc = cmd_welcome();
             keep_window_open_if_needed();

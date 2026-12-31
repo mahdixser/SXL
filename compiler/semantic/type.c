@@ -1,22 +1,9 @@
-/*
- * SXL - Static type representation: implementation.
- *
- * See type.h for the design rationale. This file is deliberately small and
- * self-contained: it knows about AST shapes (to resolve annotations) but
- * nothing about the evaluator. The typechecker (typecheck.c) is the only
- * other consumer.
- *
- * Memory: every SxlType is allocated from a dedicated SxlTypeArena, which
- * is a simple chunk-list bump allocator. We never free a type individually;
- * the caller frees the whole arena when the checker is done.
- */
 #include "type.h"
 #include "ast.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* ---- arena ---- */
 
 #define SXL_TYPE_CHUNK_BYTES 4096
 
@@ -36,7 +23,6 @@ void sxl_type_arena_free(SxlTypeArena *a) {
 }
 
 static void *type_arena_alloc(SxlTypeArena *a, size_t n) {
-    /* Keep allocations aligned to 8 bytes; types and arrays both need it. */
     n = (n + 7u) & ~(size_t)7u;
     SxlTypeChunk *c = a->head;
     if (!c || c->used + n > c->cap) {
@@ -59,7 +45,6 @@ static SxlType *type_alloc(SxlTypeArena *a) {
     return (SxlType *)type_arena_alloc(a, sizeof(SxlType));
 }
 
-/* ---- constructors ---- */
 
 SxlType *sxl_type_new_scalar(SxlTypeArena *a, SxlTypeKind kind) {
     SxlType *t = type_alloc(a);
@@ -121,7 +106,6 @@ SxlType *sxl_type_new_ptr(SxlTypeArena *a, SxlType *to) {
 SxlType *sxl_type_any(SxlTypeArena *a)     { return sxl_type_new_scalar(a, SXLT_ANY); }
 SxlType *sxl_type_unknown(SxlTypeArena *a) { return sxl_type_new_scalar(a, SXLT_UNKNOWN); }
 
-/* ---- equality / subtyping ---- */
 
 bool sxl_type_eq(const SxlType *a, const SxlType *b) {
     if (a == b) return true;
@@ -147,18 +131,17 @@ bool sxl_type_eq(const SxlType *a, const SxlType *b) {
             return sxl_type_eq(a->u.func.ret, b->u.func.ret);
         }
         case SXLT_PTR: return sxl_type_eq(a->u.ptr.to, b->u.ptr.to);
-        default: return true; /* scalars: same kind already checked */
+        default: return true;
     }
 }
 
 bool sxl_type_assignable(const SxlType *target, const SxlType *child) {
     if (!target || !child) return false;
-    if (target->kind == SXLT_ANY) return true;    /* any accepts everything */
-    if (child->kind == SXLT_UNKNOWN) return true; /* inference in progress */
+    if (target->kind == SXLT_ANY) return true;
+    if (child->kind == SXLT_UNKNOWN) return true;
     return sxl_type_eq(target, child);
 }
 
-/* ---- describe (for diagnostics) ---- */
 
 static void describe_into(char **buf, size_t *cap, size_t *len, const char *s) {
     size_t sl = strlen(s);
@@ -248,7 +231,6 @@ char *sxl_type_describe(const SxlType *t) {
     return buf;
 }
 
-/* ---- sizeof ---- */
 
 sxl_u64 sxl_type_sizeof(const SxlType *t) {
     if (!t) return 0;
@@ -258,28 +240,17 @@ sxl_u64 sxl_type_sizeof(const SxlType *t) {
         case SXLT_I32: case SXLT_U32: case SXLT_F32:        return 4;
         case SXLT_I64: case SXLT_U64: case SXLT_F64:        return 8;
         case SXLT_NONE:                                     return 0;
-        /* Reference types: the slot holds a pointer. */
         case SXLT_STRING: case SXLT_LIST: case SXLT_DICT:
         case SXLT_TUPLE: case SXLT_FUNC: case SXLT_PTR:     return sizeof(void*);
         case SXLT_ANY: case SXLT_UNKNOWN:                   return sizeof(void*);
         case SXLT_ARRAY: {
             sxl_u64 es = sxl_type_sizeof(t->u.array.elem);
-            return es * t->u.array.n;  /* inline, stack-able, fixed size */
+            return es * t->u.array.n;
         }
     }
     return 0;
 }
 
-/* ---- resolve an annotation AST node into a SxlType ----
- *
- * Expected AST shapes (see ast.h for the field names):
- *   AST_NAME 'i32'              -> primitive
- *   AST_INDEX head[index]       -> List[T], Dict[K,V], Array[T,N], Tuple[...], Ptr[T]
- *
- * The index expression may be a single type, or a tuple/list literal of
- * types (for Dict[K,V], Tuple[T0,T1,...], Array[T,N]). The length N in
- * Array[T,N] must be an AST_INT literal.
- */
 
 static bool match_primitive(const char *name, size_t name_len, SxlTypeKind *out) {
 #define IS(s, k) if (name_len == strlen(s) && memcmp(name, s, name_len) == 0) { *out = k; return true; }
@@ -295,8 +266,6 @@ static bool match_primitive(const char *name, size_t name_len, SxlTypeKind *out)
 static SxlType *resolve_rec(SxlTypeArena *a, const AstNode *ann,
                             bool *ok, char **err);
 
-/* Collect the type-arguments from an index expression. `idx` may be a bare
- * type, or an AST_TUPLE/AST_LIST of types (and, for Array, one int literal). */
 static void collect_args(SxlTypeArena *a, const AstNode *idx,
                          SxlType **out, sxl_u64 *n_out, sxl_u64 cap,
                          const AstNode **raw_int, bool *ok, char **err) {
@@ -309,8 +278,6 @@ static void collect_args(SxlTypeArena *a, const AstNode *idx,
             }
             const AstNode *raw = idx->u.list.items[i];
             if (raw->kind == AST_INT) {
-                /* An integer literal in a parameter list is only legal as the
-                 * length of Array[T, N]. Stash it for the caller. */
                 raw_int[*n_out] = raw;
                 out[*n_out] = NULL;
             } else {

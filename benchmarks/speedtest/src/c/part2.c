@@ -1,4 +1,3 @@
-/* speedtest part 2: stats..pingpong (analysis, memory, text, network). */
 #include "bench.h"
 #include <pthread.h>
 #include <semaphore.h>
@@ -241,7 +240,6 @@ long long bench_arrayops(void) {
     return cs;
 }
 
-/* open addressing, capacity 2^20, linear probe */
 #define HCAP 1048576LL
 static int64_t hm_keys[HCAP];
 static int64_t hm_vals[HCAP];
@@ -329,7 +327,6 @@ long long bench_bintree(void) {
 
 long long bench_kvparse(void) {
     long long n = 500000;
-    /* lines: "k100..k149" + "=" + 10-digit + "\n" -> 16 bytes each */
     char *text = malloc(n * 16 + 1);
     size_t off = 0;
     for (long long i = 0; i < n; i++) {
@@ -363,7 +360,7 @@ long long bench_base64(void) {
     lcg_seed();
     for (int i = 0; i < 4096; i++)
         block[i] = (unsigned char)(32 + lcg_next() % 96);
-    size_t dlen = 4096 * 1536; /* 6MB */
+    size_t dlen = 4096 * 1536;
     unsigned char *data = malloc(dlen);
     for (size_t off = 0; off < dlen; off += 4096)
         memcpy(data + off, block, 4096);
@@ -396,7 +393,6 @@ long long bench_base64(void) {
             enc[o++] = '=';
         }
         size_t enclen = o;
-        /* decode */
         static int8_t rev[256];
         static int rev_init = 0;
         if (!rev_init) {
@@ -436,7 +432,7 @@ long long bench_gzip(void) {
         block[boff++] = ' ';
     }
     block[boff - 1] = '\n';
-    size_t dlen = boff * 11700; /* ~4MB */
+    size_t dlen = boff * 11700;
     char *data = malloc(dlen);
     for (size_t off = 0; off < dlen; off += boff)
         memcpy(data + off, block, boff);

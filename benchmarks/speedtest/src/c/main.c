@@ -1,4 +1,3 @@
-/* speedtest dispatch: run one benchmark by name, print "CHECKSUM <n>". */
 #include "bench.h"
 
 struct entry {

@@ -1,14 +1,12 @@
-/* SXL TUI core.  v1.41.0 - see tui.h for the design notes. */
 #include "tui.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#include <unistd.h>   /* write(); llvm-mingw provides it on Windows too */
+#include <unistd.h>
 #ifdef _WIN32
 #include <windows.h>
-/* live console state (VT processing, Windows 10+) */
 static HANDLE g_hin = NULL, g_hout = NULL;
 static DWORD g_inmode_saved = 0, g_outmode_saved = 0;
 static UINT g_cp_saved = 0;
@@ -21,25 +19,23 @@ static UINT g_cp_saved = 0;
 #include <time.h>
 #endif
 
-/* ---- cell grid ---------------------------------------------------- */
 typedef struct {
     uint32_t cp;
-    int16_t fg, bg;   /* -1 = terminal default, 0..255 palette */
-    uint8_t attr;     /* 1 bold, 2 dim, 4 underline, 8 reverse */
+    int16_t fg, bg;
+    uint8_t attr;
 } Cell;
 
-static Cell *g_back = NULL;   /* what the program drew this frame  */
-static Cell *g_front = NULL;  /* what the terminal actually shows  */
+static Cell *g_back = NULL;
+static Cell *g_front = NULL;
 static int g_w = 0, g_h = 0;
 static bool g_active = false;
 static bool g_headless = true;
 
-/* headless: pending keys form a FIFO */
 typedef struct KeyQ { int code; struct KeyQ *next; } KeyQ;
 static KeyQ *g_qhead = NULL, *g_qtail = NULL;
 
-static char *g_screen = NULL;      /* screen_text() dump buffer  */
-static char *g_out = NULL;         /* frame flush buffer         */
+static char *g_screen = NULL;
+static char *g_out = NULL;
 static size_t g_out_cap = 0, g_out_len = 0;
 
 #ifndef _WIN32
@@ -47,7 +43,6 @@ static struct termios g_saved;
 static bool g_raw = false;
 #endif
 
-/* ---- small helpers ------------------------------------------------- */
 static void grid_free(void) {
     free(g_back); free(g_front);
     g_back = g_front = NULL;
@@ -61,7 +56,7 @@ static void grid_alloc(int w, int h) {
     g_w = w; g_h = h;
     Cell blank = { ' ', -1, -1, 0 };
     for (size_t i = 0; i < n; i++) { g_back[i] = blank; g_front[i] = blank; }
-    if (!g_headless)                       /* force a full first paint */
+    if (!g_headless)
         for (size_t i = 0; i < n; i++) g_front[i].fg = -2;
 }
 
@@ -70,7 +65,6 @@ static Cell *cell_at(int x, int y) {
     return &g_back[(size_t)y * (size_t)g_w + (size_t)x];
 }
 
-/* decode one UTF-8 sequence; returns its length */
 static int utf8_decode(const unsigned char *s, size_t len, uint32_t *cp) {
     if (!len) return 0;
     if (s[0] < 0x80) { *cp = s[0]; return 1; }
@@ -121,7 +115,6 @@ static void out_add(const char *s, size_t n) {
 
 static void out_str(const char *s) { out_add(s, strlen(s)); }
 
-/* flush the pending escape buffer; g_out_len resets to 0 either way */
 static void out_flush(void) {
     if (!g_out_len) return;
 #ifdef _WIN32
@@ -133,7 +126,6 @@ static void out_flush(void) {
     g_out_len = 0;
 }
 
-/* ---- lifecycle ------------------------------------------------------ */
 bool sxl_tui_init(void) {
     if (g_active) return !g_headless;
     g_headless = getenv("SXL_TUI_HEADLESS") != NULL;
@@ -149,7 +141,7 @@ bool sxl_tui_init(void) {
                 tcsetattr(0, TCSANOW, &raw);
                 g_raw = true;
             }
-            out_str("\x1b[?1049h\x1b[?25l\x1b[2J");   /* alt screen, no cursor */
+            out_str("\x1b[?1049h\x1b[?25l\x1b[2J");
             out_flush();
             grid_alloc(ws.ws_col, ws.ws_row);
             g_headless = false;
@@ -159,10 +151,6 @@ bool sxl_tui_init(void) {
     }
 #endif
 #ifdef _WIN32
-    /* live path: Windows 10+ consoles speak VT. Enable the output
-     * processing + the VT input (raw), UTF-8 output code page, then the
-     * SAME escape sequences as the Unix path drive the console. Any
-     * failure unwinds into the headless driver below. */
     if (!g_headless) {
         g_hin = GetStdHandle(STD_INPUT_HANDLE);
         g_hout = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -171,9 +159,6 @@ bool sxl_tui_init(void) {
             GetConsoleMode(g_hin, &g_inmode_saved)) {
             DWORD om = g_outmode_saved, im = g_inmode_saved;
             om |= ENABLE_VIRTUAL_TERMINAL_PROCESSING;
-            /* v1.44.0: raw record input - keys AND mouse come from
-             * ReadConsoleInputW, so the classic console gets mouse
-             * support too (VT input mode no longer needed) */
             im &= ~(DWORD)(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT |
                            ENABLE_PROCESSED_INPUT);
             im |= ENABLE_EXTENDED_FLAGS | ENABLE_MOUSE_INPUT |
@@ -186,7 +171,7 @@ bool sxl_tui_init(void) {
                     int h = csbi.srWindow.Bottom - csbi.srWindow.Top + 1;
                     if (w > 2 && h > 2) {
                         g_cp_saved = GetConsoleOutputCP();
-                        SetConsoleOutputCP(65001);   /* UTF-8 output */
+                        SetConsoleOutputCP(65001);
                         g_out_len = 0;
                         out_str("\x1b[?1049h\x1b[?25l\x1b[2J");
                         out_flush();
@@ -196,14 +181,12 @@ bool sxl_tui_init(void) {
                         return true;
                     }
                 }
-                /* undo the half-enabled modes, fall back to headless */
                 SetConsoleMode(g_hout, g_outmode_saved);
                 SetConsoleMode(g_hin, g_inmode_saved);
             }
         }
     }
 #endif
-    /* headless: a deterministic 80x24 grid + injectable keys */
     g_headless = true;
     grid_alloc(80, 24);
     g_active = true;
@@ -236,7 +219,6 @@ bool sxl_tui_headless(void) { return !g_active || g_headless; }
 int  sxl_tui_w(void)        { return g_w; }
 int  sxl_tui_h(void)        { return g_h; }
 
-/* ---- drawing --------------------------------------------------------- */
 void sxl_tui_clear(int fg, int bg) {
     if (!g_active) return;
     Cell blank = { ' ', (int16_t)fg, (int16_t)bg, 0 };
@@ -272,12 +254,11 @@ void sxl_tui_text(int x, int y, const char *utf8, int fg, int bg, int attr) {
     }
 }
 
-/* border codepoints: hl, vl, tl, tr, bl, br */
 static const uint32_t box_glyphs[4][6] = {
-    { 0x2500, 0x2502, 0x250C, 0x2510, 0x2514, 0x2518 },   /* 0 light   */
-    { 0x2501, 0x2503, 0x250F, 0x2513, 0x2517, 0x251B },   /* 1 heavy   */
-    { 0x2500, 0x2502, 0x256D, 0x256E, 0x256F, 0x2570 },   /* 2 rounded */
-    { '-',     '|',   '+',    '+',    '+',    '+'    },    /* 3 ascii   */
+    { 0x2500, 0x2502, 0x250C, 0x2510, 0x2514, 0x2518 },
+    { 0x2501, 0x2503, 0x250F, 0x2513, 0x2517, 0x251B },
+    { 0x2500, 0x2502, 0x256D, 0x256E, 0x256F, 0x2570 },
+    { '-',     '|',   '+',    '+',    '+',    '+'    },
 };
 
 void sxl_tui_box(int x, int y, int w, int h, int style,
@@ -301,7 +282,6 @@ void sxl_tui_box(int x, int y, int w, int h, int style,
     }
 }
 
-/* ---- render (diff flush) ---------------------------------------------- */
 static void term_size_check(void) {
 #ifdef _WIN32
     CONSOLE_SCREEN_BUFFER_INFO csbi;
@@ -341,8 +321,6 @@ void sxl_tui_render(void) {
         int cx = -1, cy = -1;
         int fg = -3, bg = -3;
         uint8_t attr = 0;
-        /* v1.43.0: a whole unchanged row costs one memcmp instead of a
-         * per-cell scan; static UIs skip nearly every row every frame */
         size_t rowb = (size_t)g_w * sizeof(Cell);
         for (int y = 0; y < g_h; y++) {
             Cell *rb = &g_back[(size_t)y * g_w];
@@ -379,8 +357,6 @@ void sxl_tui_render(void) {
     }
 }
 
-/* v1.45.0: headless-only size override - the live size always comes
- * from the real tty (term_size_check) and is never overridden */
 void sxl_tui_set_size(int w, int h) {
     if (!g_active || !g_headless) return;
     if (w < 4) w = 4;
@@ -392,8 +368,6 @@ void sxl_tui_set_size(int w, int h) {
 
 const char *sxl_tui_screen_text(void) {
     if (!g_active) return "";
-    /* a codepoint encodes to up to 4 UTF-8 bytes: size for the worst
-     * case (box glyphs are 3 bytes), not 1 byte per cell */
     size_t need = ((size_t)g_w * 4 + 1) * (size_t)g_h + 16;
     g_screen = realloc(g_screen, need);
     char *p = g_screen;
@@ -408,7 +382,6 @@ const char *sxl_tui_screen_text(void) {
     return g_screen;
 }
 
-/* ---- keys -------------------------------------------------------------- */
 void sxl_tui_inject(const char *keyname) {
     const char *s = keyname ? keyname : "";
     int code = 0;
@@ -503,8 +476,6 @@ int sxl_tui_key_mods(int code) {
     return 0;
 }
 
-/* decode one key from pre-read bytes; consumed = bytes used.
- * Shared with the Windows VT-input path (same escape grammar). */
 static int decode_key(const unsigned char *b, size_t len, size_t *consumed) {
     if (!len) return 0;
     *consumed = 1;
@@ -513,7 +484,6 @@ static int decode_key(const unsigned char *b, size_t len, size_t *consumed) {
         if (len == 1) return SXLK_ESCAPE;
         if (b[1] == '[') {
             if (len < 3) return SXLK_ESCAPE;
-            /* v1.42.0: SGR mouse ESC [ < b ; x ; y (M = press, m = release) */
             if (b[2] == '<') {
                 size_t i = 3;
                 int bnum = 0, px = 0, py = 0;
@@ -535,21 +505,21 @@ static int decode_key(const unsigned char *b, size_t len, size_t *consumed) {
                     int action = (b[i] == 'm') ? 1 : 0;
                     int base = bnum & 63;
                     int btn = base & 3;
-                    if (base >= 32 && base < 64) {   /* button-held move */
-                        action = 3;                  /* 3 = drag */
+                    if (base >= 32 && base < 64) {
+                        action = 3;
                         btn = base - 32;
-                    } else if (base == 64 || base == 65) {  /* wheel */
+                    } else if (base == 64 || base == 65) {
                         action = 2;
                         btn = base - 64;
                     }
-                    int x = px > 0 ? px - 1 : 0;   /* 1-based -> cell 0-based */
+                    int x = px > 0 ? px - 1 : 0;
                     int y = py > 0 ? py - 1 : 0;
                     if (x > 8191) x = 8191;
                     if (y > 8191) y = 8191;
                     return (int)SXLK_MOUSE_BASE | (action << 28) |
                            (btn << 24) | (x << 13) | y;
                 }
-                *consumed = len;   /* the partial mouse event: swallow */
+                *consumed = len;
                 return 0;
             }
             if (b[2] >= 'A' && b[2] <= 'D') {
@@ -585,14 +555,14 @@ static int decode_key(const unsigned char *b, size_t len, size_t *consumed) {
                     }
                     return 0;
                 }
-                *consumed = len;   /* xterm modifiers etc.: swallow */
+                *consumed = len;
                 return 0;
             }
             if (b[2] == 'O' && len >= 4 && b[3] >= 'P' && b[3] <= 'S') {
                 *consumed = 4;
                 return SXLK_F1 + (b[3] - 'P');
             }
-            *consumed = len;       /* unknown CSI: swallow */
+            *consumed = len;
             return 0;
         }
         if (b[1] == 'O') {
@@ -601,7 +571,6 @@ static int decode_key(const unsigned char *b, size_t len, size_t *consumed) {
             if (b[2] >= 'P' && b[2] <= 'S') return SXLK_F1 + (b[2] - 'P');
             return 0;
         }
-        /* ESC + printable = Alt+key */
         if (b[1] >= 32) {
             uint32_t cp;
             int n = utf8_decode(b + 1, len - 1, &cp);
@@ -612,15 +581,14 @@ static int decode_key(const unsigned char *b, size_t len, size_t *consumed) {
     }
     if (c == '\r' || c == '\n') return SXLK_ENTER;
     if (c == '\t') return SXLK_TAB;
-    if (c == 0x7f || c == 0x08) return SXLK_BACKSPACE;  /* 0x08: Windows */
-    if (c >= 1 && c <= 26) return c;   /* ctrl+a..z */
+    if (c == 0x7f || c == 0x08) return SXLK_BACKSPACE;
+    if (c >= 1 && c <= 26) return c;
     uint32_t cp;
     *consumed = (size_t)utf8_decode(b, len, &cp);
     return (int)cp;
 }
 
 #ifdef _WIN32
-/* v1.44.0: one INPUT_RECORD -> key or mouse code (0 = ignored) */
 static int win_translate(const INPUT_RECORD *r) {
     if (r->EventType == MOUSE_EVENT) {
         const MOUSE_EVENT_RECORD *m = &r->Event.MouseEvent;
@@ -629,13 +597,12 @@ static int win_translate(const INPUT_RECORD *r) {
         if (m->dwEventFlags & MOUSE_WHEELED) {
             action = 2;
             short delta = (short)(st >> 16);
-            btn = delta > 0 ? 0 : 1;   /* up=0, down=1 like SGR 64/65 */
+            btn = delta > 0 ? 0 : 1;
         } else if (m->dwEventFlags & MOUSE_MOVED && st != 0) {
-            action = 3;                /* button-held move = drag */
+            action = 3;
         } else if (st == 0) {
-            return 0;                  /* release record: ignore */
+            return 0;
         } else {
-            /* press: left=0, middle=1, right=2 (SGR convention) */
             if (st & 1) btn = 0;
             else if (st & 4) btn = 1;
             else if (st & 2) btn = 2;
@@ -647,11 +614,9 @@ static int win_translate(const INPUT_RECORD *r) {
         return (int)SXLK_MOUSE_BASE | (action << 28) | (btn << 24) |
                (x << 13) | y;
     }
-    if (r->EventType != KEY_EVENT) return 0;   /* resize etc: the
-                                                  render picks it up */
+    if (r->EventType != KEY_EVENT) return 0;
     const KEY_EVENT_RECORD *k = &r->Event.KeyEvent;
     if (!k->bKeyDown) return 0;
-    /* navigation / function keys via the virtual codes */
     switch (k->wVirtualKeyCode) {
     case VK_UP:     return SXLK_UP;
     case VK_DOWN:   return SXLK_DOWN;
@@ -675,11 +640,10 @@ static int win_translate(const INPUT_RECORD *r) {
         if (ch == L'\t') return SXLK_TAB;
         if (ch == 0x7f || ch == 0x08) return SXLK_BACKSPACE;
         if (ch == 27) return SXLK_ESCAPE;
-        if (ch >= 1 && ch <= 26) return (int)ch;   /* ctrl+a..z */
+        if (ch >= 1 && ch <= 26) return (int)ch;
         if (ch < 0x80) return (int)ch;
-        return (int)ch;   /* non-ASCII unicode = the codepoint */
+        return (int)ch;
     }
-    /* alt+letter arrives with a zero char: encode like the Unix path */
     if (k->dwControlKeyState & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED)) {
         int vk = k->wVirtualKeyCode;
         if (vk >= 'A' && vk <= 'Z')
@@ -691,7 +655,7 @@ static int win_translate(const INPUT_RECORD *r) {
 
 int sxl_tui_poll_key(int ms) {
     if (!g_active) return -1;
-    if (g_qhead) {   /* injected keys win on any backend (test driving) */
+    if (g_qhead) {
         KeyQ *k = g_qhead;
         int code = k->code;
         g_qhead = k->next;
@@ -714,7 +678,7 @@ int sxl_tui_poll_key(int ms) {
                 int code = win_translate(&rec[i]);
                 if (code > 0) return code;
             }
-            ms = 0;    /* records without a key: keep polling */
+            ms = 0;
         }
     }
 #endif
@@ -730,14 +694,13 @@ int sxl_tui_poll_key(int ms) {
         size_t used = 0;
         int code = decode_key(buf, (size_t)n, &used);
         if (code > 0) return code;
-        ms = 0;    /* swallowed bytes: keep draining without waiting */
+        ms = 0;
         if ((size_t)n >= sizeof(buf)) return 0;
     }
 #endif
     return 0;
 }
 
-/* ---- misc --------------------------------------------------------------- */
 void sxl_tui_sleep_ms(int ms) {
     if (ms <= 0) return;
 #ifndef _WIN32
@@ -756,9 +719,6 @@ void sxl_tui_set_title(const char *s) {
     out_flush();
 }
 
-/* v1.42.0: SGR mouse tracking on POSIX (1000 clicks, 1002 drag,
- * 1006 SGR encoding); the classic Windows console gets its own mouse
- * path through ReadConsoleInputW since v1.44.0 */
 void sxl_tui_mouse(bool on) {
     if (!g_active || g_headless) return;
 #ifdef _WIN32

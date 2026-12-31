@@ -1,17 +1,3 @@
-/*
- * SXL - AST arena + constructor implementations.
- *
- * The arena is a bump allocator backed by a linked list of fixed-size chunks.
- * We never realloc a chunk: when one fills up we allocate a fresh chunk and
- * link it in. This keeps every previously-returned pointer valid for the
- * life of the arena, which matters because the parser stores AstNode and
- * AstBlock pointers inside other AstNodes while the arena is still growing.
- *
- * The constructors zero-initialize the node and fill only the fields that
- * matter for their kind, so every other field is predictably NULL/0. That
- * makes the evaluator's switch statement simple: it reads exactly the union
- * member for the current kind and ignores the rest.
- */
 #include "ast.h"
 #include <stdlib.h>
 #include <string.h>
@@ -27,11 +13,10 @@ typedef struct AstChunk {
 void ast_arena_init(AstArena *a) {
     a->used = 0;
     a->cap = ARENA_CHUNK_SIZE;
-    a->buf = NULL;  /* first chunk allocated on first bump */
+    a->buf = NULL;
 }
 
 void ast_arena_free(AstArena *a) {
-    /* buf points to the first chunk's payload; walk the linked list. */
     char *p = a->buf;
     if (!p) return;
     AstChunk *first = (AstChunk *)(p - offsetof(AstChunk, buf));
@@ -46,8 +31,6 @@ void ast_arena_free(AstArena *a) {
     a->cap = 0;
 }
 
-/* Bump the current chunk by `n` bytes (aligned to 8). If it does not fit,
- * allocate a new chunk and link it in. Never realloc an existing chunk. */
 static void *ast_arena_bump(AstArena *a, size_t n) {
     size_t aligned = (n + 7) & ~(size_t)7;
     if (aligned > ARENA_CHUNK_SIZE) aligned = ARENA_CHUNK_SIZE;
@@ -104,7 +87,6 @@ AstNode *ast_int(AstArena *a, sxl_i64 v, SxlLoc loc) {
     return n;
 }
 AstNode *ast_bigint(AstArena *a, const char *digits, SxlLoc loc) {
-    /* v1.37.0-wip: exact big integer literal (lexer overflowed strtoll) */
     AstNode *n = ast_alloc(a, AST_INT, loc);
     n->u.integer.v = 0;
     n->u.integer.is_big = true;

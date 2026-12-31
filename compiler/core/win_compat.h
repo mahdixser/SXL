@@ -1,9 +1,3 @@
-/* ---- v1.27.0: Windows compatibility shim ----
- * The compiler targets POSIX for its executable-memory plumbing; on the
- * Windows port (zig cc -target x86_64-windows-gnu) the same call sites
- * route through VirtualAlloc/VirtualProtect. Only the JIT chunk mapping,
- * the AOT boot mapping and the CPU-count probe ever cross this layer -
- * the evaluator, VM, value runtime and CLI are plain C. */
 #ifndef SXL_WIN_COMPAT_H
 #define SXL_WIN_COMPAT_H
 
@@ -17,15 +11,10 @@
 #include <fcntl.h>
 #include <direct.h>
 
-/* VirtualAlloc failure is NULL; every call site compares MAP_FAILED. */
 #define MAP_FAILED NULL
 
-/* POSIX mkdir(dir, mode) -> CRT _mkdir(dir). */
 #define mkdir(p, m) _mkdir(p)
 
-/* The two call sites that read /proc/self/exe (AOT boot self-image and
- * the sxlrt template lookup) resolve the same thing on Windows through
- * GetModuleFileName. Other paths (none today) fail like POSIX. */
 static inline ssize_t sxl_win_readlink(const char *path, char *buf, size_t size) {
     if (path && strcmp(path, "/proc/self/exe") == 0) {
         DWORD n = GetModuleFileNameA(NULL, buf, (DWORD)size);
@@ -54,9 +43,6 @@ static inline long sxl_win_sysconf(int name) {
 }
 #define sysconf(name) sxl_win_sysconf(name)
 
-/* VirtualAlloc cannot resume mid-region the way MAP_ANONYMOUS mmap does,
- * but every call site here allocates a fresh region (the JIT chunk and
- * the AOT boot mapping), so NULL (let the OS choose) matches. */
 static inline void *sxl_win_mmap(void *addr, size_t len, int prot,
                                  int flags, int fd, long off) {
     (void)flags; (void)fd; (void)off; (void)addr;
@@ -83,5 +69,5 @@ static inline int sxl_win_munmap(void *addr, size_t len) {
 }
 #define munmap(a, l) sxl_win_munmap((a), (l))
 
-#endif /* _WIN32 */
-#endif /* SXL_WIN_COMPAT_H */
+#endif
+#endif

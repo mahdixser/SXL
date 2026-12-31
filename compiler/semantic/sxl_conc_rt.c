@@ -1,12 +1,3 @@
-/*
- * SXL - Concurrency platform layer (v1.28.0). See sxl_conc_rt.h.
- *
- * POSIX side: ucontext fibers, pthreads sync + threads.
- * Windows side: Win32 fibers, CRITICAL_SECTION / CONDITION_VARIABLE /
- * CreateThread. Both sides are compiled from this one file; the Windows
- * build (llvm-mingw cross) picks the _WIN32 branches and needs no extra
- * link libraries beyond kernel32 (implicit).
- */
 #include "sxl_conc_rt.h"
 
 #include <stdlib.h>
@@ -24,12 +15,11 @@
 #include <errno.h>
 #endif
 
-/* =================== fibers =================== */
 
 #ifdef _WIN32
 
 typedef struct sxl_fiber {
-    void *handle;              /* Win32 fiber handle */
+    void *handle;
     void (*entry)(void *);
     void *arg;
     int   is_root;
@@ -38,9 +28,6 @@ typedef struct sxl_fiber {
 static void CALLBACK sxl_fiber_trampoline(void *lpParameter) {
     sxl_fiber *f = (sxl_fiber *)lpParameter;
     f->entry(f->arg);
-    /* entry() must switch away before returning; if it returns anyway,
-     * park on this fiber forever so a bug surfaces as a hang, not a crash
-     * on a freed fiber. */
     for (;;) Sleep(1000);
 }
 
@@ -48,8 +35,6 @@ static __thread sxl_fiber *t_root;
 static __thread sxl_fiber *t_cur;
 
 sxl_fiber *sxl_fiber_root(void) {
-    /* ConvertThreadToFiber returns NULL if this thread is already a
-     * fiber; re-use the stored handle in that case. */
     if (t_root) return t_root;
     void *h = ConvertThreadToFiber(NULL);
     if (!h) return NULL;
@@ -79,16 +64,16 @@ void sxl_fiber_switch(sxl_fiber *to) {
 
 void sxl_fiber_destroy(sxl_fiber *f) {
     if (!f) return;
-    if (f->is_root) { free(f); return; }   /* root fiber is the thread itself */
+    if (f->is_root) { free(f); return; }
     DeleteFiber(f->handle);
     free(f);
 }
 
-#else /* POSIX */
+#else
 
 typedef struct sxl_fiber {
     ucontext_t ctx;
-    void      *stack;              /* NULL for the root fiber */
+    void      *stack;
     size_t     stack_bytes;
     void     (*entry)(void *);
     void      *arg;
@@ -98,11 +83,8 @@ static __thread sxl_fiber *t_root;
 static __thread sxl_fiber *t_cur;
 
 static void sxl_fiber_trampoline(unsigned int hi, unsigned int lo) {
-    /* 32-bit split of the FIBER pointer for makecontext's vararg
-     * portability; the user arg travels inside the fiber struct. */
     sxl_fiber *f = (sxl_fiber *)(((uintptr_t)hi << 32) | (uintptr_t)lo);
     f->entry(f->arg);
-    /* Same parking contract as the Windows side. */
     sxl_fiber *root = t_root;
     for (;;) {
         if (root) swapcontext(&f->ctx, &root->ctx);
@@ -134,7 +116,7 @@ sxl_fiber *sxl_fiber_new(size_t stack_bytes, void (*entry)(void *), void *arg) {
     f->ctx.uc_stack.ss_sp = f->stack;
     f->ctx.uc_stack.ss_size = stack_bytes;
     f->ctx.uc_link = NULL;
-    uintptr_t fp = (uintptr_t)f;   /* trampoline gets the fiber, not the arg */
+    uintptr_t fp = (uintptr_t)f;
     makecontext(&f->ctx, (void (*)(void))sxl_fiber_trampoline, 2,
                 (unsigned int)(fp >> 32), (unsigned int)(fp & 0xffffffffu));
     return f;
@@ -144,7 +126,6 @@ void sxl_fiber_switch(sxl_fiber *to) {
     sxl_fiber *from = t_cur;
     t_cur = to;
     swapcontext(&from->ctx, &to->ctx);
-    /* resumed */
 }
 
 void sxl_fiber_destroy(sxl_fiber *f) {
@@ -155,7 +136,6 @@ void sxl_fiber_destroy(sxl_fiber *f) {
 
 #endif
 
-/* =================== sync primitives =================== */
 
 #ifdef _WIN32
 
@@ -215,7 +195,6 @@ void sxl_scond_free(sxl_scond *c)                { pthread_cond_destroy(&c->c); 
 
 #endif
 
-/* =================== OS threads =================== */
 
 #ifdef _WIN32
 
@@ -280,12 +259,11 @@ int sxl_sthread_is_current(sxl_sthread *h) {
 
 #endif
 
-/* =================== time + GIL =================== */
 
 #ifdef _WIN32
 
 double sxl_conc_now(void) {
-    static LARGE_INTEGER freq;   /* thread-safe: written once, same value */
+    static LARGE_INTEGER freq;
     LARGE_INTEGER c;
     if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&c);
@@ -300,11 +278,9 @@ void sxl_conc_sleep(double seconds) {
 static CRITICAL_SECTION g_gil_cs;
 static int g_gil_active = 0;
 static int g_gil_cs_ready = 0;
-static __thread int t_gil_depth = 0;   /* how many times THIS thread holds it */
+static __thread int t_gil_depth = 0;
 
 void sxl_gil_activate(void) {
-    /* Called on the main thread BEFORE any worker thread exists, so the
-     * one-time critical-section init here is race-free. */
     if (!g_gil_cs_ready) {
         InitializeCriticalSection(&g_gil_cs);
         g_gil_cs_ready = 1;
@@ -333,10 +309,6 @@ void sxl_gil_release(void) {
     LeaveCriticalSection(&g_gil_cs);
 }
 
-/* Acquire unless this thread already holds the GIL - used by spawn: the
- * FIRST spawn takes the GIL for the main thread's session, later spawns
- * must not nest another hold (it would never be released). CRITICAL_SECTION
- * is recursive natively; the depth counter keeps acquire/release balanced. */
 void sxl_gil_hold(void) {
     if (t_gil_depth > 0) return;
     sxl_gil_acquire();
@@ -355,17 +327,14 @@ void sxl_conc_sleep(double seconds) {
     struct timespec ts;
     ts.tv_sec = (time_t)seconds;
     ts.tv_nsec = (long)((seconds - (double)(time_t)seconds) * 1e9);
-    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) { /* resume */ }
+    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {  }
 }
 
 static pthread_mutex_t g_gil;
 static int g_gil_active = 0;
 static int g_gil_init = 0;
-static __thread int t_gil_depth = 0;   /* how many times THIS thread holds it */
+static __thread int t_gil_depth = 0;
 
-/* The GIL is RECURSIVE: the same OS thread re-entering it (main thread
- * spawning a second worker, nested blocking points) must not deadlock
- * with itself. Windows uses CRITICAL_SECTION, which is recursive natively. */
 static void sxl_gil_init_mutex(void) {
     if (g_gil_init) return;
     pthread_mutexattr_t a;
@@ -381,9 +350,6 @@ void sxl_gil_deactivate(void) { sxl_gil_init_mutex(); pthread_mutex_lock(&g_gil)
 void sxl_gil_acquire(void)    { if (g_gil_active) { sxl_gil_init_mutex(); pthread_mutex_lock(&g_gil); t_gil_depth++; } }
 void sxl_gil_release(void)    { if (g_gil_active && t_gil_depth > 0) { t_gil_depth--; pthread_mutex_unlock(&g_gil); } }
 
-/* Acquire unless this thread already holds the GIL - used by spawn: the
- * FIRST spawn takes the GIL for the main thread's session, later spawns
- * must not nest another hold (it would never be released). */
 void sxl_gil_hold(void) {
     if (t_gil_depth > 0) return;
     sxl_gil_acquire();

@@ -1,4 +1,3 @@
-/* speedtest part 1: fib..sortuniq (compute + counting). */
 #include "bench.h"
 
 static long long fibrec(long long n) {
@@ -199,7 +198,7 @@ long long bench_crc32(void) {
     crc_table_init();
     static unsigned char block[4096];
     lcg_block4096(block);
-    size_t n = 4096 * 8192; /* 32MB */
+    size_t n = 4096 * 8192;
     unsigned char *data = malloc(n);
     for (size_t off = 0; off < n; off += 4096)
         memcpy(data + off, block, 4096);
@@ -208,7 +207,6 @@ long long bench_crc32(void) {
     return (long long)crc;
 }
 
-/* ---- compact SHA-256 (same standard implementation as C++/Rust) ---- */
 static const uint32_t K256[64] = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u,
     0x923f82a4u, 0xab1c5ed5u, 0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
@@ -273,7 +271,7 @@ static void sha256(const uint8_t *msg, size_t len, uint8_t out[32]) {
     free(buf);
 }
 
-static void sha_hex32(const uint8_t dg[32], char *out /* 65 bytes */) {
+static void sha_hex32(const uint8_t dg[32], char *out ) {
     static const char hexd[] = "0123456789abcdef";
     for (int i = 0; i < 32; i++) {
         out[2 * i] = hexd[dg[i] >> 4];
@@ -296,7 +294,7 @@ static long long hex_head_val(const char *h) {
 long long bench_sha256(void) {
     static unsigned char block[4096];
     lcg_block4096(block);
-    size_t dlen = 4096 * 2048; /* 8MB */
+    size_t dlen = 4096 * 2048;
     uint8_t *input = malloc(dlen + 64);
     for (size_t off = 0; off < dlen; off += 4096)
         memcpy(input + off, block, 4096);
@@ -368,7 +366,7 @@ long long bench_charfreq(void) {
     lcg_seed();
     for (int i = 0; i < 4096; i++)
         block[i] = (unsigned char)(32 + lcg_next() % 96);
-    size_t n = 4096 * 5120; /* 20MB */
+    size_t n = 4096 * 5120;
     unsigned char *text = malloc(n);
     for (size_t off = 0; off < n; off += 4096)
         memcpy(text + off, block, 4096);

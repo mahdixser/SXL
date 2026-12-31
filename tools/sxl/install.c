@@ -1,8 +1,3 @@
-/*
- * SXL installer implementation. See install.h.
- *
- * All messages are in English by design (same as the rest of the CLI).
- */
 #include "common.h"
 #include "install.h"
 #include <stdio.h>
@@ -28,9 +23,6 @@
 
 #define IBUF 2048
 
-/* ------------------------------------------------------------------ */
-/* Small helpers                                                       */
-/* ------------------------------------------------------------------ */
 
 static int is_dir(const char *p) {
     struct stat st;
@@ -42,7 +34,6 @@ static int is_file(const char *p) {
     return stat(p, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG;
 }
 
-/* mkdir -p for a single directory (creates missing parents). */
 static int ensure_dir(const char *path) {
     char tmp[IBUF];
     size_t n = strlen(path);
@@ -53,7 +44,7 @@ static int ensure_dir(const char *path) {
             char save = tmp[i];
             tmp[i] = '\0';
 #ifdef _WIN32
-            if (tmp[1] == ':' && tmp[2] == '\0') { tmp[i] = save; continue; } /* "C:" */
+            if (tmp[1] == ':' && tmp[2] == '\0') { tmp[i] = save; continue; }
             _mkdir(tmp);
 #else
             mkdir(tmp, 0755);
@@ -69,7 +60,6 @@ static int ensure_dir(const char *path) {
     return is_dir(path);
 }
 
-/* Full path of the binary that is running right now. */
 static int self_path(char *out, size_t outsz) {
 #ifdef _WIN32
     DWORD n = GetModuleFileNameA(NULL, out, (DWORD)outsz);
@@ -87,7 +77,6 @@ static void lower_copy(char *dst, size_t dstsz, const char *src) {
     dst[i] = '\0';
 }
 
-/* Is `dir` already a component of the PATH string `pathenv`? */
 static int path_has_dir(const char *pathenv, const char *dir) {
     if (!pathenv) return 0;
     char ldir[IBUF], lpath[IBUF * 2];
@@ -109,7 +98,6 @@ static int path_has_dir(const char *pathenv, const char *dir) {
     return 0;
 }
 
-/* Look for BIN_NAME in every PATH component. First hit wins. */
 static int find_on_path(char *out, size_t outsz) {
     const char *pathenv = getenv("PATH");
     if (!pathenv) return 0;
@@ -139,7 +127,6 @@ static int find_on_path(char *out, size_t outsz) {
     return 0;
 }
 
-/* Run `path --version` and parse "SXL x.y.z" out of the output. */
 static int probe_version(const char *exe, int *maj, int *min, int *pat) {
     char cmd[IBUF + 32], buf[8192];
     size_t got = 0;
@@ -165,12 +152,8 @@ static int ver_cmp(int a[3], int b[3]) {
     return 0;
 }
 
-/* ------------------------------------------------------------------ */
-/* PATH integration                                                    */
-/* ------------------------------------------------------------------ */
 
 #ifndef _WIN32
-/* Append `export PATH=...` to ~/.bashrc and ~/.profile (idempotent). */
 static void linux_update_rc(const char *dir) {
     const char *home = getenv("HOME");
     if (!home) {
@@ -205,7 +188,6 @@ static void linux_update_rc(const char *dir) {
     }
 }
 #else
-/* --- Windows: user PATH in HKCU\Environment + WM_SETTINGCHANGE --- */
 
 typedef LONG (WINAPI *RegOpenKeyExA_t)(HKEY, LPCSTR, DWORD, REGSAM, PHKEY);
 typedef LONG (WINAPI *RegQueryValueExA_t)(HKEY, LPCSTR, LPDWORD, LPDWORD, LPBYTE, LPDWORD);
@@ -235,7 +217,6 @@ static void win_broadcast_env(void) {
         SMTO_ABORTIFHUNG, 10000, &res);
 }
 
-/* Append `dir` to the user PATH (HKCU\Environment). Returns 1 if written. */
 static int win_add_path(const char *dir) {
     RegOpenKeyExA_t op; RegQueryValueExA_t qv; RegSetValueExA_t sv; RegCloseKey_t ck;
     if (!win_load_reg(&op, &qv, &sv, &ck)) return 0;
@@ -259,7 +240,6 @@ static int win_add_path(const char *dir) {
     return !already;
 }
 
-/* Remove `dir` from the user PATH. Returns 1 if rewritten. */
 static int win_remove_path(const char *dir) {
     RegOpenKeyExA_t op; RegQueryValueExA_t qv; RegSetValueExA_t sv; RegCloseKey_t ck;
     if (!win_load_reg(&op, &qv, &sv, &ck)) return 0;
@@ -308,11 +288,7 @@ static int win_remove_path(const char *dir) {
 }
 #endif
 
-/* ------------------------------------------------------------------ */
-/* Install target + existing-installation detection                    */
-/* ------------------------------------------------------------------ */
 
-/* Where this build installs itself by default. */
 static int default_target_dir(char *out, size_t outsz) {
 #ifdef _WIN32
     const char *base = getenv("LOCALAPPDATA");
@@ -321,7 +297,6 @@ static int default_target_dir(char *out, size_t outsz) {
         snprintf(out, outsz, "%s\\Programs\\SXL", base);
         return ensure_dir(out);
     }
-    /* Last resort: next to the running binary. */
     return self_path(out, outsz) && 1;
 #else
     if (access("/usr/local/bin", W_OK) == 0 && is_dir("/usr/local/bin")) {
@@ -349,20 +324,18 @@ static int exe_exists_in(const char *dir, char *out, size_t outsz) {
     return 0;
 }
 
-/* Find an existing installation: target dir first, then PATH. */
 static int find_existing(const char *targetdir, char *out, size_t outsz) {
     if (targetdir && exe_exists_in(targetdir, out, outsz)) return 1;
     return find_on_path(out, outsz);
 }
 
-/* Copy the running binary over `dst`. */
 static int copy_self(const char *dst) {
     char src[IBUF];
     if (!self_path(src, sizeof(src))) {
         fprintf(stderr, "install: cannot locate the running sxl binary\n");
         return 0;
     }
-    if (strcmp(src, dst) == 0) return 2; /* already this exact file */
+    if (strcmp(src, dst) == 0) return 2;
     FILE *in = fopen(src, "rb");
     if (!in) return 0;
     FILE *out = fopen(dst, "wb");
@@ -417,9 +390,6 @@ static void do_install(const char *targetdir) {
 #endif
 }
 
-/* ------------------------------------------------------------------ */
-/* sxl install                                                         */
-/* ------------------------------------------------------------------ */
 
 int sxl_cmd_install(int argc, char **argv) {
     int opt_status = 0, opt_replace = 0, opt_keep = 0;
@@ -433,7 +403,7 @@ int sxl_cmd_install(int argc, char **argv) {
         else if (strcmp(argv[i], "--replace") == 0 ||
                  strcmp(argv[i], "--update") == 0)  opt_replace = 1;
         else if (strcmp(argv[i], "--keep") == 0)    opt_keep = 1;
-        else if (strcmp(argv[i], "--yes") == 0)     opt_replace = 1; /* non-interactive default */
+        else if (strcmp(argv[i], "--yes") == 0)     opt_replace = 1;
         else if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) opt_dir = argv[++i];
         else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             printf(
@@ -477,13 +447,11 @@ int sxl_cmd_install(int argc, char **argv) {
 
     char existing[IBUF + 64] = "";
     int have_existing = find_existing(targetdir, existing, sizeof(existing));
-    /* The located file may be the running binary itself. */
     if (have_existing && have_self && strcmp(existing, self) == 0)
         have_existing = 0;
 
     int emaj = 0, emin = 0, epat = 0;
     int have_ver = have_existing ? probe_version(existing, &emaj, &emin, &epat) : 0;
-    /* Compare current build vs existing: >0 means this build is newer. */
     int cur[3] = { SXL_VERSION_MAJOR, SXL_VERSION_MINOR, SXL_VERSION_PATCH };
     int cmp = 0;
     if (have_ver) {
@@ -513,12 +481,10 @@ int sxl_cmd_install(int argc, char **argv) {
         return SXL_EXIT_OK;
     }
 
-    /* Something already exists - decide what to do. */
     int action_replace = 0;
     if (opt_replace)       action_replace = 1;
     else if (opt_keep)     action_replace = 0;
     else {
-        /* Interactive menu (English). */
         if (!have_ver) {
             printf("Found an existing '%s' at %s (version unknown).\n", BIN_NAME, existing);
             printf("  [1] Replace it with SXL %s\n", SXL_VERSION_STRING);
@@ -563,9 +529,6 @@ int sxl_cmd_install(int argc, char **argv) {
     return SXL_EXIT_OK;
 }
 
-/* ------------------------------------------------------------------ */
-/* sxl uninstall                                                       */
-/* ------------------------------------------------------------------ */
 
 int sxl_cmd_uninstall(int argc, char **argv) {
     int opt_yes = 0;
@@ -595,7 +558,6 @@ int sxl_cmd_uninstall(int argc, char **argv) {
     int have = 0;
     if (targetdir[0] && exe_exists_in(targetdir, found, sizeof(found))) have = 1;
     if (!have && find_on_path(found, sizeof(found))) have = 1;
-    /* Refuse to delete the binary we are running from. */
     if (have && have_self && strcmp(found, self) == 0) {
         printf("The running binary at %s IS the installed one.\n", found);
         printf("Delete it manually after use, or run this from a different copy.\n");

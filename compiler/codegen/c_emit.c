@@ -1,27 +1,3 @@
-/*
- * SXL - Ahead-of-time transpiler implementation (typed SXL AST -> C source).
- *
- * See c_emit.h for the design rationale and supported subset.
- *
- * Architecture: a single emitter struct holds the output FILE*, an error
- * sink, and a small indent counter. Two passes walk the program:
- *
- *   pass 1 (emit_decls): emit forward declarations for every user function,
- *                        so call-before-def and mutual recursion both work.
- *   pass 2 (emit_bodies + emit_top_level): emit function bodies, then the
- *                        main() that runs the program's top-level statements.
- *
- * Type resolution reuses the Phase 1 type system: an annotation AST node is
- * turned into a SxlType via sxl_type_from_ast, and the SxlType is mapped to a
- * C type string via c_type_of(). Variables without annotations are not
- * lowered (the program is rejected with a clear message) - native mode is
- * strictly typed by design, which is what makes the emitted C both correct
- * and optimizable.
- *
- * Every emit_* function writes directly to out and returns void; on a node
- * we cannot lower we call emit_error() and write nothing further for that
- * node, so the emitted C stays syntactically valid up to the failure point.
- */
 #include "c_emit.h"
 #include "type.h"
 #include "ast.h"
@@ -39,40 +15,22 @@ typedef struct {
     int error_count;
     int indent;
     SxlTypeArena arena;
-    /* Are we currently inside a function body? Controls whether top-level
-     * statements (which become main()) vs function-body statements are being
-     * emitted, and whether `return` is legal. */
     bool in_function;
 
-    /* Symbol table: maps a binding name to its declared SxlType, so the
-     * emitter can pick the right C format string for print(). A flat array
-     * with linear search is fine - functions are small and this is compile
-     * time. Names are borrowed from the AST arena (not freed). */
     struct { const char *name; size_t name_len; const SxlType *type; } *syms;
     size_t sym_count, sym_cap;
 
-    /* Function return types by name (bound during the declaration pass), so
-     * `xs: List[i64] = make_list()` can be lowered with the right C type. */
     struct { const char *name; size_t name_len; const SxlType *ret; } *funcs;
     size_t func_count, func_cap;
 
-    /* Which list element kinds this program actually uses (indexed by
-     * SxlTypeKind; scalar kinds and string are legal elements). Filled by a
-     * silent annotation scan before anything is emitted, so the matching C
-     * helper block lands in the file before its first use. */
     bool list_used[32];
 
-    /* Dict (key,value) kind pairs the program uses - the helper name encodes
-     * both kinds (sxl_dict_i64_f64_*), so we collect the distinct pairs. */
     struct { SxlTypeKind k, v; } *dict_pairs;
     size_t dict_count, dict_cap;
 
-    /* Counter for unique C identifiers (list/dict-iteration temporaries). */
     int uniq;
 } Emitter;
 
-/* Record a binding's type. Called from emit_assign when an annotation is
- * present. Re-binds if the name already exists in this scope. */
 static void sym_bind(Emitter *e, const char *name, size_t name_len, const SxlType *t) {
     for (size_t i = 0; i < e->sym_count; i++) {
         if (e->syms[i].name_len == name_len &&
@@ -100,8 +58,6 @@ static const SxlType *sym_lookup(Emitter *e, const char *name, size_t name_len) 
     return NULL;
 }
 
-/* Record a user function's return type (during the declaration pass) and
- * look it up later, so list-typed factory calls can be lowered. */
 static void func_bind_ret(Emitter *e, const char *name, size_t name_len,
                           const SxlType *ret) {
     if (e->func_count >= e->func_cap) {
@@ -136,14 +92,12 @@ static void emit_errorf(Emitter *e, SxlLoc loc, const char *fmt, ...) {
     emit_error(e, loc, buf);
 }
 
-/* ---- indentation helper ---- */
 
 static void indent(Emitter *e) { e->indent++; }
 static void dedent(Emitter *e) { e->indent--; }
 static void nl(Emitter *e) { fputc('\n', e->out); }
 static void putind(Emitter *e) { for (int i = 0; i < e->indent; i++) fputs("    ", e->out); }
 
-/* ---- map SxlType -> C type string ---- */
 
 static const char *c_type_of(const SxlType *t) {
     if (!t) return "/*?*/void";
@@ -165,10 +119,6 @@ static const char *c_type_of(const SxlType *t) {
     }
 }
 
-/* Short suffix for a lowered SxlTypeKind, used to build list/dict helper
- * names: List[i64] -> sxl_list_i64_*, Dict[i64, f64] -> sxl_dict_i64_f64_*.
- * Strings count as a lowered kind (literal-backed const char*). Returns NULL
- * for kinds we cannot lower as list/dict elements. */
 static const char *kind_suffix(SxlTypeKind k) {
     switch (k) {
         case SXLT_I8:   return "i8";
@@ -189,9 +139,6 @@ static const char *kind_suffix(SxlTypeKind k) {
 
 static bool kind_is_scalar(SxlTypeKind k) { return kind_suffix(k) != NULL; }
 
-/* Like c_type_of, but handles List[T] and Dict[K,V] (fills buf with e.g.
- * "sxl_list_i64 *" / "sxl_dict_i64_f64 *") since those names are built
- * dynamically. Scalar/string types are passed through to c_type_of. */
 static const char *c_type_buf(const SxlType *t, char *buf, size_t sz) {
     if (t && t->kind == SXLT_LIST && t->u.list.elem) {
         const char *sfx = kind_suffix(t->u.list.elem->kind);
@@ -211,8 +158,6 @@ static const char *c_type_buf(const SxlType *t, char *buf, size_t sz) {
     return c_type_of(t);
 }
 
-/* Record a used Dict key/value kind pair (deduplicated), so the matching
- * helper block can be emitted before first use. */
 static void dict_mark(Emitter *e, SxlTypeKind k, SxlTypeKind v) {
     for (size_t i = 0; i < e->dict_count; i++)
         if (e->dict_pairs[i].k == k && e->dict_pairs[i].v == v) return;
@@ -225,8 +170,6 @@ static void dict_mark(Emitter *e, SxlTypeKind k, SxlTypeKind v) {
     e->dict_count++;
 }
 
-/* Resolve an annotation AST node to a SxlType (or report an error and return
- * NULL). Caller frees nothing; the type lives in the emitter's arena. */
 static SxlType *resolve_type(Emitter *e, const AstNode *ann) {
     if (!ann) return NULL;
     bool ok = false; char *err = NULL;
@@ -243,7 +186,6 @@ static SxlType *resolve_type(Emitter *e, const AstNode *ann) {
         case SXLT_STRING:
             return t;
         case SXLT_LIST:
-            /* List[T] with a lowered T is a growable C struct. */
             if (t->u.list.elem && kind_is_scalar(t->u.list.elem->kind)) {
                 e->list_used[t->u.list.elem->kind] = true;
                 return t;
@@ -253,8 +195,6 @@ static SxlType *resolve_type(Emitter *e, const AstNode *ann) {
                 "(List[List[...]] / List[Dict[...]] not lowered yet)");
             return NULL;
         case SXLT_DICT:
-            /* Dict[K, V] with lowered K and V becomes an insertion-ordered
-             * hash table (CPython-style compact layout). */
             if (t->u.dict.key && t->u.dict.val &&
                 kind_is_scalar(t->u.dict.key->kind) &&
                 kind_is_scalar(t->u.dict.val->kind)) {
@@ -273,15 +213,6 @@ static SxlType *resolve_type(Emitter *e, const AstNode *ann) {
     }
 }
 
-/* ---- silent annotation scan (which list element kinds are used?) ----
- *
- * The C helper functions for a list kind must appear in the generated file
- * before the first use, i.e. before the forward declarations that mention
- * the struct type. So before emitting anything we walk the program's
- * statements only (annotations live exclusively on bindings and function
- * signatures - expressions never carry them) and mark each List[scalar]
- * element kind. Errors are intentionally ignored here: the real resolve
- * during emission reports them once, with locations. */
 
 static void scan_block(Emitter *e, const AstBlock *b);
 
@@ -333,7 +264,7 @@ static void scan_stmt(Emitter *e, const AstNode *s) {
             scan_block(e, s->u.block.body);
             return;
         default:
-            return;  /* no annotations inside other statements */
+            return;
     }
 }
 
@@ -343,19 +274,6 @@ static void scan_block(Emitter *e, const AstBlock *b) {
         scan_stmt(e, b->items[i]);
 }
 
-/* ---- C helper block for one list element kind ----
- *
- * Emit struct + new/push/get/set/len helpers for sxl_list_<suffix>. The
- * get/set helpers are bounds-checked with Python-style negative indexing,
- * so native SXL is memory-safe where equivalent C would not be: an out-of
- * range index aborts with a clear message instead of corrupting memory.
- *
- * Memory model for this cut: list structs are malloc'd and deliberately
- * not freed until process exit (the OS reclaims them). This keeps the
- * lowering simple and the semantics Python-like (aliasing on assignment,
- * pass-by-reference into functions); a refcounting pass is future work.
- * Cost: each list *creation* allocates for the program's lifetime, so
- * creating lists inside frequently-called functions grows memory. */
 
 static void emit_list_helpers(Emitter *e, SxlTypeKind k) {
     const char *sfx = kind_suffix(k);
@@ -413,8 +331,6 @@ static void emit_list_helpers(Emitter *e, SxlTypeKind k) {
         ct, sfx, sfx, sfx,
         sfx, sfx, ct, sfx,
         sfx, sfx);
-    /* Containment helper for `x in xs` (linear scan; strings compare by
-     * content, everything else by value). */
     const char *cmp = (k == SXLT_STRING) ? "strcmp(l->data[i], v) == 0"
                                          : "l->data[i] == v";
     fprintf(e->out,
@@ -426,19 +342,7 @@ static void emit_list_helpers(Emitter *e, SxlTypeKind k) {
         "\n", sfx, sfx, ct, cmp);
 }
 
-/* ---- C helper block for one Dict key/value kind pair ----
- *
- * CPython-style compact dict, restricted to lowered keys/values: entries
- * are appended in insertion order (so `for k in d` matches Python), and a
- * separate power-of-two index table maps hash slots to entry indices
- * (0 = empty, otherwise entry index + 1). Deletion is not lowered in this
- * cut, which keeps the layout append-only and the iteration order stable.
- * get() aborts on a missing key - the native equivalent of KeyError - so
- * native SXL never silently reads uninitialized memory. */
 
-/* Body that computes `sxl_u64 h` from a key named `k`. Integers/bool use a
- * Murmur-style 64-bit finalizer; floats hash their bit pattern; strings use
- * FNV-1a over the bytes. */
 static void dict_key_hash_body(SxlTypeKind k, FILE *out) {
     switch (k) {
         case SXLT_STRING:
@@ -456,7 +360,7 @@ static void dict_key_hash_body(SxlTypeKind k, FILE *out) {
             "    h ^= h >> 33; h *= 0xff51afd7ed558ccdULL;\n"
             "    h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53ULL; h ^= h >> 33;\n", out);
             return;
-        default:  /* integers and bool */
+        default:
             fputs(
             "    sxl_u64 h = (sxl_u64)(sxl_i64)k;\n"
             "    h ^= h >> 33; h *= 0xff51afd7ed558ccdULL;\n"
@@ -565,13 +469,11 @@ static void emit_dict_helpers(Emitter *e, SxlTypeKind kk, SxlTypeKind vk) {
             dn, dn);
 }
 
-/* ---- forward decls for the recursive emitters ---- */
 
 static void emit_expr(Emitter *e, const AstNode *n);
 static void emit_stmt(Emitter *e, const AstNode *s);
 static void emit_block(Emitter *e, const AstBlock *b);
 
-/* ---- expression emission ---- */
 
 static void emit_binop(Emitter *e, const AstNode *n) {
     const char *op = NULL;
@@ -580,11 +482,9 @@ static void emit_binop(Emitter *e, const AstNode *n) {
         case BIN_SUB: op = "-"; break;
         case BIN_MUL: op = "*"; break;
         case BIN_DIV: op = "/"; break;
-        case BIN_FLOORDIV: op = "/"; break;  /* integer floor for ints; see below */
+        case BIN_FLOORDIV: op = "/"; break;
         case BIN_MOD: op = "%"; break;
         case BIN_POW: {
-            /* C has no ** operator; emit a call to a runtime helper. We
-             * declare sxl_pow in the preamble. */
             fputs("sxl_pow(", e->out);
             emit_expr(e, n->u.binop.lhs);
             fputs(", ", e->out);
@@ -607,8 +507,6 @@ static void emit_binop(Emitter *e, const AstNode *n) {
 
 static void emit_compare(Emitter *e, const AstNode *n);
 
-/* Lookups used by the formatting helpers and containment lowering; defined
- * after the symbol-table helpers below. */
 static const SxlType *sym_list_of(Emitter *e, const AstNode *n);
 static const SxlType *sym_dict_of(Emitter *e, const AstNode *n);
 static const SxlType *container_elem_type(const SxlType *t);
@@ -623,8 +521,6 @@ static void emit_compare(Emitter *e, const AstNode *n) {
         case CMP_LE: op = "<="; break;
         case CMP_GE: op = ">="; break;
         case CMP_IN: case CMP_NOTIN: {
-            /* Containment: `x in xs` (annotated list, linear scan) and
-             * `k in d` (annotated dict, hash probe). `not in` negates. */
             const SxlType *lt = sym_list_of(e, n->u.compare.rhs);
             const SxlType *dt = lt ? NULL : sym_dict_of(e, n->u.compare.rhs);
             if (!lt && !dt) {
@@ -664,7 +560,6 @@ static void emit_compare(Emitter *e, const AstNode *n) {
 }
 
 static void emit_logical(Emitter *e, const AstNode *n) {
-    /* and / or short-circuit in C exactly as in SXL. */
     fputc('(', e->out);
     emit_expr(e, n->u.logical.lhs);
     fputs(n->u.logical.is_or ? " || " : " && ", e->out);
@@ -686,25 +581,16 @@ static void emit_unary(Emitter *e, const AstNode *n) {
     fputc(')', e->out);
 }
 
-/* If n is a plain name bound to a List[scalar], return its type; else NULL.
- * Defined here (before the formatting helpers) since they consult it. */
 static const SxlType *sym_list_of(Emitter *e, const AstNode *n);
 static const SxlType *sym_dict_of(Emitter *e, const AstNode *n);
 static const SxlType *container_elem_type(const SxlType *t);
 
-/* Best-effort: does this expression produce a float value? Used to pick the
- * printf format for print(). A full type inference pass would be more
- * precise, but the common cases (float literal, float arithmetic, a name we
- * saw declared as f32/f64) are covered here. False negatives fall back to
- * the integer format, which still compiles - they just print wrong, so the
- * user sees it immediately. */
 static bool expr_is_float(const AstNode *n) {
     if (!n) return false;
     switch (n->kind) {
         case AST_FLOAT: return true;
-        case AST_NAME: return false;  /* checked by the caller via sym_lookup */
+        case AST_NAME: return false;
         case AST_BINOP:
-            /* x ** y is dispatched via sxl_pow_d which returns double. */
             if (n->u.binop.op == BIN_POW) return true;
             return expr_is_float(n->u.binop.lhs) || expr_is_float(n->u.binop.rhs);
         case AST_UNARY:
@@ -716,10 +602,6 @@ static bool expr_is_float(const AstNode *n) {
     }
 }
 
-/* Does this expression produce a float value, taking the symbol table into
- * account? A name bound to f32/f64 is a float; arithmetic on any float is a
- * float; a list element is a float when the list's element type is. This is
- * the hook print() uses to pick %g vs %lld. */
 static bool expr_is_float_typed(Emitter *e, const AstNode *n) {
     if (!n) return false;
     if (n->kind == AST_NAME) {
@@ -727,9 +609,6 @@ static bool expr_is_float_typed(Emitter *e, const AstNode *n) {
         return t && (t->kind == SXLT_F32 || t->kind == SXLT_F64);
     }
     if (n->kind == AST_CALL && n->u.call.callee && n->u.call.callee->kind == AST_NAME) {
-        /* A call to a typed user function: its return type tells us the
-         * value's kind. This fixes `print(area(2.0))` printing as an int
-         * when area returns f64. */
         const SxlType *rt = func_ret_lookup(e,
             n->u.call.callee->u.name.name, n->u.call.callee->u.name.len);
         return rt && (rt->kind == SXLT_F32 || rt->kind == SXLT_F64);
@@ -749,11 +628,9 @@ static bool expr_is_float_typed(Emitter *e, const AstNode *n) {
     if (n->kind == AST_TERNARY)
         return expr_is_float_typed(e, n->u.ternary.then_branch) ||
                expr_is_float_typed(e, n->u.ternary.else_branch);
-    return expr_is_float(n);  /* literals */
+    return expr_is_float(n);
 }
 
-/* Does this expression produce a bool value, taking the symbol table into
- * account? Used by print() to pick the %s/"True"/"False" formatting. */
 static bool expr_is_bool_typed(Emitter *e, const AstNode *n) {
     if (!n) return false;
     if (n->kind == AST_BOOL) return true;
@@ -767,15 +644,11 @@ static bool expr_is_bool_typed(Emitter *e, const AstNode *n) {
         const SxlType *el = ct ? container_elem_type(ct) : NULL;
         return el && el->kind == SXLT_BOOL;
     }
-    /* Comparisons and logical ops produce bool. */
     if (n->kind == AST_COMPARE || n->kind == AST_LOGICAL) return true;
     if (n->kind == AST_UNARY && n->u.unary.op == UN_NOT) return true;
     return false;
 }
 
-/* Does this expression produce a string value? Used by print() to pass the
- * argument raw to %s. Strings come from literals, string-typed names, or
- * list/dict elements whose element type is string. */
 static bool expr_is_string_typed(Emitter *e, const AstNode *n) {
     if (!n) return false;
     if (n->kind == AST_STRING) return true;
@@ -792,7 +665,6 @@ static bool expr_is_string_typed(Emitter *e, const AstNode *n) {
     return false;
 }
 
-/* If n is a plain name bound to a List[scalar], return its type; else NULL. */
 static const SxlType *sym_list_of(Emitter *e, const AstNode *n) {
     if (!n || n->kind != AST_NAME) return NULL;
     const SxlType *t = sym_lookup(e, n->u.name.name, n->u.name.len);
@@ -800,8 +672,6 @@ static const SxlType *sym_list_of(Emitter *e, const AstNode *n) {
             kind_is_scalar(t->u.list.elem->kind)) ? t : NULL;
 }
 
-/* If n is a plain name bound to a Dict[K,V] with lowered K/V, return its
- * type; else NULL. */
 static const SxlType *sym_dict_of(Emitter *e, const AstNode *n) {
     if (!n || n->kind != AST_NAME) return NULL;
     const SxlType *t = sym_lookup(e, n->u.name.name, n->u.name.len);
@@ -810,8 +680,6 @@ static const SxlType *sym_dict_of(Emitter *e, const AstNode *n) {
             kind_is_scalar(t->u.dict.val->kind)) ? t : NULL;
 }
 
-/* Element/value C type of a list-or-dict container type (dicts contribute
- * their value type). Used for casts and print() formatting. */
 static const SxlType *container_elem_type(const SxlType *t) {
     if (t->kind == SXLT_LIST) return t->u.list.elem;
     if (t->kind == SXLT_DICT) return t->u.dict.val;
@@ -819,8 +687,6 @@ static const SxlType *container_elem_type(const SxlType *t) {
 }
 
 static void emit_call(Emitter *e, const AstNode *n) {
-    /* `print(...)` is special-cased to printf for scalars; other calls go to
-     * user functions (resolved by name at C compile time). */
     if (n->u.call.callee && n->u.call.callee->kind == AST_NAME) {
         const char *nm = n->u.call.callee->u.name.name;
         size_t nl = n->u.call.callee->u.name.len;
@@ -858,7 +724,6 @@ static void emit_call(Emitter *e, const AstNode *n) {
             return;
         }
         if (nl == 5 && memcmp(nm, "print", 5) == 0) {
-            /* Printing a whole list or dict needs a to-string; refuse clearly. */
             for (size_t i = 0; i < n->u.call.arg_count; i++) {
                 if (sym_list_of(e, n->u.call.args[i])) {
                     emit_error(e, n->loc,
@@ -871,12 +736,6 @@ static void emit_call(Emitter *e, const AstNode *n) {
                         "print keys or values individually");
                 }
             }
-            /* Emit a printf with a format chosen per argument. We support one
-             * or more scalar arguments. */
-            /* Emit one comma-expression of printfs so the whole thing is a
-             * single C expression (AST_EXPR_STMT will tack on the trailing
-             * semicolon). Float args use sxl_print_float to match the
-             * interpreter's trailing-.0 formatting. */
             fputs("(", e->out);
             for (size_t i = 0; i < n->u.call.arg_count; i++) {
                 const AstNode *a = n->u.call.args[i];
@@ -903,7 +762,6 @@ static void emit_call(Emitter *e, const AstNode *n) {
             return;
         }
     }
-    /* Method-style calls on lists: xs.append(v) / xs.push(v). */
     if (n->u.call.callee && n->u.call.callee->kind == AST_ATTR) {
         const AstNode *attr = n->u.call.callee;
         bool is_append = attr->u.attr.attr_len == 6 &&
@@ -930,7 +788,6 @@ static void emit_call(Emitter *e, const AstNode *n) {
             }
         }
     }
-    /* Generic user-function call. */
     emit_expr(e, n->u.call.callee);
     fputc('(', e->out);
     for (size_t i = 0; i < n->u.call.arg_count; i++) {
@@ -950,7 +807,6 @@ static void emit_expr(Emitter *e, const AstNode *n) {
             fprintf(e->out, "%.17g", n->u.floating.v);
             return;
         case AST_STRING: {
-            /* Emit as a C string literal, escaping quotes and backslashes. */
             fputc('"', e->out);
             for (size_t i = 0; i < n->u.string.len; i++) {
                 char c = n->u.string.v[i];
@@ -987,7 +843,6 @@ static void emit_expr(Emitter *e, const AstNode *n) {
             return;
         case AST_CALL: emit_call(e, n); return;
         case AST_ASSIGN:
-            /* Assignment is an expression in SXL; in C it is too. */
             fputc('(', e->out);
             emit_expr(e, n->u.assign.target);
             fputs(" = ", e->out);
@@ -995,10 +850,6 @@ static void emit_expr(Emitter *e, const AstNode *n) {
             fputc(')', e->out);
             return;
         case AST_INDEX: {
-            /* Indexing is lowered for annotated lists (bounds-checked get
-             * with Python-style negative indexing) and dicts (hash lookup;
-             * a missing key aborts - the native KeyError). The helpers
-             * already return the element/value type. */
             const SxlType *lt = sym_list_of(e, n->u.index.obj);
             if (lt) {
                 fprintf(e->out, "sxl_list_%s_get(",
@@ -1035,22 +886,18 @@ static void emit_expr(Emitter *e, const AstNode *n) {
     }
 }
 
-/* ---- statement emission ---- */
 
 static void emit_assign(Emitter *e, const AstNode *s) {
     const AstNode *target = s->u.assign.target;
     const AstNode *value  = s->u.assign.value;
     const AstNode *ann    = s->u.assign.annotation;
 
-    /* New binding with a type annotation. */
     if (ann && target && target->kind == AST_NAME) {
         SxlType *t = resolve_type(e, ann);
         if (!t) return;
         sym_bind(e, target->u.name.name, target->u.name.len, t);
         putind(e);
         if (t->kind == SXLT_LIST) {
-            /* List bindings: create from a literal, alias another list, or
-             * take the result of a function whose return type is List[T]. */
             const char *sfx = kind_suffix(t->u.list.elem->kind);
             char tb[64];
             fputs(c_type_buf(t, tb, sizeof tb), e->out);
@@ -1070,8 +917,6 @@ static void emit_assign(Emitter *e, const AstNode *s) {
                 return;
             }
             if (value && value->kind == AST_NAME) {
-                /* Alias: both names now refer to the same list (Python
-                 * semantics - mutations through either are visible). */
                 emit_expr(e, value);
                 fputs(";", e->out);
                 nl(e);
@@ -1100,8 +945,6 @@ static void emit_assign(Emitter *e, const AstNode *s) {
             return;
         }
         if (t->kind == SXLT_DICT) {
-            /* Dict bindings: create from a dict literal, alias another dict,
-             * or take the result of a function returning Dict[K, V]. */
             char tb[64];
             fputs(c_type_buf(t, tb, sizeof tb), e->out);
             fprintf(e->out, " %.*s = ", (int)target->u.name.len, target->u.name.name);
@@ -1128,8 +971,6 @@ static void emit_assign(Emitter *e, const AstNode *s) {
                 return;
             }
             if (value && value->kind == AST_NAME) {
-                /* Alias: both names refer to the same dict (Python
-                 * semantics - mutations through either are visible). */
                 emit_expr(e, value);
                 fputs(";", e->out);
                 nl(e);
@@ -1166,9 +1007,6 @@ static void emit_assign(Emitter *e, const AstNode *s) {
         return;
     }
 
-    /* Element assignment: xs[i] = v on an annotated list (bounds-checked
-     * set with Python-style negative indexing) or d[k] = v on an annotated
-     * dict (hash put - inserts or updates, matching Python). */
     if (target && target->kind == AST_INDEX) {
         const SxlType *lt = sym_list_of(e, target->u.index.obj);
         if (lt) {
@@ -1210,7 +1048,6 @@ static void emit_assign(Emitter *e, const AstNode *s) {
         return;
     }
 
-    /* Plain reassignment (no annotation): the variable was declared earlier. */
     putind(e);
     emit_expr(e, target);
     fputs(" = ", e->out);
@@ -1222,10 +1059,6 @@ static void emit_assign(Emitter *e, const AstNode *s) {
 static void emit_augassign(Emitter *e, const AstNode *s) {
     const AstNode *target = s->u.augassign.target;
 
-    /* Compound assign on a list element: xs[i] += v lowers to a bounds
-     * checked get, the arithmetic, then a set. The index expression is
-     * emitted twice (get and set); index expressions must be pure, which
-     * the common cases (literals, plain names) always are. */
     if (target && target->kind == AST_INDEX) {
         const SxlType *lt = sym_list_of(e, target->u.index.obj);
         if (lt) {
@@ -1267,9 +1100,6 @@ static void emit_augassign(Emitter *e, const AstNode *s) {
             nl(e);
             return;
         }
-        /* Compound assign on a dict value: d[k] += v lowers to get + op +
-         * put. Like Python, a missing key raises (here: aborts with a
-         * clear message) rather than silently creating one. */
         const SxlType *dt = sym_dict_of(e, target->u.index.obj);
         if (dt) {
             const char *binop = NULL;
@@ -1392,11 +1222,6 @@ static void emit_while(Emitter *e, const AstNode *s) {
     nl(e);
 }
 
-/* `for x in range(a, b)` lowers to a C counting loop; `for x in xs` over an
- * annotated list lowers to an index loop with a per-iteration element copy
- * (like Python, the loop sees appends made by its own body); `for k in d`
- * over an annotated dict walks the entries array, which preserves insertion
- * order - exactly Python's dict iteration contract. */
 static void emit_for(Emitter *e, const AstNode *s) {
     const AstNode *iter = s->u.for_stmt.iterable;
     const AstNode *tgt = s->u.for_stmt.target;
@@ -1413,7 +1238,6 @@ static void emit_for(Emitter *e, const AstNode *s) {
     if (!is_range) {
         const SxlType *dt = sym_dict_of(e, iter);
         if (dt) {
-            /* Dict iteration over keys, in insertion order. */
             const char *ktc = c_type_of(dt->u.dict.key);
             char it[32];
             snprintf(it, sizeof(it), "sxl_it_%d", e->uniq++);
@@ -1449,7 +1273,6 @@ static void emit_for(Emitter *e, const AstNode *s) {
                 "an annotated List[scalar] or a Dict[K, V] in this release");
             return;
         }
-        /* List iteration: unique index temp, element copied to the target. */
         char it[32];
         snprintf(it, sizeof(it), "sxl_it_%d", e->uniq++);
         putind(e);
@@ -1531,8 +1354,6 @@ static void emit_stmt(Emitter *e, const AstNode *s) {
         case AST_PASS:
             putind(e); fputs("/*pass*/;", e->out); nl(e); return;
         case AST_EXPR_STMT: {
-            /* AST_EXPR_STMT stores its single expression in a 1-element block
-             * (the AST reuses u.block.body for this), so unwrap it first. */
             const AstNode *expr = NULL;
             if (s->u.block.body && s->u.block.body->count > 0)
                 expr = s->u.block.body->items[0];
@@ -1546,10 +1367,6 @@ static void emit_stmt(Emitter *e, const AstNode *s) {
             emit_block(e, s->u.block.body);
             return;
         case AST_FUNC:
-            /* A nested function def: emit it inline as a C function (C allows
-             * function declarations inside blocks but not definitions; we
-             * instead emit it at the top level by treating the program pass
-             * as already having done so). For simplicity we error here. */
             emit_error(e, s->loc, "native mode: nested function definitions not supported yet");
             return;
         default:
@@ -1565,7 +1382,6 @@ static void emit_block(Emitter *e, const AstBlock *b) {
         emit_stmt(e, b->items[i]);
 }
 
-/* ---- function emission ---- */
 
 static void emit_func_decl(Emitter *e, const AstNode *fn) {
     SxlType *ret = fn->u.func.return_type ? resolve_type(e, fn->u.func.return_type)
@@ -1601,9 +1417,6 @@ static void emit_func_decl(Emitter *e, const AstNode *fn) {
 static void emit_func_body(Emitter *e, const AstNode *fn) {
     bool saved = e->in_function;
     e->in_function = true;
-    /* Functions don't close over top-level bindings in this cut, so we
-     * snapshot the symbol table, bind the parameters fresh, emit the body,
-     * and restore. This keeps each function's locals isolated. */
     size_t saved_sym_count = e->sym_count;
     for (size_t i = 0; i < fn->u.func.param_count; i++) {
         const AstNode *ann = fn->u.func.param_types ? fn->u.func.param_types[i] : NULL;
@@ -1625,10 +1438,9 @@ static void emit_func_body(Emitter *e, const AstNode *fn) {
     nl(e);
     nl(e);
     e->in_function = saved;
-    e->sym_count = saved_sym_count;  /* drop the function's locals */
+    e->sym_count = saved_sym_count;
 }
 
-/* ---- preamble ---- */
 
 static void emit_preamble(Emitter *e, const char *src_file) {
     fprintf(e->out,
@@ -1693,7 +1505,6 @@ static void emit_preamble(Emitter *e, const char *src_file) {
         SXL_VERSION_STRING, src_file);
 }
 
-/* ---- public entry ---- */
 
 int sxl_c_emit_program(const AstBlock *program, const char *file,
                        FILE *out,
@@ -1723,9 +1534,6 @@ int sxl_c_emit_program(const AstBlock *program, const char *file,
 
     emit_preamble(&e, file);
 
-    /* Pass 0: silent scan for the List[scalar] element kinds and Dict[K,V]
-     * pairs this program uses, then emit the matching C helper blocks. These
-     * must precede the forward declarations, which mention the struct types. */
     scan_block(&e, program);
     bool any_lists = false;
     for (int k = 0; k < 32; k++) {
@@ -1743,9 +1551,6 @@ int sxl_c_emit_program(const AstBlock *program, const char *file,
             emit_dict_helpers(&e, e.dict_pairs[i].k, e.dict_pairs[i].v);
     }
 
-    /* Pass 1: forward declarations for every top-level function. This makes
-     * call-before-def and mutual recursion work without ordering. Return
-     * types are recorded so list-typed factory calls can be lowered. */
     fputs("/* ---- forward declarations ---- */\n", out);
     if (program) {
         for (size_t i = 0; i < program->count; i++) {
@@ -1766,14 +1571,11 @@ int sxl_c_emit_program(const AstBlock *program, const char *file,
     }
     fputs("\n", out);
 
-    /* Pass 2: function bodies. */
     fputs("/* ---- function definitions ---- */\n", out);
     if (program) {
         for (size_t i = 0; i < program->count; i++) {
             AstNode *s = program->items[i];
             if (s && s->kind == AST_FUNC) {
-                /* v1.28.0: async functions cannot run as plain C - they
-                 * need the coroutine runtime. Fail the build loudly. */
                 if (s->u.func.is_async) {
                     emit_errorf(&e, s->loc,
                         "native mode: async def '%s' not supported yet "
@@ -1785,7 +1587,6 @@ int sxl_c_emit_program(const AstBlock *program, const char *file,
         }
     }
 
-    /* main(): the program's top-level statements run here, in order. */
     fputs("/* ---- program entry ---- */\n", out);
     fputs("int main(void) {\n", out);
     e.indent = 1;

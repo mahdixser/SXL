@@ -1,6 +1,3 @@
-/* speedtest shared helpers - identical algorithms across languages.
-   No -march=native, no -ffast-math anywhere: float results must be
-   bit-identical across C, C++, Rust, Python and SXL. */
 #ifndef SPEEDTEST_BENCH_H
 #define SPEEDTEST_BENCH_H
 
