@@ -1,11 +1,4 @@
 #!/usr/bin/env python3
-# speedtest matrix runner: builds every language's binary, runs each
-# benchmark N times per language, verifies checksum agreement across
-# languages, and writes results.csv.
-#
-# Usage:
-#   python3 run.py --runs 3              # full build + timed matrix
-#   python3 run.py --runs 1 --verify-only  # checksum agreement pass only
 import argparse
 import csv
 import os
@@ -50,17 +43,17 @@ DOMAINS = {
     "httpget": "network", "httpparse": "network", "pingpong": "network",
 }
 
-# hand-written asm kernels
+
 ASM_BENCHES = [
     "loop_lcg", "fib", "primes_trial", "digitsum", "popcount", "crc32",
     "wordcount", "charfreq", "matmul", "histogram", "dot_f64", "stats",
     "movavg", "mandel",
 ]
 
-# languages that implement each benchmark (asm handled by ASM_BENCHES)
+
 EXCLUDE = {
-    "jsonparse": {"c", "cpp", "rust"},      # no stdlib JSON in C/C++; Rust has none in std
-    "gzip": {"rust"},                        # no stdlib deflate in Rust
+    "jsonparse": {"c", "cpp", "rust"},      
+    "gzip": {"rust"},                        
 }
 LANGS = ["c", "cpp", "rust", "python", "sxl-aot", "sxl-jit"]
 
@@ -204,7 +197,7 @@ def main():
         langs_for[b] = ls
 
     rows = []
-    ref = {}  # benchmark -> canonical checksum (prefer C, else python)
+    ref = {}  
     for b in BENCHES:
         print("==", b)
         for l in langs_for[b]:
@@ -248,9 +241,9 @@ def main():
                 if r["bench"] != b or r["status"] != "ok":
                     continue
                 if r["lang"] in ("c", "python") and b not in ("gzip",):
-                    continue  # reference langs
+                    continue  
                 if b == "gzip":
-                    continue  # compressor-specific by design
+                    continue  
                 if int(r["checksum"]) != want:
                     print("  MISMATCH %s %s: %s != %s" % (r["lang"], b, r["checksum"], want))
                     bad += 1

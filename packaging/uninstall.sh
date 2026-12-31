@@ -1,5 +1,5 @@
 #!/bin/sh
-# SXL uninstaller: removes the binaries and the PATH lines install.sh added.
+
 set -eu
 PREFIX="${1:-$HOME/.local/bin}"
 rm -f "$PREFIX/sxl" "$PREFIX/sxlrt"

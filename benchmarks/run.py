@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+
 """PHASE 0 benchmark harness for SX Lang.
 
 Runs the 5 core workloads (fib, loop_sum, matmul, tokenize, bintree) across
@@ -52,7 +52,7 @@ def variants():
     out = []
     for b in BENCHES:
         out.append(("sxl-vm", b, ["./sxl", "run", f"benchmarks/src/{b}.sx"], None))
-        # v1.12.0: the native AOT backend (shared codegen, no C transpilation)
+        
         out.append(("sxl-aot", b, [f"benchmarks/bin/{b}_aot"], None))
         out.append(("sxl-native", b, [f"benchmarks/bin/{b}_sxl", "run", f"benchmarks/src/{b}.sx"], None))
         out.append(("c", b, None, f"benchmarks/bin/{b}"))
@@ -83,11 +83,11 @@ def main():
     want_benches = None if args.benchs == "all" else set(args.benchs.split(","))
 
     os.chdir(os.path.dirname(HERE))
-    # Build native binaries.
+    
     for b in BENCHES:
         build_c(b)
         build_rust(b)
-        # v1.12.0: AOT-compile every benchmark with the native backend.
+        
         aot = os.path.join(HERE, "bin", b + "_aot")
         os.makedirs(os.path.dirname(aot), exist_ok=True)
         subprocess.run(["./sxl", "build", "-o", aot, f"benchmarks/src/{b}.sx"],
@@ -104,7 +104,7 @@ def main():
                 continue
             argv = [binpath]
         if argv is not None and argv[0].startswith("benchmarks/bin") and not os.path.exists(argv[0]):
-            continue  # native binary not built (subset limitation) - skip quietly
+            continue  
         ok, rows = measure(argv, args.runs)
         if not ok:
             continue
@@ -128,7 +128,7 @@ def main():
         wcsv.writerows(results)
     print(f"wrote {args.csv}")
 
-    # Markdown, grouped by bench with speedup vs python.
+    
     hdr = f"| {'benchmark':9} | {'lang':10} | {'wall mean (s)':>13} | {'min':>8} | {'max':>8} | {'peak RSS (MB)':>13} | {'binary (KB)':>11} |"
     print(hdr)
     print("|" + "-" * (len(hdr) - 1) + "|")

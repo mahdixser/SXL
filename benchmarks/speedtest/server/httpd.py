@@ -1,7 +1,4 @@
 #!/usr/bin/env python3
-# speedtest HTTP fixture server: one deterministic 4096-byte body,
-# connection per request, single-threaded (the same server for every
-# language's httpget benchmark).
 import socket
 
 HOST = "127.0.0.1"

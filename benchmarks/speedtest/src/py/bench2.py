@@ -1,4 +1,4 @@
-# speedtest (CPython) part 2: stats..pingpong.
+
 import math
 import json
 import base64

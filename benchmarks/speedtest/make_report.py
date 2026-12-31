@@ -1,7 +1,4 @@
 #!/usr/bin/env python3
-# Renders speedtest.md (repo root) from benchmarks/speedtest/results.csv.
-# Re-run after every benchmark matrix pass; the doc is always generated,
-# never hand-edited.
 import csv
 import math
 import os
@@ -133,7 +130,7 @@ def gcc_version():
 def main():
     rows = load_rows()
 
-    # reference checksum per bench: C first, then python
+    
     ref = {}
     for b in BENCHES:
         for l in ("c", "cpp", "rust", "python", "sxl-aot", "sxl-jit", "sxl-aot", "sxl-jit"):
@@ -142,7 +139,7 @@ def main():
                 ref[b] = rows[k]["checksum"]
                 break
 
-    # SXL best-of (AOT preferred when present and consistent)
+    
     def sxl_entry(b):
         refcs = ref.get(b)
         cands = []
@@ -159,12 +156,12 @@ def main():
         return {"wall": wall, "backend": backend.replace("sxl-", ""),
                 "checksum": cs, "mismatch": mism}
 
-    # per-bench C reference time
+    
     def ctime(b):
         k = (b, "c")
         return rows[k]["wall"] if k in rows else None
 
-    # ratio computation with mismatch detection
+    
     data = {}
     for b in BENCHES:
         data[b] = {}
@@ -183,7 +180,7 @@ def main():
             for l in data[b]:
                 data[b][l]["ratio"] = data[b][l]["wall"] / ct
 
-    # geomeans
+    
     overall = {}
     for l in LANGS:
         vals = [data[b][l]["ratio"] for b in BENCHES
@@ -200,7 +197,7 @@ def main():
                     and "ratio" in data[b][l] and DOMAIN_FA_KEY[b] == d]
             per_domain[d][l] = geomean(vals)
 
-    # gather environment
+    
     cpu = ""
     with open("/proc/cpuinfo") as f:
         for line in f:
@@ -220,7 +217,7 @@ def main():
     today = datetime.date.today().isoformat()
     ver = sxl_version()
 
-    # ---------- markdown ----------
+    
     o = []
     o.append("# 🏎️ SXL Speedtest — بنچمارک جامع سرعت SX Lang\n")
     o.append("> مقایسهٔ سرعت اجرای **%s** در برابر C، C++، Rust، CPython و اسمبلی دستی x86-64" % ver)
@@ -235,7 +232,7 @@ def main():
     o.append("| **روش** | wall-clock خارجی، بهترین از ۳ اجرا، بدون fast-math، بدون -march=native |")
     o.append("| **صحت** | checksum هر آزمون بین همهٔ زبان‌ها مطابقت داده می‌شود (به‌جز gzip) |\n")
 
-    # TL;DR
+    
     o.append("## ⚡ خلاصهٔ یک‌نگاهی\n")
     o.append("میانگین هندسیِ نسبتِ زمان نسبت به C (عدد کوچکتر = سریعتر، C = 1.00×) بر پایهٔ %d آزمون معتبر:\n" % overall_n["sxl"])
     o.append("| زبان | نسبت به C | تعداد آزمون | تفسیر |")
@@ -254,7 +251,7 @@ def main():
         o.append("| %s | **%s** | %d | %s |" % (LANG_FA[l], fmt_ratio(overall[l]), overall_n[l], interp[l]))
     o.append("")
 
-    # headline bullets
+    
     s = overall["sxl"]
     bullets = []
     if s and overall["python"]:
@@ -273,7 +270,7 @@ def main():
         o.append("- %s" % b)
     o.append("")
 
-    # bar chart
+    
     o.append("## 📊 نمای کلی (نسبت به C — هر █ = ۵×)\n")
     o.append("```text")
     mx = max(v for v in overall.values() if v) or 1
@@ -284,7 +281,7 @@ def main():
         o.append("%-8s %12s  %s" % (l, fmt_ratio(overall[l]), bar))
     o.append("```\n")
 
-    # master ratio table
+    
     o.append("## 🏁 جدول اصلی — نسبت زمان به C (۱.۰۰×)\n")
     o.append("هر خانه: نسبت زمان اجرا به C روی همین ماشین. عدد کوچکتر بهتر. `†` = mismatch در checksum (خارج از میانگین‌ها)، `—` = این زبان پیاده‌سازی معادل ندارد.\n")
     o.append("| بنچمارک | حوزه | SXL | C | C++ | Rust | Python | ASM |")
@@ -304,7 +301,7 @@ def main():
         o.append("| `%s` | %s | %s |" % (b, DOMAIN_FA[DOMAIN_FA_KEY[b]], " | ".join(cells)))
     o.append("")
 
-    # absolute times
+    
     o.append("## ⏱️ زمان‌های مطلق (میلی‌ثانیه، بهترین از ۳ اجرا)\n")
     o.append("| بنچمارک | SXL | C | C++ | Rust | Python | ASM | بک‌اند SXL |")
     o.append("|---|---:|---:|---:|---:|---:|---:|---|")
@@ -317,7 +314,7 @@ def main():
         o.append("| `%s` | %s | %s |" % (b, " | ".join(cells), be))
     o.append("")
 
-    # per-domain
+    
     o.append("## 🗂️ میانگین هندسی بر حوزه (نسبت به C)\n")
     o.append("| حوزه | SXL | C++ | Rust | Python | ASM |")
     o.append("|---|---:|---:|---:|---:|---:|")
@@ -329,7 +326,7 @@ def main():
         o.append("| %s |" % " | ".join(row))
     o.append("")
 
-    # analysis
+    
     o.append("## 🔍 تحلیل یافته‌ها\n")
     o.append("### جایی که SXL خوب می‌درخشد\n")
     o.append("- **حلقه‌های صحیح و پرکار (`loop_lcg`, `popcount`, `digitsum`, `hashmap`):** مسیر صحیحِ داینامیکِ ماشین مجازی و JIT، عملیات صحیح ۶۳ بیتی را بدون فراخوانی کمکی اجرا می‌کند؛ در این آزمون‌ها SXL از CPython چند برابر سریع‌تر است و به C نزدیک می‌شود.")
@@ -343,7 +340,7 @@ def main():
     o.append("- **اسمبلی دستی:** در کرنل‌های محاسباتی تقریباً هم‌تراز C است (gcc خودش کد مشابهی تولید می‌کند)؛ تنها در حلقه‌های تقسیم‌محور مثل `digitsum` دست‌نویسِ ساده از کامپایلر عقب می‌ماند.")
     o.append("")
 
-    # methodology
+    
     o.append("## 🧪 متدولوژی\n")
     o.append("1. **الگوریتم یکسان بایت‌به‌بایت:** هر آزمون در پنج زبان با همان ترتیب عملیات نوشته شده؛ خروجی هر برنامه یک `CHECKSUM` صحیح قطعی است که بین زبان‌ها مقایسه می‌شود.")
     o.append("2. **زمان‌گیری:** زمان دیوارِ ساعت (wall-clock) فرایند کامل، **بهترین از ۳ اجرا**، با `time.perf_counter` در runner پایتونی؛ هیچ تایمینگ درون‌کدی استفاده نشده تا همهٔ زبان‌ها یکسان سنجیده شوند.")
@@ -352,7 +349,7 @@ def main():
     o.append("5. **اسمبلی دستی:** ۱۴ کرنل داغ به‌صورت فایل `.s` خالص x86-64 (System V) نوشته و با gcc مونتاژ شده‌اند؛ I/O و malloc از libc. اینها خط پایینِ «فلز لخت» را نشان می‌دهند، نه کامپایلر جادویی.")
     o.append("6. **شبکه:** سرور آزمون HTTP یک پردازهٔ ثابت پایتونی روی `127.0.0.1:8975` است و همهٔ کلاینت‌ها همین سرور را صدا می‌زنند؛ درخواست‌ها ترتیبی و بدنه ۴KB ثابت است.\n")
 
-    # appendix A: sizes
+    
     o.append("## 📎 پیوست الف — پارامتر هر آزمون\n")
     o.append("| بنچمارک | حوزه | توضیح |")
     o.append("|---|---|---|")
@@ -360,7 +357,7 @@ def main():
         o.append("| `%s` | %s | %s |" % (b, DOMAIN_FA[DOMAIN_FA_KEY[b]], FA[b]))
     o.append("")
 
-    # appendix B: AOT vs JIT
+    
     o.append("## 📎 پیوست ب — SXL: AOT در برابر JIT\n")
     o.append("| بنچمارک | AOT (ms) | JIT (ms) | سریع‌تر |")
     o.append("|---|---:|---:|---|")
@@ -376,7 +373,7 @@ def main():
         o.append("| `%s` | %s | %s | %s |" % (b, at, jt, w))
     o.append("")
 
-    # appendix C: honest notes
+    
     o.append("## 📎 پیوست پ — نکات صادقانه\n")
     o.append("- **سه باگ کامپایلر در حین این کار کشف شد (همه در v1.32.0):** (۱) مقداردهی عدد صحیح به اسلات تایپ‌دار `f64` یا خطای نوع می‌دهد یا بی‌صدا مقدار غلط می‌گذارد؛ (۲) ترکیب `%` و `//` روی یک متغیر در حلقهٔ `while` از تکرار چهارم به بعد نتیجهٔ غلط می‌دهد؛ (۳) خواندن اسلات‌های تایپ‌دار در حلقه‌های ترکیبی می‌تواند به اسلات همسایه چسبیده باشد. منابع بنچمارک SXL با سبک امن (بدون annotation، با `int(m/10)`) این مسیرها دور زده‌اند و هر سه مورد برای رفع در v1.33.0 ثبت شده است.")
     o.append("- **checksum آزمون `gzip` بین زبان‌ها عمداً یکی نیست:** هر زبان فشرده‌ساز خودش را صدا می‌زند (SXL: DEFLATE دست‌ساز درون‌درختی؛ C/C++/Python: zlib سیستم). درستی از طریق «رفت‌وبرگشت بایت‌به‌بایت» درون هر زبان بررسی می‌شود.")
@@ -384,7 +381,7 @@ def main():
     o.append("- **Rust بدون هیچ crate خارجی** اجرا شده (فقط std)؛ همین سیاست برای C (فقط libc/libm/zlib) و C++ برقرار است.")
     o.append("- این گزارش هر بار **تولید می‌شود**، نه دست‌نویس: `python3 make_report.py` از `results.csv` همین فایل را می‌سازد؛ هر تغییر آینده در کامپایلر یعنی یک اجرای تازه از `run.py` و یک speedtest.md تازه در همان کامیت.\n")
 
-    # reproduce
+    
     o.append("## 🔁 بازتولید\n")
     o.append("```bash")
     o.append("# یک بار: بیلد کامپایلر در ریشهٔ مخزن")

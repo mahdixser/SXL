@@ -1,8 +1,5 @@
 #!/bin/sh
-# SXL 1.40.0 standalone installer (Linux).
-# Copies the sxl compiler and the sxlrt template onto this system and
-# verifies a smoke build. The built-in cross-platform installer remains
-# available as `sxl install`; this script is the no-CLI-required path.
+
 set -eu
 PREFIX="${1:-$HOME/.local/bin}"
 HERE="$(cd "$(dirname "$0")" && pwd)"

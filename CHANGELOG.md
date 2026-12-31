@@ -33,7 +33,11 @@ adheres to [Semantic Versioning](https://semver.org/).
 - **The release source ships comment-free** (beta drop request): every
   comment was removed from the tracked `.c`/`.h` sources by a string-aware
   stripper (verified idempotent, zero comment starts remain, byte-identical
-  test results before and after). The annotated history stays in git.
+  test results before and after). The annotated history stays in git. The
+  sweep was then completed over the remaining code files - the Makefile and
+  every tracked `.py`/`.sh` script (benchmarks, packaging, speedtest) - with
+  shebangs preserved, and the stale `1.40.0` version refs in the Makefile
+  and the packaging README were aligned to `1.47.0-beta`.
 
 ### Fixed
 - **The flat-mirror store bug.** The first native store emitter bypassed the

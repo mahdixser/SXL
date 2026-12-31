@@ -1,4 +1,4 @@
-# speedtest (CPython) part 1: fib..sortuniq + dispatch.
+
 import math
 import sys
 import zlib
@@ -222,7 +222,7 @@ def bench_crc32():
     data = block * 8192
     return crc32_buf(data)
 
-# NOTE: Python's real CRC32 route uses stdlib zlib (platform-tuned C):
+
 def bench_crc32_stdlib():
     block = lcg_block4096()
     data = bytes(block) * 8192
