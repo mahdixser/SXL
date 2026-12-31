@@ -42,6 +42,7 @@ void     sxl_outbuf_write(const char *s, size_t n);
 /* lists */
 void sxl_rt_list_push(SxlValue list, SxlValue item);          /* retains */
 void sxl_rt_list_set(SxlValue list, sxl_i64 idx, SxlValue v); /* bounds-checked; retains, releases old */
+void sxl_rt_flat_kill(SxlObject *o);                          /* v1.47.0-wip: drop a list's flat i64 mirror */
 
 /* globals */
 bool sxl_rt_global_get(SxlScope *globals, const char *name, SxlValue *out); /* borrowed */

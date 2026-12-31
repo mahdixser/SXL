@@ -38,6 +38,27 @@ int sxl_jit_enabled = 1;   /* v1.11.0: ON by default (Phase 3 + container
  * program runs alongside the VM registry. */
 static SxlJitCtx *g_jit_ctx = NULL;
 
+/* ---- v1.47.0-wip: cached environment flags ----
+ * getenv() is a linear scan of the whole environ block; frame_free ran
+ * it on EVERY frame teardown and the OP_LT_I trace on every int compare
+ * (fib lost to that alone). The six flags are read once per process;
+ * getenv is never called again afterwards. The program never setenv()s,
+ * so the atomics only publish the one-time init. */
+static int g_env_cached = 0;
+static int g_ef_ff, g_ef_vmsp, g_ef_td, g_ef_notier, g_ef_osr, g_ef_vmtrace;
+static void env_flags_init(void) {
+    g_ef_ff      = getenv("SXL_FF") != NULL;
+    g_ef_vmsp    = getenv("SXL_VMSP") != NULL;
+    g_ef_td      = getenv("SXL_TD") != NULL;
+    g_ef_notier  = getenv("SXL_NO_TIER") != NULL;
+    g_ef_osr     = getenv("SXL_OSR") != NULL;
+    g_ef_vmtrace = getenv("SXL_VMTRACE") != NULL;
+    __atomic_store_n(&g_env_cached, 1, __ATOMIC_RELEASE);
+}
+static inline void env_flags_once(void) {
+    if (__atomic_load_n(&g_env_cached, __ATOMIC_ACQUIRE) == 0) env_flags_init();
+}
+
 /* ---- function registry (per program run) ---- */
 /* The registry is shared with the Phase-2 inliner (opt.c). */
 IrFunc **g_ir_registry = NULL;
@@ -211,7 +232,8 @@ static inline void frame_load_obj(VmFrame *f, s32 i, SxlValue v /*borrowed*/) {
     frame_set_obj(f, i, sxl_rt_retain(v));
 }
 static inline void frame_free(VmFrame *f, IrFunc *fn, char *base) {
-    if (getenv("SXL_FF")) {
+    env_flags_once();
+    if (g_ef_ff) {
         for (s32 i = 0; i < fn->n_obj; i++)
             fprintf(stderr, "[ff] %s ro[%d]=%p kind=%d\n", fn->name ? fn->name : "?", i,
                     (void*)(f->ro[i].kind == VAL_BIG || f->ro[i].kind == VAL_STRING || f->ro[i].kind == VAL_LIST ? f->ro[i].u.obj : NULL),
@@ -586,7 +608,7 @@ static int vm_step(VmFrame *f, IrFunc *fn, int pc, SxlScope *globals,
     } while (0)
     case OP_EQ_I: CIOPP(==); CIOP(f->ri[in->b] == f->ri[in->c]);
     case OP_NE_I: CIOPP(!=); CIOP(f->ri[in->b] != f->ri[in->c]);
-    case OP_LT_I: CIOPP(<); if (getenv("SXL_VMTRACE")) fprintf(stderr, "[vm] pc=%d LT ri[%d]=%lld < ri[%d]=%lld\n", pc, in->b, (long long)f->ri[in->b], in->c, (long long)f->ri[in->c]); CIOP(f->ri[in->b] <  f->ri[in->c]);
+    case OP_LT_I: CIOPP(<); env_flags_once(); if (g_ef_vmtrace) fprintf(stderr, "[vm] pc=%d LT ri[%d]=%lld < ri[%d]=%lld\n", pc, in->b, (long long)f->ri[in->b], in->c, (long long)f->ri[in->c]); CIOP(f->ri[in->b] <  f->ri[in->c]);
     case OP_GT_I: CIOPP(>); CIOP(f->ri[in->b] >  f->ri[in->c]);
     case OP_LE_I: CIOPP(<=); CIOP(f->ri[in->b] <= f->ri[in->c]);
     case OP_GE_I: CIOPP(>=); CIOP(f->ri[in->b] >= f->ri[in->c]);
@@ -1075,7 +1097,8 @@ static SxlValue sxl_vm_call_impl(IrFunc *fn, SxlValue *args, int n_args,
      * scope; list/dict backing arrays built during the call are reclaimed
      * in one shot at leave (escaping objects are evacuated to the heap). */
     sxl_rt_arena_enter();
-    if (getenv("SXL_VMSP"))
+    env_flags_once();
+    if (g_ef_vmsp)
         fprintf(stderr, "[vmsp] %s entry rbp=%p\n", fn->name, __builtin_frame_address(0));
     size_t need = (size_t)(fn->n_i64 ? fn->n_i64 : 1) * sizeof(s64)
                 + (size_t)(fn->n_f64 ? fn->n_f64 : 1) * sizeof(f64)
@@ -1149,7 +1172,8 @@ static SxlValue sxl_vm_call_impl(IrFunc *fn, SxlValue *args, int n_args,
      * struct and passing it by value would eat a second argument register,
      * which the v1.8.0 prologue misaccounted for.) */
     /* v1.24.0-wip: call-count promotion for lazily-tiered functions */
-    if (!fn->jit_entry && sxl_jit_enabled && !getenv("SXL_NO_TIER")) {
+    env_flags_once();
+    if (!fn->jit_entry && sxl_jit_enabled && !g_ef_notier) {
         fn->hot_calls++;
         if (fn->hot_calls >= SXL_JIT_HOT_CALLS) {
             if (!g_jit_ctx) g_jit_ctx = sxl_jit_ctx_new();
@@ -1174,7 +1198,8 @@ static SxlValue sxl_vm_call_impl(IrFunc *fn, SxlValue *args, int n_args,
          * op the JIT lowers natively mirrors the interpreter's
          * retain/release exactly (via sxl_jit_* helpers), so teardown is
          * the same as the interpreter's: release params, then the rest. */
-        if (getenv("SXL_TD") && (!fn->param_kinds || fn->n_params < 0 || fn->n_params > 64))
+        env_flags_once();
+        if (g_ef_td && (!fn->param_kinds || fn->n_params < 0 || fn->n_params > 64))
             fprintf(stderr, "[td-bad] fn=%p name=%s n_params=%d pk=%p\n",
                     (void*)fn, fn->name ? fn->name : "?", fn->n_params, (void*)fn->param_kinds);
         for (s32 p = 0; p < fn->n_params; p++)
@@ -1239,8 +1264,9 @@ static SxlValue sxl_vm_call_impl(IrFunc *fn, SxlValue *args, int n_args,
          * function native at SXL_JIT_HOT_CALLS) stays on - that path uses
          * the normal entry and is verified by the suite and the matrix.
          * OSR re-enters only after the entry-state discipline is rebuilt. */
+        env_flags_once();
         if (pc < prev_pc && pc >= 0 && sxl_jit_enabled &&
-            getenv("SXL_OSR") && fn->hot_calls >= SXL_JIT_HOT_CALLS) {
+            g_ef_osr && fn->hot_calls >= SXL_JIT_HOT_CALLS) {
             if (!fn->jit_entry) {
                 if (!g_jit_ctx) g_jit_ctx = sxl_jit_ctx_new();
                 sxl_jit_compile(g_jit_ctx, fn);

@@ -36,6 +36,7 @@ enum SxlAotHelper {
     SXH_REL_ZERO,       /* sxl_rt_release_assume_zero                 */
     SXH_OVF,            /* v1.39.0: unused since 1.40 (append-only table) */
     SXH_IOP_EXACT,      /* v1.40.0: in-place bigint promotion helper */
+    SXH_FLAT_KILL,      /* v1.47.0-wip: drop a list's flat i64 mirror (native SET_LIST) */
     SXH_MAX
 };
 

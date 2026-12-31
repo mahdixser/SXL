@@ -309,6 +309,8 @@ extern void sxl_jit_ovf_mark(void);   /* v1.39.0 */
                     tbl[SXH_RET_OBJ] = (const void *)sxl_jit_ret_obj;
                     tbl[SXH_REL_ZERO] = (const void *)sxl_rt_release_assume_zero;
                     tbl[SXH_OVF] = (const void *)sxl_jit_ovf_mark;
+extern void sxl_rt_flat_kill(SxlObject *o);   /* v1.47.0-wip: native SET_LIST mirror kill */
+                    tbl[SXH_FLAT_KILL] = (const void *)sxl_rt_flat_kill;
                     inited = 1;
                 }
                 if (rel.a < 0 || rel.a >= SXH_MAX || !tbl[rel.a]) goto corrupt;

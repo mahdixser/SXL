@@ -2330,8 +2330,9 @@ static void assign_target(AstNode *target, SxlValue v, SxlEnv *env, SxlLoc loc, 
                 set_error_t(loc, "IndexError", "List index out of range");
                 *ok = false; value_release(obj); value_release(key); return;
             }
-            value_release(obj.u.obj->list[idx]);
-            sxl_rt_list_set(obj, idx, v);   /* v1.19.0-wip: keeps the flat mirror truthful */
+            /* v1.47.0-wip: the explicit pre-release is gone - list_set
+             * releases the old element itself (double-free otherwise) */
+            sxl_rt_list_set(obj, idx, v);   /* keeps the flat mirror truthful */
         } else if (obj.kind == VAL_DICT) {
             dict_set(obj, key, v);
         } else {
@@ -5199,7 +5200,12 @@ void sxl_rt_list_push(SxlValue list, SxlValue item) { list_push(list, item); }
 
 void sxl_rt_list_set(SxlValue list, sxl_i64 idx, SxlValue v) {
     SxlObject *o = list.u.obj;
+    /* v1.47.0-wip: the header contract ("releases old") is real now -
+     * retain-before-release keeps xs[i] = xs[j] self-alias stores alive
+     * exactly like the VM's frame_set_obj */
+    SxlValue old_el = o->list[idx];
     o->list[idx] = value_retain(v);
+    value_release(old_el);
     /* v1.19.0-wip Phase D: keep the flat mirror truthful */
     if (o->flat) {
         if ((v.kind == VAL_INT || v.kind == VAL_BOOL) && (size_t)idx < o->flat_cap)
@@ -5209,6 +5215,10 @@ void sxl_rt_list_set(SxlValue list, sxl_i64 idx, SxlValue v) {
     }
 }
 
+/* v1.47.0-wip: JIT helper SXH_FLAT_KILL - the native SET_LIST store
+ * drops the flat i64 mirror when the inline update cannot keep it true */
+void sxl_rt_flat_kill(SxlObject *o) { flat_kill(o); }
+
 bool sxl_rt_global_get(SxlScope *globals, const char *name, SxlValue *out) {
     return scope_get(globals ? globals : g_rt_globals, name, out);
 }
@@ -5217,7 +5227,9 @@ void sxl_rt_global_set(SxlScope *globals, const char *name, SxlValue v) {
 }
 
 SxlValue sxl_rt_arith(int op, SxlValue a, SxlValue b, SxlLoc loc, bool *ok) {
-    if (getenv("SXL_ARITH_DEBUG"))
+    static int arith_dbg = -1;   /* v1.47.0-wip: getenv scans the environ */
+    if (arith_dbg < 0) arith_dbg = getenv("SXL_ARITH_DEBUG") ? 1 : 0;
+    if (arith_dbg)
         fprintf(stderr, "[arith] op=%d ak=%d bk=%d\n", op, a.kind, b.kind);
     return arith((BinOpKind)op, a, b, loc, ok);
 }
